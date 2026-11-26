@@ -33,7 +33,7 @@ use sedona_s2geography::{
     operator::{Op, OpType},
 };
 use sedona_spatial_join::{
-    IndexQueryResult, IndexQueryResultRefiner, SpatialPredicate,
+    IndexQueryResult, IndexQueryResultRefiner, PreparedProbe, SpatialPredicate,
     refine::IndexQueryResultRefinerFactory,
     spatial_predicate::{RelationPredicate, SpatialRelationType},
     utils::init_once_array::InitOnceArray,
@@ -97,36 +97,69 @@ impl GeographyRefiner {
     }
 }
 
-impl IndexQueryResultRefiner for GeographyRefiner {
-    fn refine(
-        &self,
-        probe: &Wkb<'_>,
-        index_query_results: &[IndexQueryResult],
-    ) -> Result<Vec<(i32, i32)>> {
-        let mut results = Vec::with_capacity(index_query_results.len());
-        let mut op = Op::new(self.op_type);
+/// Whether to index the probe before refining `num_candidates` candidates against it. This
+/// is a crude heuristic used by the S2Loop (build an index after 20 unindexed contains
+/// queries even for small loops). `num_candidates` is the whole row's, also when the row
+/// is refined in pieces.
+fn should_prepare_probe(probe_wkb_len: usize, num_candidates: usize) -> bool {
+    probe_wkb_len > (32 * 2 * size_of::<f64>()) || num_candidates > 20
+}
 
-        // We may want thread local factories/build_geog/probe_geog here
+/// A probe read (and maybe indexed) by a [`GeographyRefiner`], for refining candidates
+/// against it in one or several calls.
+struct GeographyPreparedProbe<'a> {
+    refiner: &'a GeographyRefiner,
+    op: Op,
+    // We may want thread local factories/build_geog/probe_geog here
+    factory: GeographyFactory,
+    probe_geog: Geography<'a>,
+}
+
+impl<'a> GeographyPreparedProbe<'a> {
+    fn try_new(
+        refiner: &'a GeographyRefiner,
+        probe: &'a Wkb<'_>,
+        num_candidates: usize,
+    ) -> Result<Self> {
+        let op = Op::new(refiner.op_type);
         let mut factory = GeographyFactory::new();
         let mut probe_geog = factory
             .from_wkb(probe.buf())
             .map_err(|e| exec_datafusion_err!("{e}"))?;
-
-        let mut build_geog = Geography::new();
-
-        // Crude heuristic used by the S2Loop (build an index after 20 unindexed
-        // contains queries even for small loops).
-        if probe.buf().len() > (32 * 2 * size_of::<f64>()) || index_query_results.len() > 20 {
+        if should_prepare_probe(probe.buf().len(), num_candidates) {
             probe_geog
                 .prepare()
                 .map_err(|e| exec_datafusion_err!("{e}"))?;
         }
+        Ok(Self {
+            refiner,
+            op,
+            factory,
+            probe_geog,
+        })
+    }
 
-        if !self.prepared_geoms.is_empty() {
+    fn refine_into(
+        &mut self,
+        index_query_results: &[IndexQueryResult],
+        results: &mut Vec<(i32, i32)>,
+    ) -> Result<()> {
+        let Self {
+            refiner,
+            op,
+            factory,
+            probe_geog,
+        } = self;
+        let probe_geog: &Geography = probe_geog;
+        // For build geometries that are not prepared. It refers to the WKB of a candidate,
+        // which is only borrowed for this call.
+        let mut build_geog = Geography::new();
+
+        if !refiner.prepared_geoms.is_empty() {
             // We're in prepared build mode
             for result in index_query_results {
                 let (prepared_build_geom, is_newly_inserted) =
-                    self.prepared_geoms.get_or_create(result.geom_idx, || {
+                    refiner.prepared_geoms.get_or_create(result.geom_idx, || {
                         // Basically, prepare anything except points on the build side
                         if result.wkb.buf().len() > 32 {
                             let mut geog = factory
@@ -145,7 +178,8 @@ impl IndexQueryResultRefiner for GeographyRefiner {
 
                 let build_geog_ref = if let Some(prepared_geog) = prepared_build_geom {
                     if is_newly_inserted {
-                        self.mem_used
+                        refiner
+                            .mem_used
                             .fetch_add(prepared_geog.mem_used(), Ordering::Relaxed);
                     }
 
@@ -157,14 +191,14 @@ impl IndexQueryResultRefiner for GeographyRefiner {
                     &build_geog
                 };
 
-                let eval = if matches!(self.op_type, OpType::DWithin) {
+                let eval = if matches!(refiner.op_type, OpType::DWithin) {
                     if let Some(distance) = result.distance {
-                        op.eval_binary_distance_predicate(build_geog_ref, &probe_geog, distance)
+                        op.eval_binary_distance_predicate(build_geog_ref, probe_geog, distance)
                     } else {
                         Ok(false)
                     }
                 } else {
-                    op.eval_binary_predicate(build_geog_ref, &probe_geog)
+                    op.eval_binary_predicate(build_geog_ref, probe_geog)
                 };
 
                 if eval.map_err(|e| exec_datafusion_err!("{e}"))? {
@@ -178,14 +212,14 @@ impl IndexQueryResultRefiner for GeographyRefiner {
                     .init_from_wkb(result.wkb.buf(), &mut build_geog)
                     .map_err(|e| exec_datafusion_err!("{e}"))?;
 
-                let eval = if matches!(self.op_type, OpType::DWithin) {
+                let eval = if matches!(refiner.op_type, OpType::DWithin) {
                     if let Some(distance) = result.distance {
-                        op.eval_binary_distance_predicate(&build_geog, &probe_geog, distance)
+                        op.eval_binary_distance_predicate(&build_geog, probe_geog, distance)
                     } else {
                         Ok(false)
                     }
                 } else {
-                    op.eval_binary_predicate(&build_geog, &probe_geog)
+                    op.eval_binary_predicate(&build_geog, probe_geog)
                 };
 
                 if eval.map_err(|e| exec_datafusion_err!("{e}"))? {
@@ -194,7 +228,42 @@ impl IndexQueryResultRefiner for GeographyRefiner {
             }
         }
 
+        Ok(())
+    }
+}
+
+impl PreparedProbe for GeographyPreparedProbe<'_> {
+    fn refine(
+        &mut self,
+        index_query_results: &[IndexQueryResult],
+        matches: &mut Vec<(i32, i32)>,
+    ) -> Result<()> {
+        self.refine_into(index_query_results, matches)
+    }
+}
+
+impl IndexQueryResultRefiner for GeographyRefiner {
+    fn refine(
+        &self,
+        probe: &Wkb<'_>,
+        index_query_results: &[IndexQueryResult],
+    ) -> Result<Vec<(i32, i32)>> {
+        let mut results = Vec::with_capacity(index_query_results.len());
+        GeographyPreparedProbe::try_new(self, probe, index_query_results.len())?
+            .refine_into(index_query_results, &mut results)?;
         Ok(results)
+    }
+
+    fn prepare_probe<'a>(
+        &'a self,
+        probe: &'a Wkb<'_>,
+        num_candidates: usize,
+    ) -> Result<Option<Box<dyn PreparedProbe + 'a>>> {
+        Ok(Some(Box::new(GeographyPreparedProbe::try_new(
+            self,
+            probe,
+            num_candidates,
+        )?)))
     }
 
     fn estimate_max_memory_usage(&self, build_stats: &GeoStatistics) -> usize {
@@ -258,5 +327,119 @@ impl IndexQueryResultRefinerFactory for GeographyRefinerFactory {
             &options,
             num_build_geoms,
         )?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion_common::{JoinSide, ScalarValue};
+    use datafusion_physical_expr::{
+        PhysicalExpr,
+        expressions::{Column, Literal},
+    };
+    use rstest::rstest;
+    use sedona_spatial_join::spatial_predicate::DistancePredicate;
+    use sedona_testing::create::make_wkb;
+
+    use super::*;
+
+    fn create_predicate(op: &str) -> SpatialPredicate {
+        let left: Arc<dyn PhysicalExpr> = Arc::new(Column::new("left", 0));
+        let right: Arc<dyn PhysicalExpr> = Arc::new(Column::new("right", 1));
+        match op {
+            "intersects" => SpatialPredicate::Relation(RelationPredicate::new(
+                left,
+                right,
+                SpatialRelationType::Intersects,
+            )),
+            _ => SpatialPredicate::Distance(DistancePredicate::new(
+                left,
+                right,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(0.0)))),
+                JoinSide::None,
+            )),
+        }
+    }
+
+    #[test]
+    fn test_should_prepare_probe() {
+        // More than 512 bytes of WKB, or more than 20 candidates in the whole row
+        assert!(!should_prepare_probe(21, 20));
+        assert!(should_prepare_probe(21, 21));
+        assert!(should_prepare_probe(513, 1));
+        assert!(!should_prepare_probe(512, 20));
+    }
+
+    #[rstest]
+    fn test_geography_refine_in_pieces_matches_one_call(
+        #[values(ExecutionMode::PrepareNone, ExecutionMode::PrepareBuild)]
+        execution_mode: ExecutionMode,
+        #[values("intersects", "dwithin")] op: &str,
+    ) {
+        // 64 build geometries on a grid of 1-degree cells around a probe of 4 x 4 degrees,
+        // in turn a square filling its cell and a point at its centre. In `PrepareBuild`
+        // mode the squares are cached and the points are not. The 129 candidates refer to
+        // each build geometry two or three times, in different pieces. For the distance
+        // predicate, the candidates' distances (in metres) cycle through 200 km, 1 m and
+        // none.
+        let bufs: Vec<Vec<u8>> = (0..64)
+            .map(|k| {
+                let x = -2.0 + (k % 8) as f64;
+                let y = -2.0 + (k / 8) as f64;
+                let (x2, y2) = (x + 1.0, y + 1.0);
+                if k % 2 == 0 {
+                    make_wkb(&format!(
+                        "POLYGON (({x} {y}, {x2} {y}, {x2} {y2}, {x} {y2}, {x} {y}))"
+                    ))
+                } else {
+                    make_wkb(&format!("POINT ({} {})", x + 0.5, y + 0.5))
+                }
+            })
+            .collect();
+        let wkbs: Vec<_> = bufs
+            .iter()
+            .map(|buf| wkb::reader::read_wkb(buf).unwrap())
+            .collect();
+        let distances = [Some(200_000.0), Some(1.0), None];
+        let candidates: Vec<IndexQueryResult> = (0..129)
+            .map(|i| IndexQueryResult {
+                wkb: &wkbs[i % 64],
+                distance: if op == "dwithin" {
+                    distances[i % 3]
+                } else {
+                    None
+                },
+                geom_idx: i % 64,
+                position: (0, i as i32),
+            })
+            .collect();
+        let probe_buf = make_wkb("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))");
+        let probe = wkb::reader::read_wkb(&probe_buf).unwrap();
+        let options = SpatialJoinOptions {
+            execution_mode,
+            ..Default::default()
+        };
+        let make_refiner = || GeographyRefiner::new(create_predicate(op), &options, 64).unwrap();
+
+        let one_call_refiner = make_refiner();
+        let expected = one_call_refiner.refine(&probe, &candidates).unwrap();
+        assert!(!expected.is_empty());
+        assert!(expected.len() < candidates.len());
+        // Some of the matches are points, which are evaluated without the cache.
+        assert!(expected.iter().any(|&(_, i)| i % 2 == 1));
+        for piece_size in [1, 7, 64] {
+            let refiner = make_refiner();
+            let mut prepared_probe = refiner
+                .prepare_probe(&probe, candidates.len())
+                .unwrap()
+                .expect("the refiner should refine in pieces");
+            let mut matches = Vec::new();
+            for piece in candidates.chunks(piece_size) {
+                prepared_probe.refine(piece, &mut matches).unwrap();
+            }
+            drop(prepared_probe);
+            assert_eq!(matches, expected, "pieces of {piece_size}");
+            assert_eq!(refiner.mem_usage(), one_call_refiner.mem_usage());
+        }
     }
 }
