@@ -59,6 +59,21 @@ pub trait IndexQueryResultRefiner: Send + Sync {
         index_query_results: &[IndexQueryResult],
     ) -> Result<Vec<(i32, i32)>>;
 
+    /// Prepares `probe` once for refining its `num_candidates` candidates in several calls
+    /// to [`PreparedProbe::refine`], so that the caller can yield to the scheduler between
+    /// them without preparing the probe again.
+    ///
+    /// Together, the calls append exactly what one call to [`Self::refine`] with all the
+    /// candidates returns, in the same order. Returns `None` if this refiner can only
+    /// refine a probe's candidates in one call to [`Self::refine`], which is the default.
+    fn prepare_probe<'a>(
+        &'a self,
+        _probe: &'a Wkb<'_>,
+        _num_candidates: usize,
+    ) -> Result<Option<Box<dyn PreparedProbe + 'a>>> {
+        Ok(None)
+    }
+
     /// Estimate the maximum memory usage of the refiner in bytes. Some refiner may hold prepared
     /// geometry in memory to accelerate predicate evaluations and consume non-trivial amount of
     /// memory. This method estimates the maximum memory usage based on the statistics of the build-side
@@ -99,6 +114,19 @@ pub trait IndexQueryResultRefiner: Send + Sync {
     /// # Arguments
     /// * `stats` - The probe statistics to merge.
     fn merge_probe_stats(&self, stats: GeoStatistics);
+}
+
+/// A probe geometry prepared by [`IndexQueryResultRefiner::prepare_probe`], for refining
+/// its candidates in several calls.
+pub trait PreparedProbe: Send {
+    /// Evaluates the spatial predicate between the prepared probe and
+    /// `index_query_results`, and appends the positions of the matching candidates to
+    /// `matches`, in the order of `index_query_results`.
+    fn refine(
+        &mut self,
+        index_query_results: &[IndexQueryResult],
+        matches: &mut Vec<(i32, i32)>,
+    ) -> Result<()>;
 }
 
 pub trait IndexQueryResultRefinerFactory: Send + Sync + std::fmt::Debug {
@@ -158,5 +186,105 @@ impl IndexQueryResultRefinerFactory for DefaultIndexQueryResultRefinerFactory {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use super::*;
+    use crate::index::IndexQueryResult;
+
+    /// WKB of 50 squares of side 2 on a grid around (0 0)–(5 5).
+    pub(crate) fn square_wkbs() -> Vec<Vec<u8>> {
+        (0..50)
+            .map(|k| {
+                let x = -1.0 + (k % 10) as f64 * 0.75;
+                let y = -1.0 + (k / 10) as f64 * 1.5;
+                let (x2, y2) = (x + 2.0, y + 2.0);
+                sedona_testing::create::make_wkb(&format!(
+                    "POLYGON (({x} {y}, {x} {y2}, {x2} {y2}, {x2} {y}, {x} {y}))"
+                ))
+            })
+            .collect()
+    }
+
+    /// WKB of a polygon whose ring has only 2 points: well-formed WKB that a geometry
+    /// library may reject.
+    pub(crate) fn two_point_ring_wkb() -> Vec<u8> {
+        let mut buf = vec![1u8];
+        for n in [3u32, 1, 2] {
+            buf.extend(n.to_le_bytes());
+        }
+        for v in [0.0f64, 0.0, 1.0, 1.0] {
+            buf.extend(v.to_le_bytes());
+        }
+        buf
+    }
+
+    /// 200 candidates over `wkbs`, so that each build geometry comes back every
+    /// `wkbs.len()` candidates, and pieces see the same build geometry again. Candidate `i`
+    /// has the distance `distances[i % distances.len()]` and the position `(0, i)`.
+    pub(crate) fn candidates<'a, 'b>(
+        wkbs: &'b [Wkb<'a>],
+        distances: &[Option<f64>],
+    ) -> Vec<IndexQueryResult<'a, 'b>> {
+        (0..200)
+            .map(|i| IndexQueryResult {
+                wkb: &wkbs[i % wkbs.len()],
+                distance: distances[i % distances.len()],
+                geom_idx: i % wkbs.len(),
+                position: (0, i as i32),
+            })
+            .collect()
+    }
+
+    /// Refines `candidates` against `probe` with [`IndexQueryResultRefiner::prepare_probe`],
+    /// in pieces of `piece_size`.
+    pub(crate) fn refine_in_pieces(
+        refiner: &dyn IndexQueryResultRefiner,
+        probe: &Wkb<'_>,
+        candidates: &[IndexQueryResult],
+        piece_size: usize,
+    ) -> Result<Vec<(i32, i32)>> {
+        let mut prepared_probe = refiner
+            .prepare_probe(probe, candidates.len())?
+            .expect("the refiner should refine in pieces");
+        let mut matches = Vec::new();
+        for piece in candidates.chunks(piece_size) {
+            prepared_probe.refine(piece, &mut matches)?;
+        }
+        Ok(matches)
+    }
+
+    /// Checks that refining `candidates` in pieces of several sizes gives what one call to
+    /// `refine` gives: the same matches in the same order, or an error with the same
+    /// message, and the same memory usage. Each run gets a fresh refiner from
+    /// `make_refiner`, so that caches start empty. Returns the matches of one call.
+    pub(crate) fn assert_pieces_match_one_call(
+        make_refiner: &dyn Fn() -> Arc<dyn IndexQueryResultRefiner>,
+        probe: &Wkb<'_>,
+        candidates: &[IndexQueryResult],
+    ) -> Result<Vec<(i32, i32)>> {
+        let one_call_refiner = make_refiner();
+        let one_call = one_call_refiner.refine(probe, candidates);
+        for piece_size in [1, 7, 64, candidates.len()] {
+            let refiner = make_refiner();
+            let pieces = refine_in_pieces(refiner.as_ref(), probe, candidates, piece_size);
+            match (&one_call, &pieces) {
+                (Ok(expected), Ok(actual)) => {
+                    assert_eq!(actual, expected, "pieces of {piece_size}")
+                }
+                (Err(expected), Err(actual)) => {
+                    assert_eq!(actual.to_string(), expected.to_string())
+                }
+                _ => panic!("pieces of {piece_size}: {pieces:?}, one call: {one_call:?}"),
+            }
+            assert_eq!(
+                refiner.mem_usage(),
+                one_call_refiner.mem_usage(),
+                "pieces of {piece_size}"
+            );
+        }
+        one_call
     }
 }

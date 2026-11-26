@@ -58,6 +58,10 @@ use arrow::array::BooleanBufferBuilder;
 use async_trait::async_trait;
 use sedona_common::{ExecutionMode, option::SpatialJoinOptions, sedona_internal_err};
 
+/// A probe row with more candidates than this is refined in pieces of this many
+/// candidates, with a chance to yield before each piece.
+const REFINE_PIECE_SIZE: usize = 64;
+
 struct DefaultSpatialIndexInner {
     pub(crate) schema: SchemaRef,
     pub(crate) options: SpatialJoinOptions,
@@ -242,9 +246,101 @@ impl DefaultSpatialIndex {
         distance: &Option<f64>,
         build_batch_positions: &mut Vec<(i32, i32)>,
     ) -> Result<QueryResultMetrics> {
-        let candidate_count = candidates.len();
+        let index_query_results = self.index_query_results(candidates, distance)?;
+        self.refine_in_one_call(
+            probe_wkb,
+            &index_query_results,
+            candidates.len(),
+            build_batch_positions,
+        )
+    }
 
-        let mut index_query_results = Vec::with_capacity(candidate_count);
+    /// Like [`Self::refine`], for a probe row with many candidates: they are refined in
+    /// pieces of [`REFINE_PIECE_SIZE`], yielding between them once the join has worked for
+    /// the yield interval. One row can have thousands of candidates, each of which can be
+    /// slow to evaluate, and a cancelled query only stops when the join yields. The
+    /// refiner prepares the probe once for all the pieces, because preparing a probe can
+    /// cost as much as refining its candidates. Refiners that cannot refine in pieces
+    /// refine the row in one call.
+    async fn refine_in_pieces(
+        &self,
+        probe_wkb: &Wkb<'_>,
+        candidates: &[u32],
+        distance: &Option<f64>,
+        build_batch_positions: &mut Vec<(i32, i32)>,
+        yield_timer: &mut YieldTimer,
+    ) -> Result<QueryResultMetrics> {
+        let candidate_count = candidates.len();
+        let index_query_results = self.index_query_results(candidates, distance)?;
+        let prepared_probe = if index_query_results.len() > REFINE_PIECE_SIZE {
+            self.inner
+                .refiner
+                .prepare_probe(probe_wkb, index_query_results.len())?
+        } else {
+            None
+        };
+        let Some(mut prepared_probe) = prepared_probe else {
+            return self.refine_in_one_call(
+                probe_wkb,
+                &index_query_results,
+                candidate_count,
+                build_batch_positions,
+            );
+        };
+
+        // The row's matches are added to the output only once all its pieces are refined,
+        // so that the output stays consistent if an error or a cancellation stops it.
+        let mut matches = Vec::new();
+        for piece in index_query_results.chunks(REFINE_PIECE_SIZE) {
+            // Read the clock before every piece: after cheap pieces, `step()` would read it
+            // only every few pieces, and the next pieces may be much slower.
+            if yield_timer.due() {
+                yield_timer.yield_now().await;
+            }
+            prepared_probe.refine(piece, &mut matches)?;
+        }
+        let count = matches.len();
+        build_batch_positions.extend(matches);
+        Ok(QueryResultMetrics {
+            count,
+            candidate_count,
+        })
+    }
+
+    /// Refines `index_query_results`, the non-null build geometries of `candidate_count`
+    /// candidates, in one call to the refiner.
+    fn refine_in_one_call(
+        &self,
+        probe_wkb: &Wkb,
+        index_query_results: &[IndexQueryResult],
+        candidate_count: usize,
+        build_batch_positions: &mut Vec<(i32, i32)>,
+    ) -> Result<QueryResultMetrics> {
+        if index_query_results.is_empty() {
+            return Ok(QueryResultMetrics {
+                count: 0,
+                candidate_count,
+            });
+        }
+
+        let results = self.inner.refiner.refine(probe_wkb, index_query_results)?;
+        let num_results = results.len();
+        build_batch_positions.extend(results);
+
+        Ok(QueryResultMetrics {
+            count: num_results,
+            candidate_count,
+        })
+    }
+
+    /// The build geometries of `candidates` to refine a probe against, without the null
+    /// ones.
+    fn index_query_results(
+        &self,
+        candidates: &[u32],
+        distance: &Option<f64>,
+    ) -> Result<Vec<IndexQueryResult<'_, '_>>> {
+        let mut index_query_results = Vec::with_capacity(candidates.len());
         for data_idx in candidates {
             let pos = self.inner.data_id_to_batch_pos[*data_idx as usize];
             let (batch_idx, row_idx) = pos;
@@ -267,22 +363,7 @@ impl DefaultSpatialIndex {
                 position: pos,
             });
         }
-
-        if index_query_results.is_empty() {
-            return Ok(QueryResultMetrics {
-                count: 0,
-                candidate_count,
-            });
-        }
-
-        let results = self.inner.refiner.refine(probe_wkb, &index_query_results)?;
-        let num_results = results.len();
-        build_batch_positions.extend(results);
-
-        Ok(QueryResultMetrics {
-            count: num_results,
-            candidate_count,
-        })
+        Ok(index_query_results)
     }
 }
 
@@ -631,9 +712,19 @@ impl SpatialIndex for DefaultSpatialIndex {
             // Refine the candidates retrieved from the r-tree index by evaluating the actual spatial predicate
             let refine_chunk_size = self.inner.options.parallel_refinement_chunk_size;
             if refine_chunk_size == 0 || candidates.len() < refine_chunk_size * 2 {
-                // For small candidate sets, use refine synchronously
-                let metrics =
-                    self.refine(probe_wkb, &candidates, &distance, build_batch_positions)?;
+                // For small candidate sets, refine on this task, in pieces if there are many
+                let metrics = if candidates.len() > REFINE_PIECE_SIZE {
+                    self.refine_in_pieces(
+                        probe_wkb,
+                        &candidates,
+                        &distance,
+                        build_batch_positions,
+                        &mut yield_timer,
+                    )
+                    .await?
+                } else {
+                    self.refine(probe_wkb, &candidates, &distance, build_batch_positions)?
+                };
                 probe_indices.extend(std::iter::repeat_n(row_idx as u32, metrics.count));
                 total_count += metrics.count;
                 total_candidates_count += metrics.candidate_count;
@@ -721,7 +812,10 @@ mod tests {
     use futures::Stream;
     use geo::Haversine;
     use geo_traits::Dimensions;
-    use sedona_common::option::{ExecutionMode, SpatialJoinOptions};
+    use rstest::rstest;
+    use sedona_common::option::{
+        ExecutionMode, SpatialJoinDebugOptions, SpatialJoinOptions, SpatialLibrary,
+    };
     use sedona_geometry::wkb_factory::write_wkb_empty_point;
     use sedona_schema::datatypes::WKB_GEOMETRY;
     use sedona_testing::create::create_array;
@@ -2160,6 +2254,145 @@ mod tests {
         assert_eq!(metrics.count, 3);
         assert_eq!(next_idx, 1); // Only processed 1 probe
         assert_eq!(probe_indices, vec![0, 0, 0]);
+    }
+
+    /// Polls `future` to completion, and counts how often it returns `Pending`.
+    async fn poll_counting_pending<F: std::future::Future>(future: F) -> (usize, F::Output) {
+        let mut future = std::pin::pin!(future);
+        let mut pending = 0;
+        let output = std::future::poll_fn(|cx| {
+            let poll = future.as_mut().poll(cx);
+            if poll.is_pending() {
+                pending += 1;
+            }
+            poll
+        })
+        .await;
+        (pending, output)
+    }
+
+    fn yield_at_every_check(execution_mode: ExecutionMode) -> SpatialJoinOptions {
+        SpatialJoinOptions {
+            execution_mode,
+            debug: SpatialJoinDebugOptions {
+                yield_interval_ms: Some(0),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// A probe row with more than `REFINE_PIECE_SIZE` candidates is refined in pieces, with
+    /// a chance to yield before each one, but still as one row: it is not split between
+    /// calls, and its matches are those of one call to the refiner, in the same order.
+    #[rstest]
+    #[tokio::test]
+    async fn test_query_batch_refines_a_row_in_pieces(
+        #[values(
+            ExecutionMode::PrepareNone,
+            ExecutionMode::PrepareBuild,
+            ExecutionMode::PrepareProbe,
+            ExecutionMode::Speculative(20)
+        )]
+        execution_mode: ExecutionMode,
+    ) {
+        // 129 candidates per probe row, all matching: pieces of 64, 64 and 1.
+        let build_geoms = vec![Some("POINT (0 0)"); 129];
+        let probe_geoms = &[Some("POLYGON ((-1 -1, 1 -1, 1 1, -1 1, -1 -1))"); 2];
+        let probe_batch = create_probe_batch(probe_geoms);
+
+        // The matches of one call to the refiner: geo refines a probe in one call in
+        // `PrepareProbe` mode, and the candidates come in the same order from the index.
+        let one_call_options = SpatialJoinOptions {
+            spatial_library: SpatialLibrary::Geo,
+            execution_mode: ExecutionMode::PrepareProbe,
+            ..Default::default()
+        };
+        let one_call = setup_index_for_batch_test(&build_geoms, one_call_options).await;
+        let mut expected = Vec::new();
+        one_call
+            .query_batch(
+                &probe_batch,
+                0..1,
+                usize::MAX,
+                &mut expected,
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(expected.len(), 129);
+
+        let index =
+            setup_index_for_batch_test(&build_geoms, yield_at_every_check(execution_mode)).await;
+        let mut build_batch_positions = Vec::new();
+        let mut probe_indices = Vec::new();
+        let (pending, result) = poll_counting_pending(index.query_batch(
+            &probe_batch,
+            0..2,
+            64,
+            &mut build_batch_positions,
+            &mut probe_indices,
+        ))
+        .await;
+        let (metrics, next_idx) = result.unwrap();
+        // With the interval at 0, the join yields before each of the 3 pieces.
+        assert!(pending >= 3, "{pending}");
+        // The first row has more matches than `max_result_size`, but is not split.
+        assert_eq!(next_idx, 1);
+        assert_eq!(metrics.count, 129);
+        assert_eq!(build_batch_positions, expected);
+        assert_eq!(probe_indices, vec![0; 129]);
+
+        let mut build_batch_positions = Vec::new();
+        let mut probe_indices = Vec::new();
+        let (metrics, next_idx) = index
+            .query_batch(
+                &probe_batch,
+                1..2,
+                64,
+                &mut build_batch_positions,
+                &mut probe_indices,
+            )
+            .await
+            .unwrap();
+        assert_eq!(next_idx, 2);
+        assert_eq!(metrics.count, 129);
+        assert_eq!(build_batch_positions, expected);
+        assert_eq!(probe_indices, vec![1; 129]);
+    }
+
+    /// A cancelled query drops `query_batch` while it yields, possibly between two pieces
+    /// of a row. The output must then hold no matches of that row without their probe
+    /// indices.
+    #[tokio::test]
+    async fn test_query_batch_dropped_mid_row_leaves_outputs_consistent() {
+        let build_geoms = vec![Some("POINT (0 0)"); 129];
+        let probe_batch = create_probe_batch(&[Some("POLYGON ((-1 -1, 1 -1, 1 1, -1 1, -1 -1))")]);
+        let index = setup_index_for_batch_test(
+            &build_geoms,
+            yield_at_every_check(ExecutionMode::PrepareBuild),
+        )
+        .await;
+
+        let mut build_batch_positions = Vec::new();
+        let mut probe_indices = Vec::new();
+        {
+            let mut future = std::pin::pin!(index.query_batch(
+                &probe_batch,
+                0..1,
+                usize::MAX,
+                &mut build_batch_positions,
+                &mut probe_indices,
+            ));
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            // It yields at the start of the row and before the first piece, and once more
+            // before the second piece, after refining the first one.
+            for _ in 0..3 {
+                assert!(future.as_mut().poll(&mut cx).is_pending());
+            }
+        }
+        assert_eq!(build_batch_positions.len(), probe_indices.len());
+        assert!(build_batch_positions.is_empty());
     }
 
     #[tokio::test]
