@@ -191,10 +191,65 @@ impl TgRefiner {
             exec_mode_selector,
         })
     }
+
+    fn refine_prepare_build(
+        &self,
+        probe: &wkb::reader::Wkb<'_>,
+        index_query_results: &[IndexQueryResult],
+    ) -> Result<Vec<(i32, i32)>> {
+        let mut build_batch_positions = Vec::with_capacity(index_query_results.len());
+        let probe_geom = tg::Geom::parse_wkb(probe.buf(), self.index_type)?;
+        for index_result in index_query_results {
+            let (build_geom, is_newly_created) =
+                self.prepared_geoms
+                    .get_or_create(index_result.geom_idx, || {
+                        let geom = tg::Geom::parse_wkb(index_result.wkb.buf(), self.index_type)?;
+                        Ok(Some(geom))
+                    })?;
+            let Some(build_geom) = build_geom else {
+                continue;
+            };
+            if is_newly_created {
+                let prep_geom_size = build_geom.memsize();
+                self.mem_usage.fetch_add(prep_geom_size, Ordering::Relaxed);
+            }
+            if self
+                .evaluator
+                .evaluate(build_geom, &probe_geom, index_result.distance)?
+            {
+                build_batch_positions.push(index_result.position);
+            }
+        }
+        Ok(build_batch_positions)
+    }
+
+    fn refine_not_prepare_build(
+        &self,
+        probe: &wkb::reader::Wkb<'_>,
+        index_query_results: &[IndexQueryResult],
+        probe_index_type: tg::IndexType,
+    ) -> Result<Vec<(i32, i32)>> {
+        let mut build_batch_positions = Vec::with_capacity(index_query_results.len());
+        let probe_geom = tg::Geom::parse_wkb(probe.buf(), probe_index_type)?;
+        for index_result in index_query_results {
+            let build_geom = tg::Geom::parse_wkb(index_result.wkb.buf(), tg::IndexType::Unindexed)?;
+            if self
+                .evaluator
+                .evaluate(&build_geom, &probe_geom, index_result.distance)?
+            {
+                build_batch_positions.push(index_result.position);
+            }
+        }
+        Ok(build_batch_positions)
+    }
 }
 
-/// A probe parsed by a [`TgRefiner`] in its execution mode, for refining candidates
-/// against it in one or several calls.
+/// A probe parsed by a [`TgRefiner`] in its execution mode, for refining its candidates
+/// in several calls.
+///
+/// Its loops are those of `refine_prepare_build` and `refine_not_prepare_build`. `refine`
+/// keeps its own copy: it runs for every probe row, and sharing the loops with this type
+/// costs about 1% more instructions on joins whose rows have a single candidate.
 enum TgPreparedProbe<'a> {
     /// Build geometries are parsed once and cached in the refiner.
     PrepareBuild {
@@ -231,9 +286,11 @@ impl<'a> TgPreparedProbe<'a> {
             }
         }
     }
+}
 
-    fn refine_into(
-        &self,
+impl PreparedProbe for TgPreparedProbe<'_> {
+    fn refine(
+        &mut self,
         index_query_results: &[IndexQueryResult],
         matches: &mut Vec<(i32, i32)>,
     ) -> Result<()> {
@@ -290,25 +347,27 @@ impl<'a> TgPreparedProbe<'a> {
     }
 }
 
-impl PreparedProbe for TgPreparedProbe<'_> {
-    fn refine(
-        &mut self,
-        index_query_results: &[IndexQueryResult],
-        matches: &mut Vec<(i32, i32)>,
-    ) -> Result<()> {
-        self.refine_into(index_query_results, matches)
-    }
-}
-
 impl IndexQueryResultRefiner for TgRefiner {
     fn refine(
         &self,
         probe: &Wkb<'_>,
         index_query_results: &[IndexQueryResult],
     ) -> Result<Vec<(i32, i32)>> {
-        let mut matches = Vec::with_capacity(index_query_results.len());
-        TgPreparedProbe::try_new(self, probe)?.refine_into(index_query_results, &mut matches)?;
-        Ok(matches)
+        let exec_mode = self.actual_execution_mode();
+        match exec_mode {
+            ExecutionMode::PrepareNone => {
+                self.refine_not_prepare_build(probe, index_query_results, tg::IndexType::Unindexed)
+            }
+            ExecutionMode::PrepareBuild => self.refine_prepare_build(probe, index_query_results),
+            ExecutionMode::PrepareProbe => {
+                self.refine_not_prepare_build(probe, index_query_results, self.index_type)
+            }
+            ExecutionMode::Speculative(_) => {
+                sedona_internal_err!(
+                    "Speculative execution mode should be translated to other execution modes"
+                )
+            }
+        }
     }
 
     fn prepare_probe<'a>(

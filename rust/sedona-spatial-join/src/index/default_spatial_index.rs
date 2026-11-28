@@ -309,6 +309,9 @@ impl DefaultSpatialIndex {
 
     /// Refines `index_query_results`, the non-null build geometries of `candidate_count`
     /// candidates, in one call to the refiner.
+    // Inlined, like `index_query_results`, so that `refine` costs no more than it did as a
+    // single function: probe rows with a few candidates go through it for every row.
+    #[inline(always)]
     fn refine_in_one_call(
         &self,
         probe_wkb: &Wkb,
@@ -335,6 +338,7 @@ impl DefaultSpatialIndex {
 
     /// The build geometries of `candidates` to refine a probe against, without the null
     /// ones.
+    #[inline(always)]
     fn index_query_results(
         &self,
         candidates: &[u32],

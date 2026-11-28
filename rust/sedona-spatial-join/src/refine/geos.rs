@@ -245,10 +245,87 @@ impl GeosRefiner {
             exec_mode_selector,
         }
     }
+
+    fn refine_prepare_none(
+        &self,
+        probe: &Wkb<'_>,
+        index_query_results: &[IndexQueryResult],
+    ) -> Result<Vec<(i32, i32)>> {
+        let mut build_batch_positions = Vec::with_capacity(index_query_results.len());
+        let probe_geom = wkb_to_geos_geometry(probe)?;
+
+        for index_result in index_query_results {
+            if self
+                .evaluator
+                .evaluate(index_result.wkb, &probe_geom, index_result.distance)?
+            {
+                build_batch_positions.push(index_result.position);
+            }
+        }
+        Ok(build_batch_positions)
+    }
+
+    fn refine_prepare_build(
+        &self,
+        probe: &Wkb<'_>,
+        index_query_results: &[IndexQueryResult],
+    ) -> Result<Vec<(i32, i32)>> {
+        let mut build_batch_positions = Vec::with_capacity(index_query_results.len());
+        let probe_geom = wkb_to_geos_geometry(probe)?;
+
+        for index_result in index_query_results {
+            let (prepared_geom, is_newly_created) = self
+                .prepared_geoms
+                .get_or_create(index_result.geom_idx, || {
+                    OwnedPreparedGeometry::try_from_wkb(index_result.wkb).map(Some)
+                })?;
+            let Some(prepared_geom) = prepared_geom else {
+                continue;
+            };
+            if is_newly_created {
+                let prep_geom_size = estimate_prep_geom_in_mem_size(index_result.wkb);
+                self.mem_usage.fetch_add(prep_geom_size, Ordering::Relaxed);
+            }
+            if self.evaluator.evaluate_prepare_build(
+                prepared_geom,
+                &probe_geom,
+                index_result.distance,
+            )? {
+                build_batch_positions.push(index_result.position);
+            }
+        }
+        Ok(build_batch_positions)
+    }
+
+    fn refine_prepare_probe(
+        &self,
+        probe: &Wkb<'_>,
+        index_query_results: &[IndexQueryResult],
+    ) -> Result<Vec<(i32, i32)>> {
+        let mut build_batch_positions = Vec::with_capacity(index_query_results.len());
+        let probe_prepared = OwnedPreparedGeometry::try_from_wkb(probe)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        for index_result in index_query_results {
+            if self.evaluator.evaluate_prepare_probe(
+                index_result.wkb,
+                &probe_prepared,
+                index_result.distance,
+            )? {
+                build_batch_positions.push(index_result.position);
+            }
+        }
+        Ok(build_batch_positions)
+    }
 }
 
 /// A probe converted or prepared by a [`GeosRefiner`] in its execution mode, for refining
-/// candidates against it in one or several calls.
+/// its candidates in several calls.
+///
+/// Its loops are those of `refine_prepare_none`, `refine_prepare_build` and
+/// `refine_prepare_probe`. `refine` keeps its own copy: it runs for every probe row, and
+/// sharing the loops with this type costs about 1% more instructions on joins whose rows
+/// have a single candidate.
 enum GeosPreparedProbe<'a> {
     /// The probe as a GEOS geometry, evaluated against each candidate's WKB.
     Unprepared {
@@ -291,9 +368,11 @@ impl<'a> GeosPreparedProbe<'a> {
             }
         }
     }
+}
 
-    fn refine_into(
-        &self,
+impl PreparedProbe for GeosPreparedProbe<'_> {
+    fn refine(
+        &mut self,
         index_query_results: &[IndexQueryResult],
         matches: &mut Vec<(i32, i32)>,
     ) -> Result<()> {
@@ -359,16 +438,6 @@ impl<'a> GeosPreparedProbe<'a> {
     }
 }
 
-impl PreparedProbe for GeosPreparedProbe<'_> {
-    fn refine(
-        &mut self,
-        index_query_results: &[IndexQueryResult],
-        matches: &mut Vec<(i32, i32)>,
-    ) -> Result<()> {
-        self.refine_into(index_query_results, matches)
-    }
-}
-
 fn estimate_prep_geom_in_mem_size(wkb: &Wkb<'_>) -> usize {
     // TODO: This is a rough estimate of the memory usage of the prepared geometry and
     // may not be accurate.
@@ -382,9 +451,17 @@ impl IndexQueryResultRefiner for GeosRefiner {
         probe: &Wkb<'_>,
         index_query_results: &[IndexQueryResult],
     ) -> Result<Vec<(i32, i32)>> {
-        let mut matches = Vec::with_capacity(index_query_results.len());
-        GeosPreparedProbe::try_new(self, probe)?.refine_into(index_query_results, &mut matches)?;
-        Ok(matches)
+        let exec_mode = self.actual_execution_mode();
+        match exec_mode {
+            ExecutionMode::PrepareNone => self.refine_prepare_none(probe, index_query_results),
+            ExecutionMode::PrepareBuild => self.refine_prepare_build(probe, index_query_results),
+            ExecutionMode::PrepareProbe => self.refine_prepare_probe(probe, index_query_results),
+            ExecutionMode::Speculative(_) => {
+                sedona_internal_err!(
+                    "Speculative execution mode should be translated to other execution modes"
+                )
+            }
+        }
     }
 
     fn prepare_probe<'a>(

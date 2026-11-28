@@ -105,8 +105,11 @@ fn should_prepare_probe(probe_wkb_len: usize, num_candidates: usize) -> bool {
     probe_wkb_len > (32 * 2 * size_of::<f64>()) || num_candidates > 20
 }
 
-/// A probe read (and maybe indexed) by a [`GeographyRefiner`], for refining candidates
-/// against it in one or several calls.
+/// A probe read (and maybe indexed) by a [`GeographyRefiner`], for refining its candidates
+/// in several calls.
+///
+/// Its loops are those of `refine`, which keeps its own copy, for the reason given on the
+/// tg and GEOS prepared probes.
 struct GeographyPreparedProbe<'a> {
     refiner: &'a GeographyRefiner,
     op: Op,
@@ -138,8 +141,10 @@ impl<'a> GeographyPreparedProbe<'a> {
             probe_geog,
         })
     }
+}
 
-    fn refine_into(
+impl PreparedProbe for GeographyPreparedProbe<'_> {
+    fn refine(
         &mut self,
         index_query_results: &[IndexQueryResult],
         results: &mut Vec<(i32, i32)>,
@@ -232,16 +237,6 @@ impl<'a> GeographyPreparedProbe<'a> {
     }
 }
 
-impl PreparedProbe for GeographyPreparedProbe<'_> {
-    fn refine(
-        &mut self,
-        index_query_results: &[IndexQueryResult],
-        matches: &mut Vec<(i32, i32)>,
-    ) -> Result<()> {
-        self.refine_into(index_query_results, matches)
-    }
-}
-
 impl IndexQueryResultRefiner for GeographyRefiner {
     fn refine(
         &self,
@@ -249,8 +244,94 @@ impl IndexQueryResultRefiner for GeographyRefiner {
         index_query_results: &[IndexQueryResult],
     ) -> Result<Vec<(i32, i32)>> {
         let mut results = Vec::with_capacity(index_query_results.len());
-        GeographyPreparedProbe::try_new(self, probe, index_query_results.len())?
-            .refine_into(index_query_results, &mut results)?;
+        let mut op = Op::new(self.op_type);
+
+        // We may want thread local factories/build_geog/probe_geog here
+        let mut factory = GeographyFactory::new();
+        let mut probe_geog = factory
+            .from_wkb(probe.buf())
+            .map_err(|e| exec_datafusion_err!("{e}"))?;
+
+        let mut build_geog = Geography::new();
+
+        if should_prepare_probe(probe.buf().len(), index_query_results.len()) {
+            probe_geog
+                .prepare()
+                .map_err(|e| exec_datafusion_err!("{e}"))?;
+        }
+
+        if !self.prepared_geoms.is_empty() {
+            // We're in prepared build mode
+            for result in index_query_results {
+                let (prepared_build_geom, is_newly_inserted) =
+                    self.prepared_geoms.get_or_create(result.geom_idx, || {
+                        // Basically, prepare anything except points on the build side
+                        if result.wkb.buf().len() > 32 {
+                            let mut geog = factory
+                                .from_wkb(result.wkb.buf())
+                                .map_err(|e| exec_datafusion_err!("{e}"))?;
+                            geog.prepare().map_err(|e| exec_datafusion_err!("{e}"))?;
+                            Ok(Some(unsafe {
+                                // Safety: the evaluated batches keep the required WKB alive. The
+                                // refiner always outlives the evaluated batches.
+                                std::mem::transmute::<Geography<'_>, Geography<'static>>(geog)
+                            }))
+                        } else {
+                            Ok(None)
+                        }
+                    })?;
+
+                let build_geog_ref = if let Some(prepared_geog) = prepared_build_geom {
+                    if is_newly_inserted {
+                        self.mem_used
+                            .fetch_add(prepared_geog.mem_used(), Ordering::Relaxed);
+                    }
+
+                    prepared_geog
+                } else {
+                    factory
+                        .init_from_wkb(result.wkb.buf(), &mut build_geog)
+                        .map_err(|e| exec_datafusion_err!("{e}"))?;
+                    &build_geog
+                };
+
+                let eval = if matches!(self.op_type, OpType::DWithin) {
+                    if let Some(distance) = result.distance {
+                        op.eval_binary_distance_predicate(build_geog_ref, &probe_geog, distance)
+                    } else {
+                        Ok(false)
+                    }
+                } else {
+                    op.eval_binary_predicate(build_geog_ref, &probe_geog)
+                };
+
+                if eval.map_err(|e| exec_datafusion_err!("{e}"))? {
+                    results.push(result.position);
+                }
+            }
+        } else {
+            // We are not in prepared build mode
+            for result in index_query_results {
+                factory
+                    .init_from_wkb(result.wkb.buf(), &mut build_geog)
+                    .map_err(|e| exec_datafusion_err!("{e}"))?;
+
+                let eval = if matches!(self.op_type, OpType::DWithin) {
+                    if let Some(distance) = result.distance {
+                        op.eval_binary_distance_predicate(&build_geog, &probe_geog, distance)
+                    } else {
+                        Ok(false)
+                    }
+                } else {
+                    op.eval_binary_predicate(&build_geog, &probe_geog)
+                };
+
+                if eval.map_err(|e| exec_datafusion_err!("{e}"))? {
+                    results.push(result.position);
+                }
+            }
+        }
+
         Ok(results)
     }
 

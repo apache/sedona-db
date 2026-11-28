@@ -114,25 +114,15 @@ impl GeoRefiner {
         index_query_results: &[IndexQueryResult],
     ) -> Result<Vec<(i32, i32)>> {
         let mut build_batch_positions = Vec::with_capacity(index_query_results.len());
-        self.refine_prepare_none_into(probe, index_query_results, &mut build_batch_positions)?;
-        Ok(build_batch_positions)
-    }
-
-    fn refine_prepare_none_into(
-        &self,
-        probe: &Wkb<'_>,
-        index_query_results: &[IndexQueryResult],
-        matches: &mut Vec<(i32, i32)>,
-    ) -> Result<()> {
         for index_result in index_query_results {
             if self
                 .evaluator
                 .evaluate(index_result.wkb, probe, index_result.distance)?
             {
-                matches.push(index_result.position);
+                build_batch_positions.push(index_result.position);
             }
         }
-        Ok(())
+        Ok(build_batch_positions)
     }
 
     fn refine_prepare_probe(
@@ -162,6 +152,9 @@ impl GeoRefiner {
 
 /// A probe that a [`GeoRefiner`] evaluates as it is, without preparing anything, for
 /// refining its candidates in several calls.
+///
+/// Its loop is that of `refine_prepare_none`. `refine` keeps its own copy, for the reason
+/// given on the tg and GEOS prepared probes.
 struct GeoUnpreparedProbe<'a, 'b> {
     refiner: &'a GeoRefiner,
     probe: &'a Wkb<'b>,
@@ -173,8 +166,16 @@ impl PreparedProbe for GeoUnpreparedProbe<'_, '_> {
         index_query_results: &[IndexQueryResult],
         matches: &mut Vec<(i32, i32)>,
     ) -> Result<()> {
-        self.refiner
-            .refine_prepare_none_into(self.probe, index_query_results, matches)
+        for index_result in index_query_results {
+            if self.refiner.evaluator.evaluate(
+                index_result.wkb,
+                self.probe,
+                index_result.distance,
+            )? {
+                matches.push(index_result.position);
+            }
+        }
+        Ok(())
     }
 }
 
