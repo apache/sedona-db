@@ -796,6 +796,9 @@ impl SpatialIndex for DefaultSpatialIndex {
 mod tests {
     use crate::{
         operand_evaluator::EvaluatedGeometryArray,
+        refine::{
+            DefaultIndexQueryResultRefinerFactory, IndexQueryResultRefinerFactory, PreparedProbe,
+        },
         spatial_predicate::{KNNPredicate, RelationPredicate, SpatialRelationType},
     };
     use std::pin::Pin;
@@ -2124,6 +2127,19 @@ mod tests {
         build_geoms: &[Option<&str>],
         options: SpatialJoinOptions,
     ) -> SpatialIndexRef {
+        setup_index_with_refiner_factory(
+            build_geoms,
+            options,
+            Arc::new(DefaultIndexQueryResultRefinerFactory),
+        )
+        .await
+    }
+
+    async fn setup_index_with_refiner_factory(
+        build_geoms: &[Option<&str>],
+        options: SpatialJoinOptions,
+        refiner_factory: Arc<dyn IndexQueryResultRefinerFactory>,
+    ) -> SpatialIndexRef {
         let metrics = SpatialJoinBuildMetrics::default();
         let spatial_predicate = SpatialPredicate::Relation(RelationPredicate::new(
             Arc::new(Column::new("left", 0)),
@@ -2144,7 +2160,8 @@ mod tests {
             1,
             metrics,
         )
-        .unwrap();
+        .unwrap()
+        .with_refiner_factory(refiner_factory);
 
         let geom_array = create_array(build_geoms, &WKB_GEOMETRY);
         let batch = RecordBatch::try_new(
@@ -2397,6 +2414,177 @@ mod tests {
         }
         assert_eq!(build_batch_positions.len(), probe_indices.len());
         assert!(build_batch_positions.is_empty());
+    }
+
+    /// How a refiner was asked to refine probe rows.
+    #[derive(Debug, Default)]
+    struct RefineCalls {
+        /// Calls to `prepare_probe`
+        prepared: usize,
+        /// Candidates refined by each call to `PreparedProbe::refine`
+        pieces: Vec<usize>,
+        /// Candidates refined by each call to `IndexQueryResultRefiner::refine`
+        one_calls: Vec<usize>,
+    }
+
+    /// A refiner that matches every candidate and records how it is called. Refining the
+    /// piece numbered `failing_piece` (from 0, counting all rows) fails.
+    #[derive(Debug, Clone)]
+    struct RecordingRefiner {
+        calls: Arc<Mutex<RefineCalls>>,
+        failing_piece: Option<usize>,
+    }
+
+    struct RecordingPreparedProbe<'a> {
+        refiner: &'a RecordingRefiner,
+    }
+
+    impl PreparedProbe for RecordingPreparedProbe<'_> {
+        fn refine(
+            &mut self,
+            index_query_results: &[IndexQueryResult],
+            matches: &mut Vec<(i32, i32)>,
+        ) -> Result<()> {
+            let mut calls = self.refiner.calls.lock();
+            if Some(calls.pieces.len()) == self.refiner.failing_piece {
+                return sedona_internal_err!("failing piece");
+            }
+            calls.pieces.push(index_query_results.len());
+            matches.extend(index_query_results.iter().map(|result| result.position));
+            Ok(())
+        }
+    }
+
+    impl IndexQueryResultRefiner for RecordingRefiner {
+        fn refine(
+            &self,
+            _probe: &Wkb<'_>,
+            index_query_results: &[IndexQueryResult],
+        ) -> Result<Vec<(i32, i32)>> {
+            let mut calls = self.calls.lock();
+            calls.one_calls.push(index_query_results.len());
+            Ok(index_query_results
+                .iter()
+                .map(|result| result.position)
+                .collect())
+        }
+
+        fn prepare_probe<'a>(
+            &'a self,
+            _probe: &'a Wkb<'_>,
+            _num_candidates: usize,
+        ) -> Result<Option<Box<dyn PreparedProbe + 'a>>> {
+            self.calls.lock().prepared += 1;
+            Ok(Some(Box::new(RecordingPreparedProbe { refiner: self })))
+        }
+
+        fn estimate_max_memory_usage(&self, _build_stats: &GeoStatistics) -> usize {
+            0
+        }
+
+        fn mem_usage(&self) -> usize {
+            0
+        }
+
+        fn actual_execution_mode(&self) -> ExecutionMode {
+            ExecutionMode::PrepareNone
+        }
+
+        fn need_more_probe_stats(&self) -> bool {
+            false
+        }
+
+        fn merge_probe_stats(&self, _stats: GeoStatistics) {}
+    }
+
+    impl IndexQueryResultRefinerFactory for RecordingRefiner {
+        fn create_refiner(
+            &self,
+            _predicate: &SpatialPredicate,
+            _options: SpatialJoinOptions,
+            _num_build_geoms: usize,
+            _build_stats: GeoStatistics,
+        ) -> Result<Arc<dyn IndexQueryResultRefiner>> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+
+    /// An index over 129 build points, all candidates of the probe rows of
+    /// `create_probe_batch(&[...; n])`, whose refiner is `refiner`.
+    async fn setup_index_with_recording_refiner(refiner: &RecordingRefiner) -> SpatialIndexRef {
+        setup_index_with_refiner_factory(
+            &vec![Some("POINT (0 0)"); 129],
+            yield_at_every_check(ExecutionMode::PrepareNone),
+            Arc::new(refiner.clone()),
+        )
+        .await
+    }
+
+    /// A probe row with many candidates is prepared once, and refined in pieces of
+    /// `REFINE_PIECE_SIZE`, with a yield at the start of the row and before each piece.
+    #[tokio::test]
+    async fn test_query_batch_prepares_a_row_once_and_refines_it_in_pieces() {
+        let refiner = RecordingRefiner {
+            calls: Default::default(),
+            failing_piece: None,
+        };
+        let index = setup_index_with_recording_refiner(&refiner).await;
+        let probe_batch =
+            create_probe_batch(&[Some("POLYGON ((-1 -1, 1 -1, 1 1, -1 1, -1 -1))"); 2]);
+
+        let mut build_batch_positions = Vec::new();
+        let mut probe_indices = Vec::new();
+        let (pending, result) = poll_counting_pending(index.query_batch(
+            &probe_batch,
+            0..2,
+            usize::MAX,
+            &mut build_batch_positions,
+            &mut probe_indices,
+        ))
+        .await;
+        let (metrics, next_idx) = result.unwrap();
+        assert_eq!(next_idx, 2);
+        assert_eq!(metrics.count, 258);
+        assert_eq!(metrics.candidate_count, 258);
+        assert_eq!(probe_indices.len(), 258);
+
+        let calls = refiner.calls.lock();
+        assert_eq!(calls.prepared, 2);
+        assert_eq!(calls.pieces, vec![64, 64, 1, 64, 64, 1]);
+        assert!(calls.one_calls.is_empty(), "{:?}", calls.one_calls);
+        // With the interval at 0, each of the 2 rows yields at its start and before each
+        // of its 3 pieces.
+        assert_eq!(pending, 8);
+    }
+
+    /// When refining a piece of a row fails, none of the row's matches are added to the
+    /// output, which keeps the matches of the rows before it.
+    #[tokio::test]
+    async fn test_query_batch_error_mid_row_adds_none_of_the_row() {
+        // The second piece of the second row fails.
+        let refiner = RecordingRefiner {
+            calls: Default::default(),
+            failing_piece: Some(4),
+        };
+        let index = setup_index_with_recording_refiner(&refiner).await;
+        let probe_batch =
+            create_probe_batch(&[Some("POLYGON ((-1 -1, 1 -1, 1 1, -1 1, -1 -1))"); 2]);
+
+        let mut build_batch_positions = Vec::new();
+        let mut probe_indices = Vec::new();
+        let result = index
+            .query_batch(
+                &probe_batch,
+                0..2,
+                usize::MAX,
+                &mut build_batch_positions,
+                &mut probe_indices,
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(refiner.calls.lock().pieces, vec![64, 64, 1, 64]);
+        assert_eq!(build_batch_positions.len(), 129);
+        assert_eq!(probe_indices, vec![0; 129]);
     }
 
     #[tokio::test]
