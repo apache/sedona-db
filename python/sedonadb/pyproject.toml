@@ -40,6 +40,7 @@ test = [
     "geoarrow-c>=0.4.0",
     "geoarrow-pyarrow>=0.3.0",
     "geopandas",
+    "mypy",
     "pandas",
     "polars",
     # Raster export tests need the inline binary view fix in Arrow 25.
@@ -62,7 +63,7 @@ geopandas = [
 build = "cp310-*"
 # Set here rather than via CIBW_TEST_REQUIRES in the workflow: environment
 # variables take precedence over the overrides below.
-test-requires = ["pyarrow>=25.0.0", "pytest", "adbc_driver_manager", "geoarrow-pyarrow", "geopandas", "duckdb"]
+test-requires = ["pyarrow>=25.0.0", "pytest", "mypy", "adbc_driver_manager", "geoarrow-pyarrow", "geopandas", "duckdb"]
 
 [tool.maturin]
 features = ["pyo3/extension-module", "pyo3/abi3-py310"]
