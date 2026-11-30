@@ -39,6 +39,14 @@ when sorted; explicitly calling `SD_Order` for such a type is an error. Custom
 types can enable sorting by registering an `SD_Order` kernel that returns a
 native ordering key whose type has no `SD_Order` overload.
 
+Spatial ordering keys are not unique: different geometries can have the same
+first coordinate or map to the same cell. For pagination, compare explicit
+`SD_Order(geom)` keys in both the filter and `ORDER BY`, and include a unique
+tie-breaker. To retain WKB byte ordering, use `ORDER BY ST_AsBinary(geom)`.
+Implicit geometry comparisons and equality operations are rejected; see
+[geometry comparison and equality](../../working-with-sql-sedonadb.md#geometry-comparison-and-equality)
+for explicit alternatives.
+
 ## Examples
 
 ```sql

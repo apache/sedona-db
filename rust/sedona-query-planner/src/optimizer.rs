@@ -20,6 +20,7 @@ use crate::ensure_loaded::EnsureLoadedOptimizerRule;
 use crate::logical_plan_node::SpatialJoinPlanNode;
 use crate::push_down_leaf_projections::PushDownLeafProjections;
 use crate::reconcile_union_crs::ReconcileUnionCrs;
+use crate::reject_geometry_comparisons::RejectGeometryComparisons;
 use crate::spatial_expr_utils::{
     KNNJoinQuerySide, collect_spatial_predicate_names, find_knn_query_side,
 };
@@ -32,7 +33,9 @@ use datafusion_expr::logical_plan::Extension;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{BinaryExpr, Expr, Operator};
 use datafusion_expr::{Filter, Join, JoinType, LogicalPlan};
-use datafusion_optimizer::{AnalyzerRule, ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule};
+use datafusion_optimizer::{
+    Analyzer, AnalyzerRule, ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule,
+};
 use sedona_common::option::SedonaOptions;
 use sedona_common::{sedona_internal_datafusion_err, sedona_internal_err};
 use sedona_expr::aggregate_udf::SedonaAggregateUDF;
@@ -70,8 +73,16 @@ fn reject_ordered_aggregate(expr: Expr) -> Result<Transformed<Expr>> {
 
 /// Register Sedona-specific semantic validation rules.
 pub fn register_sedona_analyzer_rules(
-    session_state_builder: SessionStateBuilder,
+    mut session_state_builder: SessionStateBuilder,
 ) -> Result<SessionStateBuilder> {
+    // Type coercion inserts casts that erase extension metadata. Validate the
+    // original operands first, including comparisons of different WKB storage
+    // types, before they can become ordinary binary comparisons.
+    session_state_builder
+        .analyzer()
+        .get_or_insert_with(Analyzer::new)
+        .rules
+        .insert(0, Arc::new(RejectGeometryComparisons));
     Ok(session_state_builder
         .with_analyzer_rule(Arc::new(RejectOrderedAggregates))
         .with_analyzer_rule(Arc::new(ReconcileUnionCrs)))
