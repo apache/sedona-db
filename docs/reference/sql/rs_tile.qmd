@@ -87,8 +87,7 @@ tile size with a nodata fill. When the band(s) have no nodata value,
 `no_data_value` supplies one.
 
 ::: callout-note
-`RS_Tile` loads OutDb input and copies tile pixels. For lazy OutDb windows
-and streaming `UNNEST` execution, use [RS_LazyTile](rs_lazytile.qmd), which
+`RS_Tile` loads OutDb input and copies tile pixels. For lazy tile views, use [RS_LazyTile](rs_lazytile.qmd), which
 does not support padding.
 :::
 

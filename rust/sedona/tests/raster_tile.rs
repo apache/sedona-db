@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Exercise tile streaming together with Sedona's raster loading rules.
+//! Exercise lazy tiling together with Sedona's raster loading rules.
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::catalog::MemTable;
@@ -26,7 +26,7 @@ use sedona_testing::raster_spec::RasterSpec;
 use std::sync::Arc;
 
 #[tokio::test]
-async fn tile_streaming_composes_with_materialization_and_multiple_partitions() {
+async fn lazy_tiles_preserve_metadata_across_partitions() {
     let ctx = SedonaContext::new_local_interactive().await.unwrap();
     ctx.sql("SET sedona.raster.max_batch_bytes = 12")
         .await
@@ -72,7 +72,7 @@ async fn tile_streaming_composes_with_materialization_and_multiple_partitions() 
         .await
         .unwrap();
     let text = displayable(plan.as_ref()).indent(true).to_string();
-    assert!(text.contains("RasterTileExec"), "{text}");
+    assert!(text.contains("UnnestExec"), "{text}");
     assert!(
         !text.contains("rs_ensureloaded"),
         "metadata-only tiling must stay lazy: {text}"
@@ -108,7 +108,7 @@ async fn tile_streaming_composes_with_materialization_and_multiple_partitions() 
     assert!(displayable(plan.as_ref())
         .indent(true)
         .to_string()
-        .contains("RasterTileExec"));
+        .contains("UnnestExec"));
     let batches = collect(plan, ctx.ctx.task_ctx()).await.unwrap();
     assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
 }
@@ -126,6 +126,7 @@ use std::sync::Mutex;
 #[derive(Debug, Default)]
 struct RecordingLoader {
     requests: Mutex<Vec<ViewEntries>>,
+    load_bytes: Mutex<Vec<usize>>,
 }
 
 #[async_trait]
@@ -140,6 +141,18 @@ impl AsyncRasterLoader for RecordingLoader {
         &self,
         requests: &[&RasterLoadRequest],
     ) -> Result<Vec<RasterLoadResult>, ArrowError> {
+        self.load_bytes.lock().unwrap().push(
+            requests
+                .iter()
+                .map(|req| {
+                    req.view
+                        .as_slice()
+                        .iter()
+                        .map(|v| v.steps as usize)
+                        .product::<usize>()
+                })
+                .sum(),
+        );
         requests
             .iter()
             .map(|req| {
@@ -196,7 +209,7 @@ async fn lazy_context() -> (SedonaContext, Arc<RecordingLoader>) {
 }
 
 #[tokio::test]
-async fn scalar_lists_and_streamed_tiles_do_not_load_pixels() {
+async fn scalar_lists_and_unnested_tiles_do_not_load_pixels() {
     use datafusion_common::cast::{as_list_array, as_struct_array};
     let (ctx, loader) = lazy_context().await;
     for args in ["2, 2", "make_array(1), 2, 2"] {
@@ -229,7 +242,7 @@ async fn scalar_lists_and_streamed_tiles_do_not_load_pixels() {
         assert!(displayable(plan.as_ref())
             .indent(true)
             .to_string()
-            .contains("RasterTileExec"));
+            .contains("UnnestExec"));
         assert_eq!(
             collect(plan, ctx.ctx.task_ctx())
                 .await
@@ -258,7 +271,7 @@ async fn filter_before_loading_reads_only_the_selected_tile() {
         .await
         .unwrap();
     let text = displayable(plan.as_ref()).indent(true).to_string();
-    assert!(text.contains("RasterTileExec"), "{text}");
+    assert!(text.contains("UnnestExec"), "{text}");
     assert!(text.contains("RasterBatchSplitExec"), "{text}");
     let batches = collect(plan, ctx.ctx.task_ctx()).await.unwrap();
     let batch = batches.iter().find(|b| b.num_rows() > 0).unwrap();
@@ -392,4 +405,123 @@ async fn lazy_tile_rejects_padding_and_tile_still_loads_pixels() {
     )
     .unwrap();
     assert!(rasters.get(0).unwrap().band(0).unwrap().is_indb());
+}
+
+#[tokio::test]
+async fn plain_unnest_rebatches_before_pixel_consumption() {
+    let (ctx, loader) = lazy_context().await;
+    ctx.sql("SET sedona.raster.max_batch_bytes = 4")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let plan = ctx.sql("SELECT RS_Value(t.tile, 1, 1, 1) AS value FROM (SELECT UNNEST(RS_LazyTile(rast, 2, 2)) t FROM r)")
+        .await.unwrap().create_physical_plan().await.unwrap();
+    let text = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(text.contains("UnnestExec"), "{text}");
+    assert!(text.contains("RasterBatchSplitExec"), "{text}");
+    assert!(text.contains("rs_ensureloaded"), "{text}");
+    let batches = collect(plan, ctx.ctx.task_ctx()).await.unwrap();
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        6
+    );
+    assert!(
+        batches.len() > 1,
+        "pixel results should arrive in multiple batches"
+    );
+    let values: Vec<f64> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Float64Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(values, vec![0., 2., 4., 10., 12., 14.]);
+    let loads = loader.load_bytes.lock().unwrap();
+    assert!(loads.len() > 1);
+    assert!(loads.iter().all(|&bytes| bytes <= 4), "{loads:?}");
+    assert_eq!(loads.iter().sum::<usize>(), 15);
+}
+
+#[tokio::test]
+async fn indb_tiles_and_retiles_share_the_original_pixel_buffer() {
+    use datafusion_common::cast::as_struct_array;
+    let ctx = SedonaContext::new_local_interactive().await.unwrap();
+    // More than 12 bytes, so Arrow stores this in a shared backing buffer.
+    let source = RasterSpec::d2(5, 3)
+        .crs(None)
+        .band_values(&(0..15u8).collect::<Vec<_>>())
+        .build();
+    let rasters = RasterStructArray::try_new(&source).unwrap();
+    let raster = rasters.get(0).unwrap();
+    let band = raster.band(0).unwrap();
+    let source_ptr = band.nd_buffer().unwrap().buffer.as_ptr();
+    let schema = Arc::new(Schema::new(vec![SedonaType::Raster
+        .to_storage_field("rast", false)
+        .unwrap()]));
+    ctx.ctx
+        .register_batch(
+            "r",
+            RecordBatch::try_new(schema, vec![Arc::new(source.clone())]).unwrap(),
+        )
+        .unwrap();
+    let batches = ctx
+        .sql("SELECT t.tile FROM (SELECT UNNEST(RS_LazyTile(rast, 2, 2)) t FROM r)")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut count = 0;
+    for batch in &batches {
+        let tiles = RasterStructArray::try_new(as_struct_array(batch.column(0)).unwrap()).unwrap();
+        for row in 0..batch.num_rows() {
+            let tile = tiles.get(row).unwrap();
+            let band = tile.band(0).unwrap();
+            assert_eq!(band.nd_buffer().unwrap().buffer.as_ptr(), source_ptr);
+            assert_eq!(band.raw_source_shape(), &[3, 5]);
+            count += 1;
+        }
+    }
+    assert_eq!(count, 6);
+    let batches = ctx
+        .sql(
+            "SELECT u.tile, RS_Value(u.tile, 1, 1, 1) AS value FROM (
+        SELECT UNNEST(RS_LazyTile(t.tile, 1, 1)) u FROM (
+            SELECT UNNEST(RS_LazyTile(rast, 3, 2)) t FROM r
+        ) WHERE t.x = 1 AND t.y = 1
+    ) WHERE u.x = 1",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let batch = batches.iter().find(|batch| batch.num_rows() > 0).unwrap();
+    let tiles = RasterStructArray::try_new(as_struct_array(batch.column(0)).unwrap()).unwrap();
+    let tile = tiles.get(0).unwrap();
+    let band = tile.band(0).unwrap();
+    let buffer = band.nd_buffer().unwrap();
+    assert_eq!(buffer.buffer.as_ptr(), source_ptr);
+    assert_eq!(buffer.offset, 14);
+    assert_eq!(band.view().as_slice()[0].start, 2);
+    assert_eq!(band.view().as_slice()[1].start, 4);
+    assert_eq!(band.shape(), vec![1, 1]);
+    assert_eq!(
+        batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::Float64Array>()
+            .unwrap()
+            .value(0),
+        14.
+    );
 }

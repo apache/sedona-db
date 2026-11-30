@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! RS_Tile UDF - split a raster into a grid of tiles.
+//! RS_Tile and RS_LazyTile UDFs - split a raster into a grid of tiles.
 //!
 //! Mirrors Sedona Spark's `RS_Tile`: a raster is cut into a grid of
 //! `tile_width` x `tile_height` tiles. Spark returns an `Array<Raster>`;
@@ -27,6 +27,8 @@
 //! The last row/column of tiles may not divide evenly: with
 //! `pad_with_nodata = true` the edge tiles are padded to the full tile size with
 //! a nodata fill; otherwise the smaller edge tile is emitted as-is.
+//! RS_LazyTile exposes only unpadded tiles and composes views without copying
+//! backing pixel buffers or loading OutDb sources.
 
 use std::sync::Arc;
 
@@ -34,7 +36,6 @@ use arrow_array::builder::{Int32Builder, NullBufferBuilder, OffsetBufferBuilder}
 use arrow_array::{Array, ArrayRef, ListArray, StructArray};
 use arrow_schema::{DataType, Field, Fields};
 use datafusion_common::cast::{as_boolean_array, as_float64_array, as_int64_array, as_list_array};
-use datafusion_common::config::ConfigOptions;
 use datafusion_common::error::Result;
 use datafusion_common::{ScalarValue, exec_datafusion_err, exec_err};
 use datafusion_expr::{ColumnarValue, Volatility};
@@ -94,7 +95,7 @@ pub fn rs_tile_udf() -> SedonaScalarUDF {
     .with_metadata(NEEDS_PIXELS_METADATA_KEY, "true")
 }
 
-/// Split a raster into unpadded tiles, preserving OutDb bands as lazy views.
+/// Split a raster into unpadded views, sharing InDb buffers and OutDb sources.
 pub fn rs_lazy_tile_udf() -> SedonaScalarUDF {
     SedonaScalarUDF::new(
         "rs_lazytile",
@@ -197,63 +198,6 @@ impl SedonaScalarKernel for RsTile {
         &self,
         arg_types: &[SedonaType],
         args: &[ColumnarValue],
-    ) -> Result<ColumnarValue> {
-        self.invoke_batch_from_args(arg_types, args, &SedonaType::Arrow(DataType::Null), 0, None)
-    }
-
-    fn invoke_batch_from_args(
-        &self,
-        arg_types: &[SedonaType],
-        args: &[ColumnarValue],
-        _return_type: &SedonaType,
-        _num_rows: usize,
-        _config_options: Option<&ConfigOptions>,
-    ) -> Result<ColumnarValue> {
-        self.invoke_tiles(arg_types, args, None)
-    }
-}
-
-/// A bounded run of tiles from one input row. The scalar kernel uses the same
-/// implementation without a cursor; streaming execution resumes at `next`.
-#[derive(Debug)]
-pub(crate) struct TileCursor {
-    pub next: usize,
-    pub total: usize,
-    pub max_tiles: usize,
-    pub max_bytes: u64,
-}
-
-pub(crate) fn tile_batch(
-    arg_types: &[SedonaType],
-    args: &[ColumnarValue],
-    cursor: &mut TileCursor,
-) -> Result<ColumnarValue> {
-    let band_arg = if matches!(
-        arg_types[1].storage_type(),
-        DataType::List(_)
-            | DataType::LargeList(_)
-            | DataType::ListView(_)
-            | DataType::LargeListView(_)
-            | DataType::FixedSizeList(_, _)
-    ) {
-        BandArg::Array
-    } else {
-        BandArg::All
-    };
-    RsTile {
-        lazy: true,
-        band_arg,
-        arg_count: args.len(),
-    }
-    .invoke_tiles(arg_types, args, Some(cursor))
-}
-
-impl RsTile {
-    fn invoke_tiles(
-        &self,
-        arg_types: &[SedonaType],
-        args: &[ColumnarValue],
-        mut cursor: Option<&mut TileCursor>,
     ) -> Result<ColumnarValue> {
         let num_iterations = RasterExecutor::num_iterations_over(args);
         let layout = self.layout();
@@ -382,7 +326,6 @@ impl RsTile {
                 &mut rast_builder,
                 &mut x_builder,
                 &mut y_builder,
-                cursor.as_deref_mut(),
             )?;
 
             valid_list_items.append_non_null();
@@ -446,8 +389,7 @@ fn tile_list_type() -> Result<DataType> {
 
 /// Split one raster into a grid of tiles, appending each tile's grid position to
 /// `x_builder`/`y_builder` and its raster to `rast_builder`. Returns the number
-/// of tiles appended. A cursor restricts the work to the next bounded run;
-/// without one, the whole grid is appended.
+/// of tiles appended.
 ///
 /// Tiles are emitted row-major, matching Spark: `num_tile_x =
 /// ceil(width / tile_width)`, `num_tile_y = ceil(height / tile_height)`, and the
@@ -460,7 +402,6 @@ fn explode_raster_tiles(
     rast_builder: &mut RasterBuilder,
     x_builder: &mut Int32Builder,
     y_builder: &mut Int32Builder,
-    cursor: Option<&mut TileCursor>,
 ) -> Result<usize> {
     if tile_width < 1 || tile_height < 1 {
         return exec_err!(
@@ -498,48 +439,7 @@ fn explode_raster_tiles(
 
     let band_indices = resolve_band_indices(params.bands, raster.num_bands())?;
 
-    let (start, end) = if let Some(cursor) = cursor {
-        cursor.total = num_tiles;
-        // Bound the copied pixels as well as the number of list items. Use the
-        // largest tile's size (including padding and all selected N-D planes).
-        // A tile larger than the budget still makes progress on its own.
-        let mut tile_bytes = 0u64;
-        for &idx in &band_indices {
-            let band = raster.band(idx - 1).context("RS_Tile")?;
-            let shape = band.shape();
-            let planes = shape[..shape.len().saturating_sub(2)]
-                .iter()
-                .fold(1u64, |n, &d| n.saturating_mul(d as u64));
-            let w = if params.pad_with_nodata {
-                tile_w
-            } else {
-                tile_w.min(width)
-            };
-            let h = if params.pad_with_nodata {
-                tile_h
-            } else {
-                tile_h.min(height)
-            };
-            tile_bytes = tile_bytes.saturating_add(
-                planes
-                    .saturating_mul(w as u64)
-                    .saturating_mul(h as u64)
-                    .saturating_mul(band.data_type().byte_size() as u64),
-            );
-        }
-        let by_bytes = usize::try_from(cursor.max_bytes / tile_bytes.max(1))
-            .unwrap_or(usize::MAX)
-            .max(1);
-        let count = cursor.max_tiles.max(1).min(by_bytes);
-        let start = cursor.next;
-        let end = start.saturating_add(count).min(num_tiles);
-        cursor.next = end;
-        (start, end)
-    } else {
-        (0, num_tiles)
-    };
-
-    for index in start..end {
+    for index in 0..num_tiles {
         let tile_y = index / num_tile_x;
         let tile_x = index % num_tile_x;
         let window = TileWindow::new(
@@ -556,7 +456,7 @@ fn explode_raster_tiles(
         y_builder.append_value(tile_y as i32);
     }
 
-    Ok(end - start)
+    Ok(num_tiles)
 }
 
 /// The pixel window one tile copies from the source, plus the tile's output
@@ -682,7 +582,7 @@ fn append_tile(
     Ok(())
 }
 
-/// Append an OutDb window without reading pixels, or copy an InDb/padded tile.
+/// Append a shared tile view for RS_LazyTile, or copy pixels for RS_Tile.
 fn append_tile_band(
     raster: &RasterRefImpl<'_>,
     band_idx: usize,
@@ -723,8 +623,9 @@ fn append_tile_band(
             "RS_Tile: band {band_idx} spatial extent {plane_w}x{plane_h} does not match the raster {width}x{height}"
         );
     }
-    if params.lazy && !band.is_indb() && !window.needs_padding() {
-        // Preserve source coordinates and location. Composing in the visible
+    if params.lazy {
+        // copy_into shares InDb backing buffers and preserves OutDb locations.
+        // Preserve source coordinates. Composing in the visible
         // coordinate system is essential when retiling an existing tile/view.
         let mut crop = ViewEntries::identity_for_shape(&shape).as_slice().to_vec();
         crop[ndim - 2].start = window.y0 as i64;
@@ -742,7 +643,7 @@ fn append_tile_band(
                 ..Default::default()
             },
         )
-        .context("RS_Tile: failed to append OutDb tile")?;
+        .context("RS_LazyTile: failed to append tile view")?;
         return Ok(());
     }
 
@@ -970,7 +871,7 @@ mod tests {
     /// The optional tiling parameters for the core-tiling helper tests.
     fn params(bands: Option<&[i64]>, pad_with_nodata: bool, nodata: Option<f64>) -> TileParams<'_> {
         TileParams {
-            lazy: true,
+            lazy: false,
             bands,
             pad_with_nodata,
             nodata,
@@ -1052,7 +953,6 @@ mod tests {
             &mut rast_builder,
             &mut x_builder,
             &mut y_builder,
-            None,
         )
         .unwrap();
 
@@ -1087,7 +987,15 @@ mod tests {
         })
         .unwrap();
         let source = source_5x3().outdb(&format!("{path}#band=1"), Some("gdal"));
-        let (_, tiles) = explode(&source, 2, 2, params(None, false, None));
+        let (_, tiles) = explode(
+            &source,
+            2,
+            2,
+            TileParams {
+                lazy: true,
+                ..params(None, false, None)
+            },
+        );
         let rasters = RasterStructArray::try_new(as_struct_array(&tiles).unwrap()).unwrap();
         let expected: &[&[u8]] = &[
             &[1, 2, 6, 7],
@@ -1117,19 +1025,26 @@ mod tests {
     }
 
     #[test]
-    fn mixed_storage_preserves_outdb_views_and_copies_indb_pixels() {
+    fn mixed_storage_preserves_both_band_views() {
         let source = source_5x3()
             .outdb("missing://raster#band=1", Some("test"))
             .band_values(&(1..=15u8).collect::<Vec<_>>());
-        let (_, tiles) = explode(&source, 2, 2, params(Some(&[2, 1]), false, None));
+        let (_, tiles) = explode(
+            &source,
+            2,
+            2,
+            TileParams {
+                lazy: true,
+                ..params(Some(&[2, 1]), false, None)
+            },
+        );
         let rasters = RasterStructArray::try_new(as_struct_array(&tiles).unwrap()).unwrap();
         let tile = rasters.get(1).unwrap();
         let first = tile.band(0).unwrap();
         assert!(first.is_indb());
-        assert_eq!(
-            first.nd_buffer().unwrap().as_contiguous().unwrap(),
-            &[3, 4, 8, 9]
-        );
+        assert_eq!(first.raw_source_shape(), &[3, 5]);
+        assert_eq!(first.view().as_slice()[1].start, 2);
+        assert_eq!(first.shape(), vec![2, 2]);
         let second = tile.band(1).unwrap();
         assert!(!second.is_indb());
         assert_eq!(second.outdb_uri(), Some("missing://raster#band=1"));
@@ -1702,7 +1617,6 @@ mod tests {
             &mut RasterBuilder::new(1),
             &mut Int32Builder::new(),
             &mut Int32Builder::new(),
-            None,
         )
         .unwrap_err()
         .to_string()

@@ -17,7 +17,7 @@
 # under the License.
 
 title: RS_LazyTile
-description: Splits a raster into unpadded tiles, preserving OutDb bands as lazy source windows.
+description: Splits a raster into unpadded tile views, sharing existing buffers or external sources.
 kernels:
   - returns: list
     args:
@@ -51,14 +51,12 @@ evenly. Padding and nodata fill options are not supported; use
 [RS_Tile](rs_tile.qmd) when padding is required.
 
 OutDb bands retain their source URI and a composed view without reading pixels.
-Retiling a tile composes its window with the existing view. InDb bands copy
-their tile pixels. Tile geotransforms shift to each tile's origin.
+InDb bands retain their existing pixel buffer and compose a view over it without
+copying the backing pixels. Retiling composes the new window with the existing
+view. Tile geotransforms shift to each tile's origin.
 
-A single `UNNEST(RS_LazyTile(...))` can use `RasterTileExec` to emit bounded
-batches, limited by execution batch size and estimated tile pixel bytes
-(`sedona.raster.max_batch_bytes`). An oversized tile is emitted alone.
-Scalar list consumers and multiple zipped unnests build the full list, but
-OutDb tiles remain lazy.
-
+The complete list of tile metadata is built before `UNNEST` expands it into rows.
 Metadata filters can discard tiles before downstream pixel-consuming functions
-load their windows. `RS_EnsureLoaded(tile)` requests loading explicitly.
+load their windows. The existing raster materialization optimization batches
+these loads according to `sedona.raster.max_batch_bytes`.
+`RS_EnsureLoaded(tile)` requests loading explicitly.
