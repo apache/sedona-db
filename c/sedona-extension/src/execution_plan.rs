@@ -400,7 +400,6 @@ pub struct ImportedSedonaCExec {
     inner: SedonaCExecutionPlan,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
-    supports_limit_pushdown: bool,
     name: String,
     /// Stored as Arc so it can be cloned for each partition execution.
     cancel_checker: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -447,7 +446,6 @@ impl ImportedSedonaCExec {
 
         // Get plan properties
         let props_args = PlanPropertiesArgs::from_ffi_plan(&inner)?;
-        let supports_limit_pushdown = props_args.supports_limit_pushdown;
         let properties = props_args.into_plan_properties(schema.clone());
 
         // Get the inner plan's name
@@ -458,7 +456,6 @@ impl ImportedSedonaCExec {
             inner,
             schema,
             properties: Arc::new(properties),
-            supports_limit_pushdown,
             name,
             cancel_checker: None,
             check_interval: None,
@@ -565,15 +562,9 @@ impl ExecutionPlan for ImportedSedonaCExec {
     }
 
     fn cardinality_effect(&self) -> CardinalityEffect {
-        get_plan_string_property(&self.inner, "cardinality_effect")
-            .ok()
-            .and_then(|s| match s.as_str() {
-                "Equal" => Some(CardinalityEffect::Equal),
-                "LowerEqual" => Some(CardinalityEffect::LowerEqual),
-                "GreaterEqual" => Some(CardinalityEffect::GreaterEqual),
-                _ => None,
-            })
-            .unwrap_or(CardinalityEffect::Unknown)
+        // The foreign plan is an opaque leaf: its cardinality effect describes
+        // children that are not exposed to the importing optimizer.
+        CardinalityEffect::Unknown
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
@@ -595,7 +586,9 @@ impl ExecutionPlan for ImportedSedonaCExec {
     }
 
     fn supports_limit_pushdown(&self) -> bool {
-        self.supports_limit_pushdown
+        // A limit cannot be pushed through this opaque leaf until with_fetch is
+        // wired across the execution plan ABI.
+        false
     }
 
     fn execute(
@@ -754,8 +747,11 @@ mod tests {
     use super::*;
     use arrow_array::{Int32Array, RecordBatch};
     use arrow_schema::{DataType, Field};
+    use datafusion::physical_optimizer::{limit_pushdown::LimitPushdown, PhysicalOptimizerRule};
     use datafusion_common::assert_batches_eq;
+    use datafusion_common::config::ConfigOptions;
     use datafusion_physical_plan::{
+        limit::GlobalLimitExec,
         metrics::{ExecutionPlanMetricsSet, MetricBuilder},
         stream::RecordBatchStreamAdapter,
     };
@@ -839,6 +835,10 @@ mod tests {
 
         fn supports_limit_pushdown(&self) -> bool {
             self.limit_pushdown
+        }
+
+        fn cardinality_effect(&self) -> CardinalityEffect {
+            CardinalityEffect::Equal
         }
 
         fn metrics(&self) -> Option<MetricsSet> {
@@ -1069,10 +1069,15 @@ mod tests {
             );
         }
 
-        // Test supports_limit_pushdown
+        // Child-oriented properties of the hidden root must not be exposed by
+        // the opaque imported leaf.
         let (imported_with, _, _runtime) =
             setup_imported_plan_with(EmissionType::Incremental, Boundedness::Bounded, true);
-        assert!(imported_with.supports_limit_pushdown());
+        assert!(!imported_with.supports_limit_pushdown());
+        assert!(matches!(
+            imported_with.cardinality_effect(),
+            CardinalityEffect::Unknown
+        ));
 
         let (imported_without, _, _runtime) =
             setup_imported_plan_with(EmissionType::Incremental, Boundedness::Bounded, false);
@@ -1086,6 +1091,25 @@ mod tests {
                 .output_partitioning()
                 .partition_count(),
             3
+        );
+    }
+
+    #[test]
+    fn imported_plan_does_not_lose_limit_at_opaque_leaf() {
+        let (imported, _, _runtime) =
+            setup_imported_plan_with(EmissionType::Incremental, Boundedness::Bounded, true);
+        let limited: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(Arc::new(imported), 0, Some(1)));
+
+        let optimized = LimitPushdown::new()
+            .optimize(limited, &ConfigOptions::new())
+            .unwrap();
+        assert!(
+            displayable(optimized.as_ref())
+                .indent(false)
+                .to_string()
+                .contains("LimitExec"),
+            "limit must remain above an opaque FFI plan"
         );
     }
 
