@@ -29,7 +29,7 @@ use crate::url_table::install_sedona_url_table;
 use crate::{
     catalog::SedonaCatalogRegistry,
     random_geometry_provider::RandomGeometryFunction,
-    show::{show_batches, DisplayTableOptions},
+    show::{show_dataframe, DisplayTableOptions},
 };
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Schema};
@@ -54,9 +54,7 @@ use datafusion_common::not_impl_err;
 use datafusion_common::TableReference;
 use datafusion_expr::dml::InsertOp;
 use datafusion_expr::sqlparser::dialect::{dialect_from_str, Dialect};
-use datafusion_expr::{
-    AggregateUDFImpl, LogicalPlan, LogicalPlanBuilder, ScalarUDF, ScalarUDFImpl, SortExpr,
-};
+use datafusion_expr::{AggregateUDFImpl, LogicalPlanBuilder, ScalarUDF, ScalarUDFImpl, SortExpr};
 use parking_lot::Mutex;
 use sedona_catalog::SedonaCatalogList;
 use sedona_common::{sedona_internal_datafusion_err, SedonaOptions};
@@ -314,6 +312,13 @@ impl SedonaContext {
         // Register GeoParquet file format
         state.register_file_format(Arc::new(GeoParquetFormatFactory::new()), true)?;
 
+        // GeoTIFF is one concrete registration of the generic GDAL raster
+        // reader. Additional GDAL-supported extensions can use the same
+        // parameterized factory without changing the reader implementation.
+        for factory in sedona_raster_gdal::register::default_file_format_factories() {
+            state.register_file_format(factory, false)?;
+        }
+
         #[cfg(feature = "pointcloud")]
         {
             state.register_file_format(Arc::new(LasFormatFactory::new(Extension::Laz)), false)?;
@@ -472,6 +477,9 @@ impl SedonaContext {
 
         // Always register default function set
         out.register_function_set(sedona_functions::register::default_function_set());
+
+        // Use geoarrow-c's fast WKT/WKB parsers and Ryu-backed WKT writer.
+        out.register_scalar_kernels(sedona_geoarrow_c::register::scalar_kernels().into_iter())?;
 
         // Register geos scalar kernels if built with geos support
         #[cfg(feature = "geos")]
@@ -944,7 +952,7 @@ impl Default for SedonaContext {
 pub trait SedonaDataFrame {
     /// Build a table of the first `limit` results in this DataFrame
     ///
-    /// This will limit and execute the query and build a table using [show_batches].
+    /// This will limit the query, project columns needed for display, and build a table.
     async fn show_sedona<'a>(
         self,
         ctx: &SedonaContext,
@@ -983,29 +991,9 @@ impl SedonaDataFrame for DataFrame {
         self,
         ctx: &SedonaContext,
         limit: Option<usize>,
-        mut options: DisplayTableOptions<'a>,
+        options: DisplayTableOptions<'a>,
     ) -> Result<String> {
-        let df = if matches!(
-            self.logical_plan(),
-            LogicalPlan::Explain(_) | LogicalPlan::DescribeTable(_) | LogicalPlan::Analyze(_)
-        ) {
-            // Show multi-line output without truncation for plans like `EXPLAIN`
-            options.max_row_height = usize::MAX;
-
-            // We don't want to apply an additional .limit() to plans like `Explain`
-            // as that will trigger an internal error: Unsupported logical plan: Explain must be root of the plan
-            self
-        } else {
-            // Apply limit if specified
-            self.limit(0, limit)?
-        };
-
-        let schema_without_qualifiers = df.schema().clone().strip_qualifiers();
-        let schema = schema_without_qualifiers.as_arrow();
-        let batches = df.collect().await?;
-        let mut out = Vec::new();
-        show_batches(ctx, &mut out, schema, batches, options)?;
-        String::from_utf8(out).map_err(|e| DataFusionError::External(Box::new(e)))
+        show_dataframe(ctx, self, limit, options).await
     }
 
     async fn write_geoparquet(
@@ -1550,14 +1538,52 @@ mod tests {
             .await?;
         assert_batches_eq!(
             [
-                "+--------------+",
-                "| geom         |",
-                "+--------------+",
-                "| POINT(30 10) |",
-                "+--------------+",
+                "+---------------+",
+                "| geom          |",
+                "+---------------+",
+                "| POINT (30 10) |",
+                "+---------------+",
             ],
             &batches
         );
+
+        Ok(())
+    }
+
+    #[cfg(feature = "gdal")]
+    #[tokio::test]
+    async fn gdal_raster_file_format_reads_metadata_and_native_tiles() -> Result<()> {
+        let ctx = SedonaContext::new_local_interactive().await?;
+        let path = sedona_testing::data::test_raster("landsat8.tif")?;
+
+        let batches = ctx
+            .sql(&format!(
+                "SELECT RS_Width(raster) AS width, RS_Height(raster) AS height FROM '{path}'"
+            ))
+            .await?
+            .collect()
+            .await?;
+        assert_batches_eq!(
+            [
+                "+-------+--------+",
+                "| width | height |",
+                "+-------+--------+",
+                "| 512   | 512    |",
+                "+-------+--------+",
+            ],
+            &batches
+        );
+
+        let options = HashMap::from([("tile".to_string(), "true".to_string())]);
+        let tiled = ctx.read(&path, &options, None, false).await?;
+        let schema = tiled.schema().as_arrow();
+        assert_eq!(schema.fields().len(), 1);
+        assert_eq!(schema.field(0).name(), "raster");
+        assert_eq!(
+            SedonaType::from_storage_field(schema.field(0))?,
+            SedonaType::Raster
+        );
+        assert_eq!(tiled.count().await?, 4);
 
         Ok(())
     }

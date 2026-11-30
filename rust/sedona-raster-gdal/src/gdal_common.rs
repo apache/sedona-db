@@ -25,8 +25,10 @@ use sedona_gdal::raster::types::DatasetOptions;
 use sedona_gdal::raster::types::GdalDataType;
 use sedona_raster::geo_transform::GeoTransform;
 
+use object_store::path::Path as ObjectStorePath;
 use sedona_raster::traits::{RasterRef, is_spatial_dim_pair, nodata_f64_to_bytes};
 use sedona_schema::raster::BandDataType;
+use url::Url;
 
 use datafusion_common::{DataFusionError, Result, exec_datafusion_err, exec_err};
 
@@ -487,9 +489,54 @@ pub fn open_gdal_dataset(gdal: &Gdal, url: &str, open_options: Option<&[&str]>) 
     .map_err(convert_gdal_err)
 }
 
+/// Reconstruct a GDAL source from an object store URL and its decoded object path.
+///
+/// The spelling GDAL needs depends on the backing store:
+///
+/// * HTTP(S) paths are URLs, so encode every decoded object-path segment.
+/// * Cloud VSI drivers take a literal bucket/container key, not a URL-encoded key.
+/// * Local files keep their filesystem spelling for the existing `file://` normalizer.
+///
+/// Every GDAL-backed file source that starts with [`object_store::ObjectMeta::location`]
+/// should use this function rather than concatenating strings.
+pub(crate) fn gdal_path_from_object_store_location(
+    base_url: &str,
+    location: &ObjectStorePath,
+) -> Result<String> {
+    let mut url = Url::parse(base_url).map_err(|error| {
+        exec_datafusion_err!("Invalid object store URL '{base_url}' for GDAL raster: {error}")
+    })?;
+
+    if url.scheme().eq_ignore_ascii_case("file") {
+        let separator = if base_url.ends_with('/') { "" } else { "/" };
+        return Ok(format!("{base_url}{separator}{}", location.as_ref()));
+    }
+
+    if matches!(
+        url.scheme().to_ascii_lowercase().as_str(),
+        "s3" | "s3a" | "gs" | "gcs" | "az" | "wasb" | "wasbs" | "abfs" | "abfss"
+    ) {
+        let base_url = base_url.trim_end_matches('/');
+        return Ok(format!("{base_url}/{}", location.as_ref()));
+    }
+
+    let mut segments = url.path_segments_mut().map_err(|_| {
+        exec_datafusion_err!(
+            "Object store URL '{base_url}' cannot be used as a hierarchical GDAL URL"
+        )
+    })?;
+    segments.pop_if_empty();
+    for part in location.parts() {
+        segments.push(part.as_ref());
+    }
+    drop(segments);
+    Ok(url.into())
+}
+
 /// Normalize out-db raster URLs to GDAL VSI paths.
 ///
 /// Supported translations:
+/// - `file://...` -> `/...` (or local Windows path)
 /// - `s3://bucket/key` -> `/vsis3/bucket/key`
 /// - `s3a://bucket/key` -> `/vsis3/bucket/key`
 /// - `gs://bucket/key` -> `/vsigs/bucket/key`
@@ -510,6 +557,22 @@ pub(crate) fn normalize_outdb_source_path(path: &str) -> String {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("/vsi"))
     {
         return path.to_string();
+    }
+
+    if let Some(rest) = strip_scheme_prefix(path, "file://") {
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        #[cfg(windows)]
+        {
+            return rest.trim_start_matches('/').to_string();
+        }
+        #[cfg(not(windows))]
+        {
+            return if rest.starts_with('/') {
+                rest.to_string()
+            } else {
+                format!("/{rest}")
+            };
+        }
     }
 
     if let Some(rest) = strip_scheme_prefix(path, "s3://") {
@@ -771,6 +834,17 @@ mod tests {
             normalize_outdb_source_path("/tmp/test.tif"),
             "/tmp/test.tif"
         );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                normalize_outdb_source_path("file:///tmp/test.tif"),
+                "/tmp/test.tif"
+            );
+            assert_eq!(
+                normalize_outdb_source_path("file://localhost/tmp/test.tif"),
+                "/tmp/test.tif"
+            );
+        }
         assert_eq!(
             normalize_outdb_source_path("relative/path/test.tif"),
             "relative/path/test.tif"
@@ -866,6 +940,10 @@ mod tests {
         assert_eq!(
             normalize_outdb_source_path("HTTPS://example.com/raster.tif"),
             "/vsicurl/HTTPS://example.com/raster.tif"
+        );
+        assert_eq!(
+            normalize_outdb_source_path("http://example.com/a%23b.tif"),
+            "/vsicurl/http://example.com/a%23b.tif"
         );
     }
 
