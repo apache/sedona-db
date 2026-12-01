@@ -30,7 +30,7 @@ use wkb::reader::Wkb;
 use crate::{
     index::IndexQueryResult,
     refine::{
-        IndexQueryResultRefiner,
+        IndexQueryResultRefiner, PreparedProbe,
         exec_mode_selector::{ExecModeSelector, SelectOptimalMode, get_or_update_execution_mode},
     },
     spatial_predicate::{RelationPredicate, SpatialPredicate, SpatialRelationType},
@@ -319,6 +319,125 @@ impl GeosRefiner {
     }
 }
 
+/// A probe converted or prepared by a [`GeosRefiner`] in its execution mode, for refining
+/// its candidates in several calls.
+///
+/// Its loops are those of `refine_prepare_none`, `refine_prepare_build` and
+/// `refine_prepare_probe`. `refine` keeps its own copy: it runs for every probe row, and
+/// sharing the loops with this type costs about 1% more instructions on joins whose rows
+/// have a single candidate.
+enum GeosPreparedProbe<'a> {
+    /// The probe as a GEOS geometry, evaluated against each candidate's WKB.
+    Unprepared {
+        refiner: &'a GeosRefiner,
+        probe_geom: geos::Geometry,
+    },
+    /// The probe as a GEOS geometry, evaluated against each candidate prepared once and
+    /// cached in the refiner.
+    BuildPrepared {
+        refiner: &'a GeosRefiner,
+        probe_geom: geos::Geometry,
+    },
+    /// The prepared probe, evaluated against each candidate's WKB.
+    ProbePrepared {
+        refiner: &'a GeosRefiner,
+        probe_prepared: OwnedPreparedGeometry,
+    },
+}
+
+impl<'a> GeosPreparedProbe<'a> {
+    fn try_new(refiner: &'a GeosRefiner, probe: &Wkb<'_>) -> Result<Self> {
+        match refiner.actual_execution_mode() {
+            ExecutionMode::PrepareNone => Ok(Self::Unprepared {
+                refiner,
+                probe_geom: wkb_to_geos_geometry(probe)?,
+            }),
+            ExecutionMode::PrepareBuild => Ok(Self::BuildPrepared {
+                refiner,
+                probe_geom: wkb_to_geos_geometry(probe)?,
+            }),
+            ExecutionMode::PrepareProbe => Ok(Self::ProbePrepared {
+                refiner,
+                probe_prepared: OwnedPreparedGeometry::try_from_wkb(probe)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            }),
+            ExecutionMode::Speculative(_) => {
+                sedona_internal_err!(
+                    "Speculative execution mode should be translated to other execution modes"
+                )
+            }
+        }
+    }
+}
+
+impl PreparedProbe for GeosPreparedProbe<'_> {
+    fn refine(
+        &mut self,
+        index_query_results: &[IndexQueryResult],
+        matches: &mut Vec<(i32, i32)>,
+    ) -> Result<()> {
+        match self {
+            Self::Unprepared {
+                refiner,
+                probe_geom,
+            } => {
+                for index_result in index_query_results {
+                    if refiner.evaluator.evaluate(
+                        index_result.wkb,
+                        probe_geom,
+                        index_result.distance,
+                    )? {
+                        matches.push(index_result.position);
+                    }
+                }
+            }
+            Self::BuildPrepared {
+                refiner,
+                probe_geom,
+            } => {
+                for index_result in index_query_results {
+                    let (prepared_geom, is_newly_created) = refiner
+                        .prepared_geoms
+                        .get_or_create(index_result.geom_idx, || {
+                            OwnedPreparedGeometry::try_from_wkb(index_result.wkb).map(Some)
+                        })?;
+                    let Some(prepared_geom) = prepared_geom else {
+                        continue;
+                    };
+                    if is_newly_created {
+                        let prep_geom_size = estimate_prep_geom_in_mem_size(index_result.wkb);
+                        refiner
+                            .mem_usage
+                            .fetch_add(prep_geom_size, Ordering::Relaxed);
+                    }
+                    if refiner.evaluator.evaluate_prepare_build(
+                        prepared_geom,
+                        probe_geom,
+                        index_result.distance,
+                    )? {
+                        matches.push(index_result.position);
+                    }
+                }
+            }
+            Self::ProbePrepared {
+                refiner,
+                probe_prepared,
+            } => {
+                for index_result in index_query_results {
+                    if refiner.evaluator.evaluate_prepare_probe(
+                        index_result.wkb,
+                        probe_prepared,
+                        index_result.distance,
+                    )? {
+                        matches.push(index_result.position);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 fn estimate_prep_geom_in_mem_size(wkb: &Wkb<'_>) -> usize {
     // TODO: This is a rough estimate of the memory usage of the prepared geometry and
     // may not be accurate.
@@ -343,6 +462,14 @@ impl IndexQueryResultRefiner for GeosRefiner {
                 )
             }
         }
+    }
+
+    fn prepare_probe<'a>(
+        &'a self,
+        probe: &'a Wkb<'_>,
+        _num_candidates: usize,
+    ) -> Result<Option<Box<dyn PreparedProbe + 'a>>> {
+        Ok(Some(Box::new(GeosPreparedProbe::try_new(self, probe)?)))
     }
 
     fn estimate_max_memory_usage(&self, build_stats: &GeoStatistics) -> usize {
@@ -928,5 +1055,120 @@ mod tests {
         };
         let refiner = GeosRefiner::new(&predicate, options, num_build_geoms, build_stats);
         assert!(refiner.prepared_geoms.is_empty());
+    }
+
+    fn make_geos_refiner(
+        predicate: &SpatialPredicate,
+        execution_mode: ExecutionMode,
+    ) -> Arc<dyn IndexQueryResultRefiner> {
+        let options = SpatialJoinOptions {
+            execution_mode,
+            ..Default::default()
+        };
+        Arc::new(GeosRefiner::new(
+            predicate,
+            options,
+            50,
+            create_geo_stats(50, 250),
+        ))
+    }
+
+    #[rstest]
+    fn test_geos_refine_in_pieces_matches_one_call(
+        #[values(
+            ExecutionMode::PrepareNone,
+            ExecutionMode::PrepareBuild,
+            ExecutionMode::PrepareProbe
+        )]
+        execution_mode: ExecutionMode,
+        #[values(
+            SpatialRelationType::Intersects,
+            SpatialRelationType::Contains,
+            SpatialRelationType::Within,
+            SpatialRelationType::Touches
+        )]
+        relation_type: SpatialRelationType,
+        #[values("POLYGON ((0 0, 0 5, 5 5, 5 0, 0 0))", "POINT (2.5 2.5)")] probe: &str,
+    ) {
+        use crate::refine::test_util::*;
+
+        let predicate = create_relation_predicate(relation_type);
+        let probe_buf = make_wkb(probe);
+        let probe = wkb::reader::read_wkb(&probe_buf).unwrap();
+        let bufs = square_wkbs();
+        let wkbs: Vec<_> = bufs
+            .iter()
+            .map(|buf| wkb::reader::read_wkb(buf).unwrap())
+            .collect();
+        let candidates = candidates(&wkbs, &[None]);
+
+        let make_refiner = || make_geos_refiner(&predicate, execution_mode);
+        let matches = assert_pieces_match_one_call(&make_refiner, &probe, &candidates).unwrap();
+        if matches!(relation_type, SpatialRelationType::Intersects) {
+            assert!(!matches.is_empty());
+        }
+    }
+
+    #[rstest]
+    fn test_geos_refine_in_pieces_distance(
+        #[values(
+            ExecutionMode::PrepareNone,
+            ExecutionMode::PrepareBuild,
+            ExecutionMode::PrepareProbe
+        )]
+        execution_mode: ExecutionMode,
+    ) {
+        use crate::refine::test_util::*;
+
+        let predicate = create_distance_predicate();
+        let probe_buf = make_wkb("POINT (0 0)");
+        let probe = wkb::reader::read_wkb(&probe_buf).unwrap();
+        let build_buf = make_wkb("POINT (3 4)");
+        let wkbs = [wkb::reader::read_wkb(&build_buf).unwrap()];
+        // The point is 5 away from the probe: only the distances 5 and 6 match.
+        let candidates = candidates(&wkbs, &[Some(4.5), Some(5.0), Some(6.0), None]);
+
+        let make_refiner = || make_geos_refiner(&predicate, execution_mode);
+        let matches = assert_pieces_match_one_call(&make_refiner, &probe, &candidates).unwrap();
+        let expected: Vec<(i32, i32)> = (0..200)
+            .filter(|i| matches!(i % 4, 1 | 2))
+            .map(|i| (0, i))
+            .collect();
+        assert_eq!(matches, expected);
+    }
+
+    #[rstest]
+    fn test_geos_refine_in_pieces_unparseable_probe(
+        #[values(
+            ExecutionMode::PrepareNone,
+            ExecutionMode::PrepareBuild,
+            ExecutionMode::PrepareProbe
+        )]
+        execution_mode: ExecutionMode,
+    ) {
+        use crate::refine::test_util::*;
+
+        let predicate = create_relation_predicate(SpatialRelationType::Intersects);
+        let probe_buf = two_point_ring_wkb();
+        let probe = wkb::reader::read_wkb(&probe_buf).unwrap();
+        let bufs = square_wkbs();
+        let wkbs: Vec<_> = bufs
+            .iter()
+            .map(|buf| wkb::reader::read_wkb(buf).unwrap())
+            .collect();
+        let candidates = candidates(&wkbs, &[None]);
+
+        // GEOS rejects a ring of 2 points, in one call and in pieces alike.
+        let make_refiner = || make_geos_refiner(&predicate, execution_mode);
+        let err = assert_pieces_match_one_call(&make_refiner, &probe, &candidates).unwrap_err();
+        let refiner = make_refiner();
+        let Err(pieces_err) = refine_in_pieces(refiner.as_ref(), &probe, &candidates, 7) else {
+            panic!("pieces should fail");
+        };
+        let is_external = |e: &DataFusionError| matches!(e, DataFusionError::External(_));
+        assert_eq!(is_external(&pieces_err), is_external(&err));
+        if execution_mode == ExecutionMode::PrepareProbe {
+            assert!(is_external(&err), "{err}");
+        }
     }
 }

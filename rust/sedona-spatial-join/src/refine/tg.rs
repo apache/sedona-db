@@ -31,7 +31,7 @@ use wkb::reader::Wkb;
 use crate::{
     index::IndexQueryResult,
     refine::{
-        IndexQueryResultRefiner,
+        IndexQueryResultRefiner, PreparedProbe,
         exec_mode_selector::{ExecModeSelector, SelectOptimalMode, get_or_update_execution_mode},
     },
     spatial_predicate::{RelationPredicate, SpatialPredicate, SpatialRelationType},
@@ -244,6 +244,109 @@ impl TgRefiner {
     }
 }
 
+/// A probe parsed by a [`TgRefiner`] in its execution mode, for refining its candidates
+/// in several calls.
+///
+/// Its loops are those of `refine_prepare_build` and `refine_not_prepare_build`. `refine`
+/// keeps its own copy: it runs for every probe row, and sharing the loops with this type
+/// costs about 1% more instructions on joins whose rows have a single candidate.
+enum TgPreparedProbe<'a> {
+    /// Build geometries are parsed once and cached in the refiner.
+    PrepareBuild {
+        refiner: &'a TgRefiner,
+        probe_geom: tg::Geom,
+    },
+    /// Build geometries are parsed for each evaluation; the probe is indexed in
+    /// `PrepareProbe` mode and not in `PrepareNone` mode.
+    NotPrepareBuild {
+        refiner: &'a TgRefiner,
+        probe_geom: tg::Geom,
+    },
+}
+
+impl<'a> TgPreparedProbe<'a> {
+    fn try_new(refiner: &'a TgRefiner, probe: &Wkb<'_>) -> Result<Self> {
+        match refiner.actual_execution_mode() {
+            ExecutionMode::PrepareNone => Ok(Self::NotPrepareBuild {
+                refiner,
+                probe_geom: tg::Geom::parse_wkb(probe.buf(), tg::IndexType::Unindexed)?,
+            }),
+            ExecutionMode::PrepareBuild => Ok(Self::PrepareBuild {
+                refiner,
+                probe_geom: tg::Geom::parse_wkb(probe.buf(), refiner.index_type)?,
+            }),
+            ExecutionMode::PrepareProbe => Ok(Self::NotPrepareBuild {
+                refiner,
+                probe_geom: tg::Geom::parse_wkb(probe.buf(), refiner.index_type)?,
+            }),
+            ExecutionMode::Speculative(_) => {
+                sedona_internal_err!(
+                    "Speculative execution mode should be translated to other execution modes"
+                )
+            }
+        }
+    }
+}
+
+impl PreparedProbe for TgPreparedProbe<'_> {
+    fn refine(
+        &mut self,
+        index_query_results: &[IndexQueryResult],
+        matches: &mut Vec<(i32, i32)>,
+    ) -> Result<()> {
+        match self {
+            Self::PrepareBuild {
+                refiner,
+                probe_geom,
+            } => {
+                for index_result in index_query_results {
+                    let (build_geom, is_newly_created) =
+                        refiner
+                            .prepared_geoms
+                            .get_or_create(index_result.geom_idx, || {
+                                let geom = tg::Geom::parse_wkb(
+                                    index_result.wkb.buf(),
+                                    refiner.index_type,
+                                )?;
+                                Ok(Some(geom))
+                            })?;
+                    let Some(build_geom) = build_geom else {
+                        continue;
+                    };
+                    if is_newly_created {
+                        let prep_geom_size = build_geom.memsize();
+                        refiner
+                            .mem_usage
+                            .fetch_add(prep_geom_size, Ordering::Relaxed);
+                    }
+                    if refiner
+                        .evaluator
+                        .evaluate(build_geom, probe_geom, index_result.distance)?
+                    {
+                        matches.push(index_result.position);
+                    }
+                }
+            }
+            Self::NotPrepareBuild {
+                refiner,
+                probe_geom,
+            } => {
+                for index_result in index_query_results {
+                    let build_geom =
+                        tg::Geom::parse_wkb(index_result.wkb.buf(), tg::IndexType::Unindexed)?;
+                    if refiner
+                        .evaluator
+                        .evaluate(&build_geom, probe_geom, index_result.distance)?
+                    {
+                        matches.push(index_result.position);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl IndexQueryResultRefiner for TgRefiner {
     fn refine(
         &self,
@@ -265,6 +368,14 @@ impl IndexQueryResultRefiner for TgRefiner {
                 )
             }
         }
+    }
+
+    fn prepare_probe<'a>(
+        &'a self,
+        probe: &'a Wkb<'_>,
+        _num_candidates: usize,
+    ) -> Result<Option<Box<dyn PreparedProbe + 'a>>> {
+        Ok(Some(Box::new(TgPreparedProbe::try_new(self, probe)?)))
     }
 
     fn estimate_max_memory_usage(&self, build_stats: &GeoStatistics) -> usize {
@@ -633,5 +744,83 @@ mod tests {
         let refiner =
             TgRefiner::try_new(&predicate, options, num_build_geoms, build_stats).unwrap();
         assert!(refiner.prepared_geoms.is_empty());
+    }
+
+    #[rstest::rstest]
+    fn test_tg_refine_in_pieces_matches_one_call(
+        #[values(
+            ExecutionMode::PrepareNone,
+            ExecutionMode::PrepareBuild,
+            ExecutionMode::PrepareProbe
+        )]
+        execution_mode: ExecutionMode,
+        #[values(
+            SpatialRelationType::Intersects,
+            SpatialRelationType::Contains,
+            SpatialRelationType::Within,
+            SpatialRelationType::Touches
+        )]
+        relation_type: SpatialRelationType,
+        #[values("POLYGON ((0 0, 0 5, 5 5, 5 0, 0 0))", "POINT (2.5 2.5)")] probe: &str,
+    ) {
+        use crate::refine::test_util::*;
+
+        let predicate = create_relation_predicate(relation_type);
+        let make_refiner = || -> Arc<dyn IndexQueryResultRefiner> {
+            let options = SpatialJoinOptions {
+                execution_mode,
+                ..Default::default()
+            };
+            Arc::new(
+                TgRefiner::try_new(&predicate, options, 50, create_geo_stats(50, 250)).unwrap(),
+            )
+        };
+        let probe_buf = sedona_testing::create::make_wkb(probe);
+        let probe = wkb::reader::read_wkb(&probe_buf).unwrap();
+        let bufs = square_wkbs();
+        let wkbs: Vec<_> = bufs
+            .iter()
+            .map(|buf| wkb::reader::read_wkb(buf).unwrap())
+            .collect();
+        let candidates = candidates(&wkbs, &[None]);
+
+        let matches = assert_pieces_match_one_call(&make_refiner, &probe, &candidates).unwrap();
+        if matches!(relation_type, SpatialRelationType::Intersects) {
+            assert!(!matches.is_empty());
+        }
+    }
+
+    #[rstest::rstest]
+    fn test_tg_refine_in_pieces_unparseable_probe(
+        #[values(
+            ExecutionMode::PrepareNone,
+            ExecutionMode::PrepareBuild,
+            ExecutionMode::PrepareProbe
+        )]
+        execution_mode: ExecutionMode,
+    ) {
+        use crate::refine::test_util::*;
+
+        let predicate = create_relation_predicate(SpatialRelationType::Intersects);
+        let make_refiner = || -> Arc<dyn IndexQueryResultRefiner> {
+            let options = SpatialJoinOptions {
+                execution_mode,
+                ..Default::default()
+            };
+            Arc::new(
+                TgRefiner::try_new(&predicate, options, 50, create_geo_stats(50, 250)).unwrap(),
+            )
+        };
+        let probe_buf = two_point_ring_wkb();
+        let probe = wkb::reader::read_wkb(&probe_buf).unwrap();
+        let bufs = square_wkbs();
+        let wkbs: Vec<_> = bufs
+            .iter()
+            .map(|buf| wkb::reader::read_wkb(buf).unwrap())
+            .collect();
+        let candidates = candidates(&wkbs, &[None]);
+
+        // Whether tg accepts this probe or not, pieces must do what one call does.
+        let _ = assert_pieces_match_one_call(&make_refiner, &probe, &candidates);
     }
 }
