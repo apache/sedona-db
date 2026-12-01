@@ -771,7 +771,7 @@ class Series:
         # expression, so `~`, `isna()` or `astype()` on the result would fail.
         expr = self._expr.is_null() & lit(False)
         if present:
-            expr = self._expr.isin(present).funcs.coalesce(lit(False))
+            expr = self._isin(present).funcs.coalesce(lit(False))
         if any_missing:
             # The stored type, since an encoding can change the pandas dtype:
             # a dictionary column becomes a categorical, whose missing value
@@ -786,6 +786,10 @@ class Series:
             if matches_nan:
                 expr = expr | self._decoded().funcs.isnan().funcs.coalesce(lit(False))
         return Series(self._df, expr, self._name)
+
+    def _isin(self, values):
+        """The membership expression for compatible, non-missing `values`."""
+        return self._expr.isin(values)
 
     def _members(self, dtype, values):
         """The `values`, none missing, that `isin()` can match in this column
@@ -3844,6 +3848,14 @@ class GeoSeries(Series):
         return self._geo(self._expr.geo.snap(self._other(other), tolerance))
 
     # -- serialization and CRS --------------------------------------------
+
+    def _isin(self, values):
+        # Membership uses WKB equality, preserving coordinate order instead
+        # of spatial equality. Make the comparison explicit on both sides.
+        ctx = self._df._ctx
+        return self._expr.geo.as_binary().isin(
+            [ctx.lit(value).geo.as_binary() for value in values]
+        )
 
     def _members(self, dtype, values):
         # A value that is not a geometry matches none, as in GeoPandas, where
