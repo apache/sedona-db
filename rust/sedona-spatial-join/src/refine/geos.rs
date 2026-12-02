@@ -473,6 +473,12 @@ impl IndexQueryResultRefiner for GeosRefiner {
     }
 
     fn estimate_max_memory_usage(&self, build_stats: &GeoStatistics) -> usize {
+        // The prepared geometry array is empty when the execution mode is already known
+        // and is not PrepareBuild: no build geometry will be kept in memory.
+        if self.prepared_geoms.is_empty() {
+            return 0;
+        }
+
         // TODO: This is a rough estimate of the memory usage of the prepared geometry and
         // may not be accurate.
         // https://github.com/apache/sedona-db/issues/281
@@ -1055,6 +1061,57 @@ mod tests {
         };
         let refiner = GeosRefiner::new(&predicate, options, num_build_geoms, build_stats);
         assert!(refiner.prepared_geoms.is_empty());
+    }
+
+    // With 10 points per build geometry, Speculative mode selects PrepareNone for Contains,
+    // PrepareProbe for Within and PrepareNone for Touches up front; for Intersects it waits
+    // for probe statistics, so build geometries may still be prepared.
+    #[rstest]
+    #[case(SpatialRelationType::Intersects, ExecutionMode::PrepareBuild, true)]
+    #[case(SpatialRelationType::Intersects, ExecutionMode::PrepareProbe, false)]
+    #[case(SpatialRelationType::Intersects, ExecutionMode::PrepareNone, false)]
+    #[case(
+        SpatialRelationType::Intersects,
+        ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
+        true
+    )]
+    #[case(SpatialRelationType::Contains, ExecutionMode::PrepareBuild, true)]
+    #[case(
+        SpatialRelationType::Contains,
+        ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
+        false
+    )]
+    #[case(
+        SpatialRelationType::Within,
+        ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
+        false
+    )]
+    #[case(
+        SpatialRelationType::Touches,
+        ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
+        false
+    )]
+    fn test_geos_refiner_estimate_follows_execution_mode(
+        #[case] relation_type: SpatialRelationType,
+        #[case] execution_mode: ExecutionMode,
+        #[case] prepares_build: bool,
+    ) {
+        let predicate = create_relation_predicate(relation_type);
+        let options = SpatialJoinOptions {
+            execution_mode,
+            ..Default::default()
+        };
+        // 100 build geometries of 10 points and 400 WKB bytes each
+        let build_stats = create_geo_stats(100, 1000).with_total_size_bytes(40_000);
+        let refiner = GeosRefiner::new(&predicate, options, 100, build_stats.clone());
+        assert_eq!(!refiner.prepared_geoms.is_empty(), prepares_build);
+
+        let estimate = refiner.estimate_max_memory_usage(&build_stats);
+        if prepares_build {
+            assert!(estimate > 0);
+        } else {
+            assert_eq!(estimate, 0);
+        }
     }
 
     fn make_geos_refiner(
