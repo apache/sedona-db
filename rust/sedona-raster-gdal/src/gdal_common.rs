@@ -567,18 +567,7 @@ pub(crate) fn normalize_outdb_source_path(path: &str) -> String {
         None => strip_scheme_prefix(path, "file:").filter(|rest| rest.starts_with('/')),
     };
     if let Some(rest) = local_path {
-        #[cfg(windows)]
-        {
-            return rest.trim_start_matches('/').to_string();
-        }
-        #[cfg(not(windows))]
-        {
-            return if rest.starts_with('/') {
-                rest.to_string()
-            } else {
-                format!("/{rest}")
-            };
-        }
+        return local_file_path(rest, cfg!(windows));
     }
 
     if let Some(rest) = strip_scheme_prefix(path, "s3://") {
@@ -624,6 +613,28 @@ pub(crate) fn normalize_outdb_source_path(path: &str) -> String {
     }
 
     path.to_string()
+}
+
+/// The local path named by what follows `file:` or `file://[localhost]`.
+///
+/// On Windows a path that starts with a drive letter (`/C:/x.tif`) drops the
+/// slashes in front of it. Any other path keeps its root, so `/rasters/x.tif`
+/// stays on the root of the current drive rather than under the working
+/// directory.
+fn local_file_path(rest: &str, windows: bool) -> String {
+    let unrooted = rest.trim_start_matches('/');
+    if windows && starts_with_drive_letter(unrooted) {
+        unrooted.to_string()
+    } else if rest.starts_with('/') {
+        rest.to_string()
+    } else {
+        format!("/{rest}")
+    }
+}
+
+fn starts_with_drive_letter(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 fn strip_scheme_prefix<'a>(value: &'a str, scheme_prefix: &str) -> Option<&'a str> {
@@ -840,25 +851,22 @@ mod tests {
             normalize_outdb_source_path("/tmp/test.tif"),
             "/tmp/test.tif"
         );
-        #[cfg(not(windows))]
-        {
-            assert_eq!(
-                normalize_outdb_source_path("file:///tmp/test.tif"),
-                "/tmp/test.tif"
-            );
-            assert_eq!(
-                normalize_outdb_source_path("file://localhost/tmp/test.tif"),
-                "/tmp/test.tif"
-            );
-            assert_eq!(
-                normalize_outdb_source_path("file:/tmp/test.tif"),
-                "/tmp/test.tif"
-            );
-            assert_eq!(
-                normalize_outdb_source_path("FILE:/tmp/test.tif"),
-                "/tmp/test.tif"
-            );
-        }
+        assert_eq!(
+            normalize_outdb_source_path("file:///tmp/test.tif"),
+            "/tmp/test.tif"
+        );
+        assert_eq!(
+            normalize_outdb_source_path("file://localhost/tmp/test.tif"),
+            "/tmp/test.tif"
+        );
+        assert_eq!(
+            normalize_outdb_source_path("file:/tmp/test.tif"),
+            "/tmp/test.tif"
+        );
+        assert_eq!(
+            normalize_outdb_source_path("FILE:/tmp/test.tif"),
+            "/tmp/test.tif"
+        );
         // Without a leading slash, `file:` does not name a local path.
         assert_eq!(
             normalize_outdb_source_path("file:test.tif"),
@@ -887,6 +895,32 @@ mod tests {
         assert_eq!(
             normalize_outdb_source_path("/vsiadls/my-filesystem/test.tif"),
             "/vsiadls/my-filesystem/test.tif"
+        );
+    }
+
+    #[test]
+    fn test_local_file_path_keeps_the_root_without_a_drive_letter() {
+        for windows in [false, true] {
+            assert_eq!(
+                local_file_path("/rasters/tile.tif", windows),
+                "/rasters/tile.tif"
+            );
+            assert_eq!(
+                local_file_path("rasters/tile.tif", windows),
+                "/rasters/tile.tif"
+            );
+        }
+        assert_eq!(
+            local_file_path("/C:/rasters/tile.tif", true),
+            "C:/rasters/tile.tif"
+        );
+        assert_eq!(
+            local_file_path("///c:/rasters/tile.tif", true),
+            "c:/rasters/tile.tif"
+        );
+        assert_eq!(
+            local_file_path("/C:/rasters/tile.tif", false),
+            "/C:/rasters/tile.tif"
         );
     }
 
