@@ -537,6 +537,8 @@ pub(crate) fn gdal_path_from_object_store_location(
 ///
 /// Supported translations:
 /// - `file://...` -> `/...` (or local Windows path)
+/// - `file:/...` -> `/...` (or local Windows path), the spelling Hadoop's `Path` gives a
+///   local file, as Spark's `input_file_name()` returns it
 /// - `s3://bucket/key` -> `/vsis3/bucket/key`
 /// - `s3a://bucket/key` -> `/vsis3/bucket/key`
 /// - `gs://bucket/key` -> `/vsigs/bucket/key`
@@ -559,8 +561,12 @@ pub(crate) fn normalize_outdb_source_path(path: &str) -> String {
         return path.to_string();
     }
 
-    if let Some(rest) = strip_scheme_prefix(path, "file://") {
-        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    // `file://[localhost]/path`, or `file:/path` with no authority at all.
+    let local_path = match strip_scheme_prefix(path, "file://") {
+        Some(rest) => Some(rest.strip_prefix("localhost").unwrap_or(rest)),
+        None => strip_scheme_prefix(path, "file:").filter(|rest| rest.starts_with('/')),
+    };
+    if let Some(rest) = local_path {
         #[cfg(windows)]
         {
             return rest.trim_start_matches('/').to_string();
@@ -844,7 +850,20 @@ mod tests {
                 normalize_outdb_source_path("file://localhost/tmp/test.tif"),
                 "/tmp/test.tif"
             );
+            assert_eq!(
+                normalize_outdb_source_path("file:/tmp/test.tif"),
+                "/tmp/test.tif"
+            );
+            assert_eq!(
+                normalize_outdb_source_path("FILE:/tmp/test.tif"),
+                "/tmp/test.tif"
+            );
         }
+        // Without a leading slash, `file:` does not name a local path.
+        assert_eq!(
+            normalize_outdb_source_path("file:test.tif"),
+            "file:test.tif"
+        );
         assert_eq!(
             normalize_outdb_source_path("relative/path/test.tif"),
             "relative/path/test.tif"
