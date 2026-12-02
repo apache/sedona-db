@@ -115,6 +115,10 @@ pub fn rs_lazy_tile_udf() -> SedonaScalarUDF {
     )
 }
 
+fn tile_function_name(lazy: bool) -> &'static str {
+    if lazy { "RS_LazyTile" } else { "RS_Tile" }
+}
+
 /// Which band-selector argument a signature carries after the raster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BandArg {
@@ -165,6 +169,7 @@ struct RsTile {
 
 impl SedonaScalarKernel for RsTile {
     fn return_type(&self, args: &[SedonaType]) -> Result<Option<SedonaType>> {
+        let name = tile_function_name(self.lazy);
         // Build the matcher ladder from the shape: raster, the band selector (an
         // integer list for `bandIndices`, absent for the all-bands shape), then
         // width/height, then the trailing optionals this overload includes.
@@ -184,13 +189,13 @@ impl SedonaScalarKernel for RsTile {
         }
         if matchers.len() != self.arg_count {
             return sedona_internal_err!(
-                "RS_Tile: built {} matchers for arg_count {}",
+                "{name}: built {} matchers for arg_count {}",
                 matchers.len(),
                 self.arg_count
             );
         }
 
-        let matcher = ArgMatcher::new(matchers, SedonaType::Arrow(tile_list_type()?));
+        let matcher = ArgMatcher::new(matchers, SedonaType::Arrow(tile_list_type(name)?));
         matcher.match_args(args)
     }
 
@@ -199,6 +204,7 @@ impl SedonaScalarKernel for RsTile {
         arg_types: &[SedonaType],
         args: &[ColumnarValue],
     ) -> Result<ColumnarValue> {
+        let name = tile_function_name(self.lazy);
         let num_iterations = RasterExecutor::num_iterations_over(args);
         let layout = self.layout();
 
@@ -283,7 +289,7 @@ impl SedonaScalarKernel for RsTile {
                         (band_list_array.as_ref(), band_list_values.as_ref())
                     else {
                         return sedona_internal_err!(
-                            "RS_Tile: band list arrays missing for the Array overload"
+                            "{name}: band list arrays missing for the Array overload"
                         );
                     };
                     if list.is_null(i) {
@@ -296,7 +302,7 @@ impl SedonaScalarKernel for RsTile {
                     band_scratch.clear();
                     for j in start..end {
                         if values.is_null(j) {
-                            return exec_err!("RS_Tile: band index must not be null");
+                            return exec_err!("{name}: band index must not be null");
                         }
                         band_scratch.push(values.value(j));
                     }
@@ -334,6 +340,7 @@ impl SedonaScalarKernel for RsTile {
         })?;
 
         let list_array = assemble_tile_list(
+            name,
             x_builder,
             y_builder,
             rast_builder,
@@ -369,8 +376,8 @@ impl RsTile {
 
 /// The `List<Struct<x, y, tile>>` element struct fields, mirroring Spark's
 /// `(x int, y int, tile raster)` generator output.
-fn tile_struct_fields() -> Result<Fields> {
-    let tile_field = RASTER.to_storage_field("tile", false).context("RS_Tile")?;
+fn tile_struct_fields(name: &str) -> Result<Fields> {
+    let tile_field = RASTER.to_storage_field("tile", false).context(name)?;
     Ok(Fields::from(vec![
         Field::new("x", DataType::Int32, false),
         Field::new("y", DataType::Int32, false),
@@ -379,10 +386,10 @@ fn tile_struct_fields() -> Result<Fields> {
 }
 
 /// The full `List<Struct<x, y, tile>>` return type.
-fn tile_list_type() -> Result<DataType> {
+fn tile_list_type(name: &str) -> Result<DataType> {
     Ok(DataType::List(Arc::new(Field::new(
         "item",
-        DataType::Struct(tile_struct_fields()?),
+        DataType::Struct(tile_struct_fields(name)?),
         true,
     ))))
 }
@@ -403,19 +410,20 @@ fn explode_raster_tiles(
     x_builder: &mut Int32Builder,
     y_builder: &mut Int32Builder,
 ) -> Result<usize> {
+    let name = tile_function_name(params.lazy);
     if tile_width < 1 || tile_height < 1 {
         return exec_err!(
-            "RS_Tile: tile_width and tile_height must be >= 1, got {tile_width}x{tile_height}"
+            "{name}: tile_width and tile_height must be >= 1, got {tile_width}x{tile_height}"
         );
     }
     if params.nodata.is_some() && !params.pad_with_nodata {
-        return exec_err!("RS_Tile: nodata is only meaningful with pad_with_nodata = true");
+        return exec_err!("{name}: nodata is only meaningful with pad_with_nodata = true");
     }
 
     let width = raster.width()?;
     let height = raster.height()?;
     if width < 0 || height < 0 {
-        return sedona_internal_err!("RS_Tile: negative raster extent {width}x{height}");
+        return sedona_internal_err!("{name}: negative raster extent {width}x{height}");
     }
     let width = width as usize;
     let height = height as usize;
@@ -433,11 +441,11 @@ fn explode_raster_tiles(
         .filter(|&n| n <= i32::MAX as usize)
     else {
         return exec_err!(
-            "RS_Tile: tile grid {num_tile_x}x{num_tile_y} exceeds the Int32 tile-count limit"
+            "{name}: tile grid {num_tile_x}x{num_tile_y} exceeds the Int32 tile-count limit"
         );
     };
 
-    let band_indices = resolve_band_indices(params.bands, raster.num_bands())?;
+    let band_indices = resolve_band_indices(name, params.bands, raster.num_bands())?;
 
     for index in 0..num_tiles {
         let tile_y = index / num_tile_x;
@@ -514,14 +522,14 @@ impl TileWindow {
 /// Resolve which 1-based band indices to include, validating each against the
 /// raster's band count. `None` (band-less overload) and an empty list both
 /// select every band in order, matching Sedona Spark.
-fn resolve_band_indices(bands: Option<&[i64]>, num_bands: usize) -> Result<Vec<usize>> {
+fn resolve_band_indices(name: &str, bands: Option<&[i64]>, num_bands: usize) -> Result<Vec<usize>> {
     match bands {
         None | Some([]) => Ok((1..=num_bands).collect()),
         Some(bands) => bands
             .iter()
             .map(|&band| {
                 if band < 1 || band as usize > num_bands {
-                    return exec_err!("RS_Tile: band {band} is out of range (1-{num_bands})");
+                    return exec_err!("{name}: band {band} is out of range (1-{num_bands})");
                 }
                 Ok(band as usize)
             })
@@ -537,13 +545,14 @@ fn append_tile(
     params: &TileParams<'_>,
     rast_builder: &mut RasterBuilder,
 ) -> Result<()> {
+    let name = tile_function_name(params.lazy);
     // The tile's upper-left corner is the source origin translated by the tile's
     // pixel offset (scale/skew unchanged), via the shared geotransform apply.
     // Matches the crop-origin shift in RS_Clip and PostGIS ST_Clip.
     let src: GeoTransform = raster
         .transform()
         .try_into()
-        .map_err(|_| exec_datafusion_err!("RS_Tile: expected a 6-element geotransform"))?;
+        .map_err(|_| exec_datafusion_err!("{name}: expected a 6-element geotransform"))?;
     let (new_ulx, new_uly) = src.apply(window.x0 as f64, window.y0 as f64);
     let tile_transform = [new_ulx, src[1], src[2], new_uly, src[4], src[5]];
 
@@ -570,7 +579,7 @@ fn append_tile(
             &tile_spatial_shape,
             raster.crs(),
         )
-        .context("RS_Tile: failed to start raster")?;
+        .with_context(|| format!("{name}: failed to start raster"))?;
 
     for &band_idx in band_indices {
         append_tile_band(raster, band_idx, window, params, rast_builder)?;
@@ -578,7 +587,7 @@ fn append_tile(
 
     rast_builder
         .finish_raster()
-        .context("RS_Tile: failed to finish raster")?;
+        .with_context(|| format!("{name}: failed to finish raster"))?;
     Ok(())
 }
 
@@ -590,10 +599,11 @@ fn append_tile_band(
     params: &TileParams<'_>,
     rast_builder: &mut RasterBuilder,
 ) -> Result<()> {
+    let name = tile_function_name(params.lazy);
     // `band_idx` is 1-based; the `band`/`band_name` accessors are 0-based.
     let band = raster
         .band(band_idx - 1)
-        .with_context(|| format!("RS_Tile: failed to get band {band_idx}"))?;
+        .with_context(|| format!("{name}: failed to get band {band_idx}"))?;
     let band_name = raster.band_name(band_idx - 1).map(|s| s.to_string());
 
     let data_type = band.data_type();
@@ -606,12 +616,12 @@ fn append_tile_band(
     let ndim = shape.len();
     if ndim < 2 {
         return exec_err!(
-            "RS_Tile: band {band_idx} has {ndim} dimension(s); a 2-D (y, x) plane is required"
+            "{name}: band {band_idx} has {ndim} dimension(s); a 2-D (y, x) plane is required"
         );
     }
     if !is_spatial_dim_pair(&dim_names[ndim - 2], &dim_names[ndim - 1]) {
         return exec_err!(
-            "RS_Tile: band {band_idx} trailing dims {:?} are not a (y, x) spatial pair",
+            "{name}: band {band_idx} trailing dims {:?} are not a (y, x) spatial pair",
             &dim_names[ndim - 2..]
         );
     }
@@ -620,7 +630,7 @@ fn append_tile_band(
     let height = raster.height()? as usize;
     if plane_w != width || plane_h != height {
         return exec_err!(
-            "RS_Tile: band {band_idx} spatial extent {plane_w}x{plane_h} does not match the raster {width}x{height}"
+            "{name}: band {band_idx} spatial extent {plane_w}x{plane_h} does not match the raster {width}x{height}"
         );
     }
     if params.lazy {
@@ -635,7 +645,7 @@ fn append_tile_band(
         let view = band
             .view()
             .compose(&crop)
-            .context("RS_Tile: invalid tile view")?;
+            .with_context(|| format!("{name}: invalid tile view"))?;
         band.copy_into(
             rast_builder,
             BandOverrides {
@@ -643,7 +653,10 @@ fn append_tile_band(
                 ..Default::default()
             },
         )
-        .context("RS_LazyTile: failed to append tile view")?;
+        .with_context(|| format!("{name}: failed to append tile view"))?;
+        rast_builder
+            .finish_band()
+            .with_context(|| format!("{name}: failed to finish tile band"))?;
         return Ok(());
     }
 
@@ -653,18 +666,18 @@ fn append_tile_band(
     // the tile's own buffer, so no copy of the source is needed here).
     let nd_buffer = band
         .nd_buffer()
-        .with_context(|| format!("RS_Tile: failed to read band {band_idx}"))?;
+        .with_context(|| format!("{name}: failed to read band {band_idx}"))?;
     let source = nd_buffer
         .is_contiguous()
         .then(|| nd_buffer.as_contiguous())
         .transpose()
-        .context("RS_Tile: invalid source buffer")?;
+        .with_context(|| format!("{name}: invalid source buffer"))?;
     let in_plane_bytes = width * height * byte_size;
     if let Some(source) = source
         && source.len() != n_planes * in_plane_bytes
     {
         return exec_err!(
-            "RS_Tile: band {band_idx} byte length {} does not match {n_planes} planes of {width}x{height}",
+            "{name}: band {band_idx} byte length {} does not match {n_planes} planes of {width}x{height}",
             source.len()
         );
     }
@@ -678,7 +691,7 @@ fn append_tile_band(
     let (pad_fill, tile_nodata): (Option<Vec<u8>>, Option<Vec<u8>>) = if window.needs_padding() {
         let fill = match params.nodata {
             Some(value) => nodata_f64_to_bytes(value, &data_type)
-                .with_context(|| format!("RS_Tile: invalid nodata for band {band_idx}"))?,
+                .with_context(|| format!("{name}: invalid nodata for band {band_idx}"))?,
             None => match band.nodata() {
                 Some(bytes) => bytes.to_vec(),
                 None => data_type.min_value_le_bytes(),
@@ -686,7 +699,7 @@ fn append_tile_band(
         };
         if fill.len() != byte_size {
             return sedona_internal_err!(
-                "RS_Tile: band {band_idx} nodata fill is {} bytes, expected {byte_size} for {data_type:?}",
+                "{name}: band {band_idx} nodata fill is {} bytes, expected {byte_size} for {data_type:?}",
                 fill.len()
             );
         }
@@ -828,6 +841,7 @@ fn copy_tile_window(
 /// Assemble the per-row `x`/`y`/`tile` builders and list offsets into the
 /// `List<Struct<x, y, tile>>` output.
 fn assemble_tile_list(
+    name: &str,
     mut x_builder: Int32Builder,
     mut y_builder: Int32Builder,
     rast_builder: RasterBuilder,
@@ -839,13 +853,13 @@ fn assemble_tile_list(
     let tile_array: ArrayRef = Arc::new(
         rast_builder
             .finish()
-            .context("RS_Tile: failed to build tiles")?,
+            .with_context(|| format!("{name}: failed to build tiles"))?,
     );
 
-    let fields = tile_struct_fields()?;
+    let fields = tile_struct_fields(name)?;
     let element_struct =
         StructArray::try_new(fields.clone(), vec![x_array, y_array, tile_array], None)
-            .context("RS_Tile: failed to build tile struct")?;
+            .with_context(|| format!("{name}: failed to build tile struct"))?;
 
     let list_field = Arc::new(Field::new("item", DataType::Struct(fields), true));
     ListArray::try_new(
@@ -854,7 +868,7 @@ fn assemble_tile_list(
         Arc::new(element_struct),
         valid_list_items.finish(),
     )
-    .map_err(|e| exec_datafusion_err!("RS_Tile: failed to build tile list: {e}"))
+    .map_err(|e| exec_datafusion_err!("{name}: failed to build tile list: {e}"))
 }
 
 #[cfg(test)]
