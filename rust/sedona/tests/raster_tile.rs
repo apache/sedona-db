@@ -387,12 +387,13 @@ async fn lazy_tile_rejects_padding_and_tile_still_loads_pixels() {
         "2, 2, true, 99",
         "make_array(1), 2, 2, false",
     ] {
-        let error = ctx
+        let error = match ctx
             .sql(&format!("SELECT RS_LazyTile(rast, {args}) FROM r"))
             .await
-            .err()
-            .expect("padding overload must be rejected")
-            .to_string();
+        {
+            Ok(_) => panic!("padding overload must be rejected"),
+            Err(error) => error.to_string(),
+        };
         assert!(error.contains("rs_lazytile"), "{error}");
         assert!(error.contains("No kernel matching arguments"), "{error}");
     }
