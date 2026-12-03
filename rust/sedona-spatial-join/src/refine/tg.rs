@@ -139,6 +139,8 @@ pub(crate) struct TgRefiner {
     mem_usage: AtomicUsize,
     exec_mode: OnceLock<ExecutionMode>,
     exec_mode_selector: Option<ExecModeSelector>,
+    /// Whether Speculative mode chooses the execution mode from the build statistics.
+    mode_depends_on_build_stats: bool,
 }
 
 impl TgRefiner {
@@ -153,6 +155,18 @@ impl TgRefiner {
             TgIndexType::Natural => tg::IndexType::Natural,
             TgIndexType::YStripes => tg::IndexType::YStripes,
         };
+
+        let mode_depends_on_build_stats =
+            matches!(options.execution_mode, ExecutionMode::Speculative(_))
+                && matches!(
+                    predicate,
+                    SpatialPredicate::Relation(RelationPredicate {
+                        relation_type: SpatialRelationType::Intersects
+                            | SpatialRelationType::Contains
+                            | SpatialRelationType::Covers,
+                        ..
+                    })
+                );
 
         let exec_mode = OnceLock::new();
         let exec_mode_selector = match options.execution_mode {
@@ -189,6 +203,7 @@ impl TgRefiner {
             mem_usage: AtomicUsize::new(mem_usage),
             exec_mode,
             exec_mode_selector,
+            mode_depends_on_build_stats,
         })
     }
 
@@ -380,8 +395,10 @@ impl IndexQueryResultRefiner for TgRefiner {
 
     fn estimate_max_memory_usage(&self, build_stats: &GeoStatistics) -> usize {
         // The prepared geometry array is empty when the execution mode is already known
-        // and is not PrepareBuild: no build geometry will be kept in memory.
-        if self.prepared_geoms.is_empty() {
+        // and is not PrepareBuild. When Speculative mode chose it from the build statistics,
+        // the index may combine this build partition with others and choose again from their
+        // combined statistics, so the estimate is kept.
+        if self.prepared_geoms.is_empty() && !self.mode_depends_on_build_stats {
             return 0;
         }
 
@@ -754,36 +771,58 @@ mod tests {
 
     // With 10 points per build geometry, Speculative mode selects PrepareNone for Contains,
     // PrepareProbe for Within and PrepareNone for Touches up front; for Intersects it waits
-    // for probe statistics, so build geometries may still be prepared.
+    // for probe statistics, so build geometries may still be prepared. Contains keeps its
+    // estimate: its mode depends on the build statistics, which may change when build
+    // partitions are combined.
     #[rstest::rstest]
-    #[case(SpatialRelationType::Intersects, ExecutionMode::PrepareBuild, true)]
-    #[case(SpatialRelationType::Intersects, ExecutionMode::PrepareProbe, false)]
-    #[case(SpatialRelationType::Intersects, ExecutionMode::PrepareNone, false)]
+    #[case(
+        SpatialRelationType::Intersects,
+        ExecutionMode::PrepareBuild,
+        true,
+        true
+    )]
+    #[case(
+        SpatialRelationType::Intersects,
+        ExecutionMode::PrepareProbe,
+        false,
+        false
+    )]
+    #[case(
+        SpatialRelationType::Intersects,
+        ExecutionMode::PrepareNone,
+        false,
+        false
+    )]
     #[case(
         SpatialRelationType::Intersects,
         ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
+        true,
         true
     )]
-    #[case(SpatialRelationType::Contains, ExecutionMode::PrepareBuild, true)]
+    #[case(SpatialRelationType::Contains, ExecutionMode::PrepareBuild, true, true)]
     #[case(
         SpatialRelationType::Contains,
         ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
-        false
+        false,
+        true
     )]
     #[case(
         SpatialRelationType::Within,
         ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
+        false,
         false
     )]
     #[case(
         SpatialRelationType::Touches,
         ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
+        false,
         false
     )]
     fn test_tg_refiner_estimate_follows_execution_mode(
         #[case] relation_type: SpatialRelationType,
         #[case] execution_mode: ExecutionMode,
         #[case] prepares_build: bool,
+        #[case] reserves_memory: bool,
     ) {
         let predicate = create_relation_predicate(relation_type);
         let options = SpatialJoinOptions {
@@ -796,11 +835,42 @@ mod tests {
         assert_eq!(!refiner.prepared_geoms.is_empty(), prepares_build);
 
         let estimate = refiner.estimate_max_memory_usage(&build_stats);
-        if prepares_build {
+        if reserves_memory {
             assert!(estimate > 0);
         } else {
             assert_eq!(estimate, 0);
         }
+    }
+
+    // A spatial partition's index may combine build partitions whose memory was estimated
+    // separately, and Speculative mode chooses again from their combined statistics: polygons
+    // of 31 points are not prepared on their own, but are once combined with polygons of 71
+    // points (51 on average).
+    #[rstest::rstest]
+    fn test_tg_refiner_estimates_cover_combined_build_partitions(
+        #[values(SpatialRelationType::Contains, SpatialRelationType::Covers)]
+        relation_type: SpatialRelationType,
+    ) {
+        let predicate = create_relation_predicate(relation_type);
+        let options = SpatialJoinOptions::default();
+        // 100 polygons of 31 points (509 WKB bytes each) and 100 of 71 points (1,149 bytes)
+        let simple = create_geo_stats(100, 3_100).with_total_size_bytes(50_900);
+        let complex = create_geo_stats(100, 7_100).with_total_size_bytes(114_900);
+        let mut combined = simple.clone();
+        combined.merge(&complex);
+
+        let estimate = |stats: &GeoStatistics| {
+            TgRefiner::try_new(&predicate, options.clone(), 100, stats.clone())
+                .unwrap()
+                .estimate_max_memory_usage(stats)
+        };
+        let combined_refiner =
+            TgRefiner::try_new(&predicate, options.clone(), 200, combined.clone()).unwrap();
+        assert!(!combined_refiner.prepared_geoms.is_empty());
+        assert!(
+            estimate(&simple) + estimate(&complex)
+                >= combined_refiner.estimate_max_memory_usage(&combined)
+        );
     }
 
     #[rstest::rstest]
