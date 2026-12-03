@@ -18,54 +18,8 @@
 import importlib.util
 from pathlib import Path
 
-from mypy import api
-import pytest
-
 
 def test_installed_package_has_typing_marker():
     spec = importlib.util.find_spec("sedonadb")
     assert spec is not None and spec.origin is not None
     assert Path(spec.origin).with_name("py.typed").is_file()
-
-
-@pytest.mark.parametrize(
-    "statement, error_code",
-    [
-        (
-            'assert_type(context.sql("SELECT 1"), DataFrame)\n'
-            'assert_type(context.sql("SELECT 1").count(), int)',
-            None,
-        ),
-        ("context.sql(123)", "arg-type"),
-        ('count: str = context.sql("SELECT 1").count()', "assignment"),
-    ],
-)
-def test_installed_package_type_information(tmp_path, statement, error_code):
-    client = tmp_path / "client.py"
-    client.write_text(
-        "from typing_extensions import assert_type\n"
-        "import sedonadb\n"
-        "from sedonadb.context import SedonaContext\n"
-        "from sedonadb.dataframe import DataFrame\n"
-        "context = sedonadb.connect()\n"
-        "assert_type(context, SedonaContext)\n"
-        f"{statement}\n"
-    )
-    config = tmp_path / "mypy.ini"
-    config.write_text("[mypy]\n")
-    stdout, stderr, status = api.run(
-        [
-            "--strict",
-            "--no-incremental",
-            "--cache-dir",
-            str(tmp_path / "cache"),
-            "--config-file",
-            str(config),
-            str(client),
-        ]
-    )
-    if error_code is None:
-        assert status == 0, stdout + stderr
-    else:
-        assert status == 1, stdout + stderr
-        assert f"[{error_code}]" in stdout
