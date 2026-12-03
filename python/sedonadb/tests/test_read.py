@@ -181,6 +181,7 @@ def test_read_geotiff_registered_format_and_native_tiles(con, sedona_testing):
 def test_read_geotiff_outdb_from_directory_with_spaces(con, tmp_path):
     """The GeoTIFF datasource preserves a local path with spaces all the way
     from object-store discovery to GDAL's lazy out-db pixel read."""
+    pytest.importorskip("rasterio")
     from sedonadb.raster_testing import write_geotiff
 
     pixels = np.arange(6, dtype="uint16").reshape(1, 2, 3)
