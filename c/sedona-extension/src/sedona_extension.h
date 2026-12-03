@@ -557,8 +557,8 @@ struct SedonaCTableProvider {
   /// get_column_default takes no arguments and returns one non-null Struct
   /// containing all literal defaults, with fields named after their columns.
   /// Field types and metadata describe the literals. Absent fields have no
-  /// default; null field values represent literal NULL defaults. Nonliteral defaults return
-  /// EINVAL. Older providers return ENOTSUP from get_property_schema for this
+  /// default; null field values represent literal NULL defaults. Nonliteral defaults
+  /// return EINVAL. Older providers return ENOTSUP from get_property_schema for this
   /// property. The importer caches the defaults.
   int (*get_property)(const struct SedonaCTableProvider* self, const char* property,
                       struct SedonaCExecutionPlanArgs* args, struct ArrowArray* out,
