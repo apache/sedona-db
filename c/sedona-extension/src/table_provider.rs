@@ -143,10 +143,8 @@ impl ExportedTableProvider {
         let runtime = self.runtime.clone();
 
         std::thread::spawn(move || {
-            let plan =
-                runtime
-                    .handle()
-                    .block_on(inner.insert_into(session.as_ref(), input, insert_op))?;
+            // Drive producer tasks, timers, and I/O even on a current-thread runtime.
+            let plan = runtime.block_on(inner.insert_into(session.as_ref(), input, insert_op))?;
             // The returned plan becomes an opaque leaf in the consumer. Enforce
             // the writer's distribution and ordering requirements before export.
             optimize_physical_plan(plan, session.as_ref())
@@ -550,7 +548,7 @@ unsafe extern "C" fn c_table_provider_release(self_: *mut SedonaCTableProvider) 
 /// This allows table providers from across an FFI boundary to be used
 /// within DataFusion.
 pub struct ImportedTableProvider {
-    inner: SedonaCTableProvider,
+    inner: Arc<SedonaCTableProvider>,
     schema: SchemaRef,
     table_type: TableType,
     table_reference: Option<TableReference>,
@@ -595,7 +593,7 @@ impl ImportedTableProvider {
         let table_reference = Self::get_table_reference(&inner)?;
 
         Ok(Self {
-            inner,
+            inner: Arc::new(inner),
             schema,
             table_type,
             table_reference,
@@ -753,7 +751,7 @@ impl TableProvider for ImportedTableProvider {
 
         let code = unsafe {
             get_property(
-                &self.inner,
+                self.inner.as_ref(),
                 property_cstr.as_ptr(),
                 &mut ffi_args,
                 &mut ffi_array,
@@ -842,7 +840,7 @@ impl TableProvider for ImportedTableProvider {
         let mut ffi_plan = SedonaCExecutionPlan::default();
         let mut err = SedonaCError::default();
 
-        let code = unsafe { scan(&self.inner, &mut ffi_args, &mut ffi_plan, &mut err) };
+        let code = unsafe { scan(self.inner.as_ref(), &mut ffi_args, &mut ffi_plan, &mut err) };
 
         if code != ERRNO_OK {
             return exec_err!("Failed to scan table: {}", err);
@@ -889,24 +887,39 @@ impl TableProvider for ImportedTableProvider {
         let input = optimize_physical_plan(input, state)?;
         let ffi_input: SedonaCExecutionPlan =
             ExportedExecutionPlan::new(input, state.task_ctx(), self.runtime.clone()).into();
-        let ffi_input_ptrs = [&ffi_input as *const SedonaCExecutionPlan];
-        let mut ffi_args = SedonaCExecutionPlanArgs {
-            args: args_bytes.as_ptr(),
-            args_len: args_bytes.len(),
-            exec_plans: ffi_input_ptrs.as_ptr(),
-            num_exec_plans: ffi_input_ptrs.len(),
-            exprs: std::ptr::null(),
-            num_exprs: 0,
-            reserved: null_mut(),
-        };
-        let mut ffi_plan = SedonaCExecutionPlan::default();
-        let mut err = SedonaCError::default();
-        let code = unsafe { insert(&self.inner, &mut ffi_args, &mut ffi_plan, &mut err) };
-        if code == libc::ENOTSUP {
-            return datafusion_common::not_impl_err!("Failed to insert into table: {}", err);
-        } else if code != ERRNO_OK {
-            return exec_err!("Failed to insert into table: {}", err);
-        }
+        // The C callback blocks until the producer finishes planning. Keep it off
+        // Tokio workers so tasks spawned by the producer can make progress.
+        let inner = self.inner.clone();
+        let ffi_plan = self
+            .runtime
+            .spawn_blocking(move || {
+                // Keep the borrowed input and argument buffers alive for the callback.
+                let ffi_input_ptrs = [&ffi_input as *const SedonaCExecutionPlan];
+                let mut ffi_args = SedonaCExecutionPlanArgs {
+                    args: args_bytes.as_ptr(),
+                    args_len: args_bytes.len(),
+                    exec_plans: ffi_input_ptrs.as_ptr(),
+                    num_exec_plans: ffi_input_ptrs.len(),
+                    exprs: std::ptr::null(),
+                    num_exprs: 0,
+                    reserved: null_mut(),
+                };
+                let mut ffi_plan = SedonaCExecutionPlan::default();
+                let mut err = SedonaCError::default();
+                let code =
+                    unsafe { insert(inner.as_ref(), &mut ffi_args, &mut ffi_plan, &mut err) };
+                if code == libc::ENOTSUP {
+                    return datafusion_common::not_impl_err!(
+                        "Failed to insert into table: {}",
+                        err
+                    );
+                } else if code != ERRNO_OK {
+                    return exec_err!("Failed to insert into table: {}", err);
+                }
+                Ok(ffi_plan)
+            })
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))??;
 
         let mut exec =
             ImportedSedonaCExec::try_new(ffi_plan)?.with_async_execution(self.use_async_execution);
@@ -1613,7 +1626,7 @@ mod tests {
     #[test]
     fn unknown_properties_return_enotsup() {
         let (imported, _runtime) = setup_imported_provider_with(TableType::Base);
-        let raw = &imported.inner;
+        let raw = imported.inner.as_ref();
         let mut schema = FFI_ArrowSchema::empty();
         let mut array = arrow_array::ffi::FFI_ArrowArray::empty();
         let mut err = SedonaCError::default();

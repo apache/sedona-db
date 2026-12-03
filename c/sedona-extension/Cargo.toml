@@ -58,3 +58,4 @@ tokio-stream = { workspace = true }
 [dev-dependencies]
 datafusion = { workspace = true, features = ["sql"] }
 sedona-testing = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
