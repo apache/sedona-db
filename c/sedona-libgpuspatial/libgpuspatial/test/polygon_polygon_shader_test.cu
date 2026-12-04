@@ -74,7 +74,7 @@ DeviceGeometries<point_t, index_t> LoadDeviceGeoms(const std::vector<std::string
   loader.Init();
   loader.Parse(cuda_stream, array_view.get(), 0, array->length);
   auto dev_geoms = loader.Finish(cuda_stream);
-  cuda_stream.synchronize();
+  cuda_stream.sync();
   return dev_geoms;
 }
 
@@ -137,7 +137,7 @@ void RunPolygonPass(const rmm::cuda_stream_view& cuda_stream,
   rt_engine->Render(cuda_stream, GetPolygonPolygonQueryShaderId<point_t>(), launch_dim,
                     ArrayView<char>(reinterpret_cast<char*>(params_buffer.data()),
                                     params_buffer.size()));
-  cuda_stream.synchronize();
+  cuda_stream.sync();
 }
 
 void RunMultiPolygonPass(const rmm::cuda_stream_view& cuda_stream,
@@ -205,7 +205,7 @@ void RunMultiPolygonPass(const rmm::cuda_stream_view& cuda_stream,
                     launch_dim,
                     ArrayView<char>(reinterpret_cast<char*>(params_buffer.data()),
                                     params_buffer.size()));
-  cuda_stream.synchronize();
+  cuda_stream.sync();
 }
 
 void TestPolygonPolygonShader(const std::string& probe_wkt, const std::string& bvh_wkt,

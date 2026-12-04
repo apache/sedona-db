@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-FROM nvidia/cuda:13.1.2-devel-ubuntu24.04
+FROM nvidia/cuda:13.5.0-devel-ubuntu24.04
 
 # Install system dependencies (initial set; clang added from LLVM apt repo below)
 RUN apt-get update && apt-get install -y \

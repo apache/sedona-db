@@ -69,7 +69,7 @@ jobs:
         name: [ "clippy", "build" ]
 
     name: "${{ matrix.name }}"
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: 0
@@ -161,8 +161,8 @@ jobs:
 
           # Remove conflicting older toolkits and install CUDA toolkit
           sudo apt-get purge cuda-toolkit* -y || true
-          if apt-cache show cuda-toolkit-12-8 >/dev/null 2>&1; then
-            sudo apt-get install -y cuda-toolkit-12-8
+          if apt-cache show cuda-toolkit-13-5 >/dev/null 2>&1; then
+            sudo apt-get install -y cuda-toolkit-13-5
           else
             sudo apt-get install -y cuda-toolkit
           fi
@@ -204,7 +204,7 @@ jobs:
         with:
           path: vcpkg/packages
           # Bump the number at the end of this line to force a new dependency build
-          key: vcpkg-installed-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_REF }}-4
+          key: vcpkg-installed-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_REF }}-5
 
       # Install vcpkg dependencies from vcpkg.json manifest
       - name: Install vcpkg dependencies
@@ -224,7 +224,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: "rust-gpu-cuda"
+          prefix-key: "rust-gpu-cuda-13-5"
 
       # Build WITH GPU feature to compile CUDA code
       # CUDA compilation (nvcc) works without GPU hardware
