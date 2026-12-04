@@ -164,6 +164,7 @@ impl IoCounters {
 /// and its nested chunk/shard scheduling can exceed that target.
 #[derive(Debug)]
 struct IoBudget {
+    batch_limit: usize,
     permits: Arc<Semaphore>,
     io: Arc<IoCounters>,
 }
@@ -171,34 +172,35 @@ struct IoBudget {
 impl IoBudget {
     fn new(concurrency: usize) -> Self {
         Self {
+            batch_limit: concurrency.min(u32::MAX as usize),
             permits: Arc::new(Semaphore::new(concurrency)),
             io: Arc::new(IoCounters::default()),
         }
     }
 
-    async fn acquire(&self) -> Result<IoPermit, StorageError> {
+    async fn acquire(&self, count: u32) -> Result<IoPermit, StorageError> {
         let permit = self
             .permits
             .clone()
-            .acquire_owned()
+            .acquire_many_owned(count)
             .await
             .map_err(|_| StorageError::Other("Zarr loader: I/O budget closed".into()))?;
-        self.io.enter(1);
+        self.io.enter(permit.num_permits());
         Ok(IoPermit {
-            _permit: permit,
+            permit,
             io: self.io.clone(),
         })
     }
 }
 
 struct IoPermit {
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
     io: Arc<IoCounters>,
 }
 
 impl Drop for IoPermit {
     fn drop(&mut self) {
-        self.io.exit(1);
+        self.io.exit(self.permit.num_permits());
     }
 }
 
@@ -210,7 +212,7 @@ struct BudgetedStorage {
 #[async_trait]
 impl AsyncReadableStorageTraits for BudgetedStorage {
     async fn get(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
-        let _permit = self.budget.acquire().await?;
+        let _permit = self.budget.acquire(1).await?;
         self.inner.get(key).await
     }
 
@@ -219,30 +221,40 @@ impl AsyncReadableStorageTraits for BudgetedStorage {
         key: &StoreKey,
         range: ByteRange,
     ) -> Result<MaybeBytes, StorageError> {
-        let _permit = self.budget.acquire().await?;
+        let _permit = self.budget.acquire(1).await?;
         self.inner.get_partial(key, range).await
     }
 
     async fn get_partial_many<'a>(
         &'a self,
         key: &StoreKey,
-        ranges: ByteRangeIterator<'a>,
+        mut ranges: ByteRangeIterator<'a>,
     ) -> Result<AsyncMaybeBytesIterator<'a>, StorageError> {
-        // Do not hand a batch of ranges to the underlying store under one
-        // permit: it may fetch those ranges concurrently. Each range goes
-        // through the same budget as single-range and whole-chunk reads.
+        // Give the store adjacent ranges together so it can coalesce them.
+        // Reserve for the worst case where every range needs a separate request.
         let mut bytes = Vec::new();
-        for range in ranges {
-            let Some(value) = self.get_partial(key, range).await? else {
+        loop {
+            let batch: Vec<_> = ranges.by_ref().take(self.budget.batch_limit).collect();
+            if batch.is_empty() {
+                break;
+            }
+            let _permits = self.budget.acquire(batch.len() as u32).await?;
+            let Some(mut values) = self
+                .inner
+                .get_partial_many(key, Box::new(batch.into_iter()))
+                .await?
+            else {
                 return Ok(None);
             };
-            bytes.push(Ok(value));
+            while let Some(value) = values.try_next().await? {
+                bytes.push(Ok(value));
+            }
         }
         Ok(Some(stream::iter(bytes).boxed()))
     }
 
     async fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
-        let _permit = self.budget.acquire().await?;
+        let _permit = self.budget.acquire(1).await?;
         self.inner.size_key(key).await
     }
 
@@ -298,8 +310,8 @@ impl ZarrLoader {
         self.concurrency
     }
 
-    /// The most storage reads this loader has had in flight at once under
-    /// its current budget. Includes shard-index reads. For tests and benchmarks.
+    /// Peak reserved I/O permits, including shard-index reads. A batched read
+    /// reserves one per range even when the store coalesces several ranges.
     pub fn peak_in_flight(&self) -> usize {
         self.budget.io.peak_in_flight.load(Ordering::SeqCst)
     }
@@ -1325,6 +1337,52 @@ mod tests {
         assert_eq!(stats.array_misses, 1, "{stats:?}");
         assert_eq!(stats.array_hits, 7, "{stats:?}");
         assert_eq!(stats.store_misses, 1, "{stats:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn range_reads_are_batched_within_the_io_budget() {
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path;
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        use zarrs_object_store::AsyncObjectStore;
+
+        let memory = InMemory::new();
+        memory
+            .put(&Path::from("shard"), vec![0, 1, 2, 3, 4].into())
+            .await
+            .unwrap();
+        let latency = Duration::from_millis(100);
+        let storage = BudgetedStorage {
+            inner: Arc::new(AsyncObjectStore::new(ThrottledStore::new(
+                memory,
+                ThrottleConfig {
+                    wait_get_per_call: latency,
+                    ..Default::default()
+                },
+            ))),
+            budget: Arc::new(IoBudget::new(3)),
+        };
+        let key = StoreKey::new("shard").unwrap();
+        let ranges = [4, 2, 1, 0, 3]
+            .into_iter()
+            .map(|i| ByteRange::FromStart(i, Some(1)));
+        let start = tokio::time::Instant::now();
+        let bytes: Vec<_> = storage
+            .get_partial_many(&key, Box::new(ranges))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            bytes.iter().map(|v| v[0]).collect::<Vec<_>>(),
+            [4, 2, 1, 0, 3]
+        );
+        // Two batches of three and two ranges, each with a HEAD and a get_ranges.
+        assert_eq!(start.elapsed(), 4 * latency);
+        assert_eq!(storage.budget.io.peak_in_flight.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
