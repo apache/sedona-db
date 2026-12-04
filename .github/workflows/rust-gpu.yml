@@ -53,8 +53,8 @@ defaults:
 # Expected: ~45-60 minutes first time, ~10-15 minutes cached
 env:
   WORKFLOW_TIMEOUT_MINUTES: 90
-  # At s2geometry updated to 0.13.0
-  VCPKG_REF: 580d480f750618f8affeb77abbb956e6eeaee0ce
+  # Includes boost-locale fix-source-group.patch for CMake 4.5+
+  VCPKG_REF: 82a12286b87933ba253617ab98a0494671317cc3
 
 jobs:
   rust-gpu-build:
