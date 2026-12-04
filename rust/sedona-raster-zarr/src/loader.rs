@@ -17,16 +17,15 @@
 
 //! Zarr group → N-D raster streaming reader.
 //!
-//! [`ZarrChunkReader`] walks the group's chunk grid lazily and emits one
-//! raster row per chunk position, with one band per array in the group.
+//! [`ZarrChunkReader`] emits either one full-group raster row or walks the
+//! group's chunk grid lazily and emits one raster row per chunk position,
+//! with one band per array in the group.
 //! For an array stored with the `sharding_indexed` codec the grid is the
 //! inner-chunk grid, not the shard grid: a shard is only a container of
 //! inner chunks, and reading it whole would make the row size follow the
-//! shard size rather than the chunk shape the writer chose. Each row
-//! carries an `outdb_uri` chunk anchor
-//! (`zarr://<store-uri>/<array-path>#chunk=i0,i1,...`); the `data`
-//! column stays empty until the async resolver lands and dereferences
-//! the anchor to bytes on demand.
+//! shard size rather than the chunk shape the writer chose. Bands carry an
+//! `outdb_uri` array anchor with an optional `chunk=` fragment; the `data`
+//! column stays empty until the async resolver dereferences the anchor.
 
 use std::sync::Arc;
 
@@ -48,20 +47,20 @@ use zarrs::storage::{AsyncReadableListableStorage, AsyncReadableListableStorageT
 use crate::coords;
 use crate::dtype::zarr_to_band_data_type;
 use crate::geozarr::{GroupGeoMetadata, crs_from_cf_attributes, geotransform_from_cf_attributes};
-use crate::source_uri::build_chunk_anchor;
+use crate::source_uri::{build_array_anchor, build_chunk_anchor};
 
-/// Streaming reader over the chunk grid of a Zarr group.
+/// Streaming reader over a Zarr group, optionally tiled by its chunk grid.
 ///
 /// Each `next()` call emits one `RecordBatch` containing up to
-/// `batch_size` rows; one row per chunk position. The reader holds the
+/// `batch_size` rows in tiled mode, or the single full-group row. The reader holds the
 /// open group, parsed metadata, and the current chunk-grid position —
 /// metadata parsing happens once in [`ZarrChunkReader::try_new`] and
 /// the per-row work is just transform arithmetic + anchor URI
 /// formatting.
 ///
-/// Rows always emit OutDb-style: `data` is empty, `outdb_uri` carries
-/// a chunk anchor that the async raster byte loader (registered separately)
-/// resolves to bytes on demand.
+/// Rows always emit OutDb-style: `data` is empty, `outdb_uri` carries an
+/// array or chunk anchor that the separately registered async raster byte
+/// loader resolves on demand.
 pub struct ZarrChunkReader {
     schema: SchemaRef,
     group_uri: String,
@@ -76,6 +75,9 @@ pub struct ZarrChunkReader {
     chunk_spatial_shape: Vec<i64>,
     /// Current position in the chunk grid (row-major, C-order).
     chunk_indices: Vec<u64>,
+    /// Emit one row per inner chunk when true; one row for the full group
+    /// when false.
+    tile: bool,
     /// Whether the grid has been exhausted.
     exhausted: bool,
     batch_size: usize,
@@ -87,6 +89,7 @@ impl std::fmt::Debug for ZarrChunkReader {
             .field("group_uri", &self.group_uri)
             .field("num_arrays", &self.array_infos.len())
             .field("chunk_indices", &self.chunk_indices)
+            .field("tile", &self.tile)
             .field("exhausted", &self.exhausted)
             .field("batch_size", &self.batch_size)
             .finish()
@@ -94,10 +97,9 @@ impl std::fmt::Debug for ZarrChunkReader {
 }
 
 impl ZarrChunkReader {
-    /// Open a Zarr group and prepare a streaming reader over its chunk
-    /// grid. Performs all I/O for metadata up front (open group, parse
-    /// attributes, list arrays, validate constraints) so per-batch work
-    /// is cheap.
+    /// Open a Zarr group and read its metadata up front. With `tile = true`,
+    /// the reader emits one raster row per inner chunk. With `tile = false`,
+    /// it emits one row for the full group.
     ///
     /// `arrays`:
     /// - `None` — read every multi-dimensional array. 1-D arrays
@@ -116,6 +118,7 @@ impl ZarrChunkReader {
         group_uri: &str,
         arrays: Option<&[String]>,
         batch_size: usize,
+        tile: bool,
     ) -> Result<Self, ArrowError> {
         let batch_size = batch_size.max(1);
         let OpenedGroup {
@@ -123,7 +126,7 @@ impl ZarrChunkReader {
             geo,
             group_transform,
             spatial_dim_indices,
-        } = open_and_validate(storage, group_uri, arrays).await?;
+        } = open_and_validate(storage, group_uri, arrays, tile).await?;
 
         let (spatial_dims_names, chunk_spatial_shape) = raster_spatial_metadata(
             &array_infos[0].dim_names,
@@ -148,6 +151,7 @@ impl ZarrChunkReader {
             spatial_dims_names,
             chunk_spatial_shape,
             chunk_indices,
+            tile,
             exhausted: false,
             batch_size,
         })
@@ -156,21 +160,30 @@ impl ZarrChunkReader {
     /// Append one raster row at the current `chunk_indices` to the
     /// in-progress builder. Does not advance the cursor.
     fn emit_one_row(&self, builder: &mut RasterBuilder) -> Result<(), ArrowError> {
-        let row_transform = compute_row_transform(
-            &self.group_transform,
-            &self.chunk_indices,
-            &self.array_infos[0].chunk_shape,
-            &self.spatial_dim_indices,
-        );
+        let row_transform = if self.tile {
+            compute_row_transform(
+                &self.group_transform,
+                &self.chunk_indices,
+                &self.array_infos[0].chunk_shape,
+                &self.spatial_dim_indices,
+            )
+        } else {
+            self.group_transform
+        };
+        let spatial_shape = if self.tile {
+            self.chunk_spatial_shape.clone()
+        } else {
+            raster_spatial_metadata(
+                &self.array_infos[0].dim_names,
+                &self.array_infos[0].shape,
+                &self.spatial_dim_indices,
+            )
+            .1
+        };
         let spatial_dims_ref: Vec<&str> =
             self.spatial_dims_names.iter().map(String::as_str).collect();
         let crs_str = self.geo.crs.as_deref();
-        builder.start_raster_nd(
-            &row_transform,
-            &spatial_dims_ref,
-            &self.chunk_spatial_shape,
-            crs_str,
-        )?;
+        builder.start_raster_nd(&row_transform, &spatial_dims_ref, &spatial_shape, crs_str)?;
 
         for info in &self.array_infos {
             let dim_names_ref: Vec<&str> = info.dim_names.iter().map(String::as_str).collect();
@@ -179,8 +192,16 @@ impl ZarrChunkReader {
             // provenance metadata. `data.is_empty()` is the InDb/OutDb
             // discriminator; this reader always emits empty `data` and
             // defers pixel-byte resolution to the raster byte loader.
-            let anchor = build_chunk_anchor(&self.group_uri, &info.path, &self.chunk_indices);
-            let source_shape: Vec<i64> = info.chunk_shape.iter().map(|&n| n as i64).collect();
+            let anchor = if self.tile {
+                build_chunk_anchor(&self.group_uri, &info.path, &self.chunk_indices)
+            } else {
+                build_array_anchor(&self.group_uri, &info.path)
+            };
+            let source_shape: Vec<i64> = if self.tile {
+                info.chunk_shape.iter().map(|&n| n as i64).collect()
+            } else {
+                info.shape.iter().map(|&n| n as i64).collect()
+            };
             builder.start_band(StartBandArgs {
                 name: Some(info.path.as_str()),
                 nodata: nodata_ref,
@@ -210,6 +231,10 @@ impl Iterator for ZarrChunkReader {
                 return Some(Err(e));
             }
             rows_emitted += 1;
+            if !self.tile {
+                self.exhausted = true;
+                break;
+            }
             if !advance_chunk_indices(
                 &mut self.chunk_indices,
                 &self.array_infos[0].chunk_grid_shape,
@@ -242,7 +267,7 @@ impl RecordBatchReader for ZarrChunkReader {
 /// chunk position. Caching this avoids re-reading Zarr metadata for each
 /// of the (potentially thousands of) chunk rows.
 struct ArrayInfo {
-    /// Array path within the store, used to build chunk anchor URIs and
+    /// Array path within the store, used to build array/chunk anchor URIs and
     /// surface in band names.
     path: String,
     /// SedonaDB BandDataType corresponding to this array's zarrs dtype.
@@ -284,6 +309,7 @@ async fn open_and_validate(
     storage: AsyncReadableListableStorage,
     group_uri: &str,
     arrays_filter: Option<&[String]>,
+    tile: bool,
 ) -> Result<OpenedGroup, ArrowError> {
     let group = Group::async_open(storage.clone(), "/").await.map_err(|e| {
         ArrowError::ExternalError(Box::new(sedona_internal_datafusion_err!(
@@ -366,7 +392,6 @@ async fn open_and_validate(
     };
 
     let array_infos = collect_array_infos(arrays)?;
-    validate_group_constraints(&array_infos)?;
 
     // Spatial-dim resolution. Two configurations are accepted:
     //   - dim_names ends with a recognized spatial pair — ["y", "x"],
@@ -378,6 +403,7 @@ async fn open_and_validate(
     // would produce wrong per-row transforms.
     let spatial_dim_indices =
         resolve_spatial_dim_indices(&array_infos[0].dim_names, geo.spatial_dims.as_deref())?;
+    validate_group_constraints(&array_infos, &spatial_dim_indices, tile)?;
 
     // Effective transform + CRS. An explicit transform wins (GeoZarr
     // `spatial:transform`, then the CF `GeoTransform`); failing that a
@@ -858,12 +884,13 @@ fn resolve_dim_names<S: ?Sized>(array: &Array<S>, path: &str) -> Result<Vec<Stri
     )))
 }
 
-/// Enforce group constraints. All arrays must agree on chunk grid shape,
-/// chunk shape, and dimension names. We do NOT enforce shared element
-/// shape (`array.shape()`) because users routinely group arrays with
-/// the same chunk grid but different totals (e.g. a coord variable with
-/// one fewer dim is rejected here anyway by the dim-name check).
-fn validate_group_constraints(infos: &[ArrayInfo]) -> Result<(), ArrowError> {
+/// All bands share a chunk layout and dimension names. A full-group raster
+/// also requires equal extents along its spatial dimensions.
+fn validate_group_constraints(
+    infos: &[ArrayInfo],
+    spatial_dim_indices: &[usize],
+    tile: bool,
+) -> Result<(), ArrowError> {
     let first = &infos[0];
     for other in &infos[1..] {
         if other.chunk_grid_shape != first.chunk_grid_shape {
@@ -889,6 +916,22 @@ fn validate_group_constraints(infos: &[ArrayInfo]) -> Result<(), ArrowError> {
                  Pass `arrays = [...]` to read only compatible arrays.",
                 first.path, other.path, first.dim_names, other.dim_names
             )));
+        }
+        if !tile {
+            for &axis in spatial_dim_indices {
+                if other.shape[axis] != first.shape[axis] {
+                    return Err(ArrowError::InvalidArgumentError(format!(
+                        "arrays {} and {} have different extents along spatial dimension {:?} \
+                         ({} vs {}). Pass `arrays=[...]` to select compatible arrays or \
+                         `tile=True` to read by chunk.",
+                        first.path,
+                        other.path,
+                        first.dim_names[axis],
+                        first.shape[axis],
+                        other.shape[axis]
+                    )));
+                }
+            }
         }
     }
     Ok(())
@@ -1073,7 +1116,7 @@ mod tests {
     /// `arrays` list is the band order, discovery sorts by path.
     async fn band_paths(uri: &str, names: Option<&[String]>) -> Vec<String> {
         let storage = open_storage_from_uri(uri, object_store_for_uri(uri).unwrap()).unwrap();
-        let reader = ZarrChunkReader::try_new(storage, uri, names, 8)
+        let reader = ZarrChunkReader::try_new(storage, uri, names, 8, true)
             .await
             .unwrap();
         reader
@@ -1122,6 +1165,52 @@ mod tests {
         assert_eq!(band_paths(&uri, None).await, ["/a0", "/a1", "/b2"]);
     }
 
+    #[tokio::test]
+    async fn full_group_requires_matching_spatial_extents() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(FilesystemStore::new(tmp.path()).unwrap());
+        zarrs::group::GroupBuilder::new()
+            .build(store.clone(), "/")
+            .unwrap()
+            .store_metadata()
+            .unwrap();
+        for (name, shape) in [("/a", [4, 6]), ("/b", [3, 5])] {
+            ArrayBuilder::new(shape.to_vec(), vec![2, 3], data_type::uint8(), 0u8)
+                .dimension_names(Some(["y", "x"]))
+                .build(store.clone(), name)
+                .unwrap()
+                .store_metadata()
+                .unwrap();
+        }
+
+        let uri = format!("file://{}", tmp.path().display());
+        let storage = open_storage_from_uri(&uri, object_store_for_uri(&uri).unwrap()).unwrap();
+        let err = ZarrChunkReader::try_new(storage.clone(), &uri, None, 8, false)
+            .await
+            .unwrap_err();
+        let ArrowError::InvalidArgumentError(message) = err else {
+            panic!("unexpected error: {err}");
+        };
+        for detail in [
+            "/a",
+            "/b",
+            "spatial dimension \"y\"",
+            "4 vs 3",
+            "arrays=[...]",
+            "tile=True",
+        ] {
+            assert!(message.contains(detail), "{message}");
+        }
+
+        let reader = ZarrChunkReader::try_new(storage, &uri, None, 8, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.map(|batch| batch.unwrap().num_rows()).sum::<usize>(),
+            4
+        );
+    }
+
     /// A sharded array reads as one row per inner chunk, not per shard.
     /// One 4×4 shard holding 2×2 inner chunks must give a 2×2 grid of
     /// 2×2 rows, the same as the unsharded array with 2×2 chunks.
@@ -1156,13 +1245,22 @@ mod tests {
 
         for name in ["sharded", "plain"] {
             let storage = open_storage_from_uri(&uri, object_store_for_uri(&uri).unwrap()).unwrap();
-            let reader = ZarrChunkReader::try_new(storage, &uri, Some(&[name.to_string()]), 8)
-                .await
-                .unwrap();
+            let reader =
+                ZarrChunkReader::try_new(storage, &uri, Some(&[name.to_string()]), 8, true)
+                    .await
+                    .unwrap();
             assert_eq!(reader.array_infos[0].chunk_grid_shape, [2, 2], "{name}");
             assert_eq!(reader.array_infos[0].chunk_shape, [2, 2], "{name}");
             let rows: usize = reader.map(|batch| batch.unwrap().num_rows()).sum();
             assert_eq!(rows, 4, "{name}");
+
+            let storage = open_storage_from_uri(&uri, object_store_for_uri(&uri).unwrap()).unwrap();
+            let reader =
+                ZarrChunkReader::try_new(storage, &uri, Some(&[name.to_string()]), 8, false)
+                    .await
+                    .unwrap();
+            let rows: usize = reader.map(|batch| batch.unwrap().num_rows()).sum();
+            assert_eq!(rows, 1, "full-array mode for {name}");
         }
     }
 
