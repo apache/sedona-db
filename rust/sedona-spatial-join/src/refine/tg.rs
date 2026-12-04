@@ -129,6 +129,19 @@ impl SelectOptimalMode for TgOptimalModeSelector {
             }
         }
     }
+
+    fn may_select_prepare_build(&self) -> bool {
+        // Intersects, Contains and Covers select PrepareBuild for complex build geometries
+        matches!(
+            &self.predicate,
+            SpatialPredicate::Relation(RelationPredicate {
+                relation_type: SpatialRelationType::Intersects
+                    | SpatialRelationType::Contains
+                    | SpatialRelationType::Covers,
+                ..
+            })
+        )
+    }
 }
 
 /// A refiner that uses the tiny geometry library to evaluate spatial predicates.
@@ -139,8 +152,8 @@ pub(crate) struct TgRefiner {
     mem_usage: AtomicUsize,
     exec_mode: OnceLock<ExecutionMode>,
     exec_mode_selector: Option<ExecModeSelector>,
-    /// Whether Speculative mode chooses the execution mode from the build statistics.
-    mode_depends_on_build_stats: bool,
+    /// Whether Speculative mode may select PrepareBuild for some statistics.
+    may_select_prepare_build: bool,
 }
 
 impl TgRefiner {
@@ -156,24 +169,14 @@ impl TgRefiner {
             TgIndexType::YStripes => tg::IndexType::YStripes,
         };
 
-        let mode_depends_on_build_stats =
-            matches!(options.execution_mode, ExecutionMode::Speculative(_))
-                && matches!(
-                    predicate,
-                    SpatialPredicate::Relation(RelationPredicate {
-                        relation_type: SpatialRelationType::Intersects
-                            | SpatialRelationType::Contains
-                            | SpatialRelationType::Covers,
-                        ..
-                    })
-                );
-
         let exec_mode = OnceLock::new();
+        let mut may_select_prepare_build = false;
         let exec_mode_selector = match options.execution_mode {
             ExecutionMode::Speculative(n) => {
                 let selector = TgOptimalModeSelector {
                     predicate: predicate.clone(),
                 };
+                may_select_prepare_build = selector.may_select_prepare_build();
                 if let Some(mode) = selector.select_without_probe_stats(&build_stats) {
                     exec_mode.set(mode).unwrap();
                     None
@@ -203,7 +206,7 @@ impl TgRefiner {
             mem_usage: AtomicUsize::new(mem_usage),
             exec_mode,
             exec_mode_selector,
-            mode_depends_on_build_stats,
+            may_select_prepare_build,
         })
     }
 
@@ -395,10 +398,10 @@ impl IndexQueryResultRefiner for TgRefiner {
 
     fn estimate_max_memory_usage(&self, build_stats: &GeoStatistics) -> usize {
         // The prepared geometry array is empty when the execution mode is already known
-        // and is not PrepareBuild. When Speculative mode chose it from the build statistics,
-        // the index may combine this build partition with others and choose again from their
-        // combined statistics, so the estimate is kept.
-        if self.prepared_geoms.is_empty() && !self.mode_depends_on_build_stats {
+        // and is not PrepareBuild. When Speculative mode may select PrepareBuild for other
+        // statistics, the index may combine this build partition with others and select it
+        // from their combined statistics, so the estimate is kept.
+        if self.prepared_geoms.is_empty() && !self.may_select_prepare_build {
             return 0;
         }
 
@@ -870,6 +873,33 @@ mod tests {
         assert!(
             estimate(&simple) + estimate(&complex)
                 >= combined_refiner.estimate_max_memory_usage(&combined)
+        );
+    }
+
+    // The memory estimate relies on `may_select_prepare_build`, so it must say whether the
+    // selector selects PrepareBuild for some statistics.
+    #[rstest::rstest]
+    fn test_tg_selector_may_select_prepare_build_matches_selection(
+        #[values(
+            create_relation_predicate(SpatialRelationType::Intersects),
+            create_relation_predicate(SpatialRelationType::Contains),
+            create_relation_predicate(SpatialRelationType::Within),
+            create_relation_predicate(SpatialRelationType::Covers),
+            create_relation_predicate(SpatialRelationType::CoveredBy),
+            create_relation_predicate(SpatialRelationType::Touches),
+            create_relation_predicate(SpatialRelationType::Crosses),
+            create_relation_predicate(SpatialRelationType::Overlaps),
+            create_relation_predicate(SpatialRelationType::Equals),
+            create_distance_predicate()
+        )]
+        predicate: SpatialPredicate,
+    ) {
+        use crate::refine::test_util::selects_prepare_build;
+
+        let selector = TgOptimalModeSelector { predicate };
+        assert_eq!(
+            selector.may_select_prepare_build(),
+            selects_prepare_build(&selector)
         );
     }
 

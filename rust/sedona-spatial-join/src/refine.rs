@@ -191,8 +191,27 @@ impl IndexQueryResultRefinerFactory for DefaultIndexQueryResultRefinerFactory {
 
 #[cfg(test)]
 pub(crate) mod test_util {
+    use super::exec_mode_selector::SelectOptimalMode;
     use super::*;
     use crate::index::IndexQueryResult;
+
+    /// Whether `selector` selects `PrepareBuild`, with or without probe statistics, for build
+    /// and probe geometries of 1 to 1,000 points on average.
+    pub(crate) fn selects_prepare_build(selector: &dyn SelectOptimalMode) -> bool {
+        let stats = |mean_points: i64| {
+            GeoStatistics::empty()
+                .with_total_geometries(100)
+                .with_total_points(100 * mean_points)
+        };
+        let means = [1, 10, 31, 32, 33, 49, 50, 51, 71, 1_000];
+        means.iter().any(|&build| {
+            let build_stats = stats(build);
+            selector.select_without_probe_stats(&build_stats) == Some(ExecutionMode::PrepareBuild)
+                || means.iter().any(|&probe| {
+                    selector.select(&build_stats, &stats(probe)) == ExecutionMode::PrepareBuild
+                })
+        })
+    }
 
     /// WKB of 50 squares of side 2 on a grid around (0 0)–(5 5).
     pub(crate) fn square_wkbs() -> Vec<Vec<u8>> {
