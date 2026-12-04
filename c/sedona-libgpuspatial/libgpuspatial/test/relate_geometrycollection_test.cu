@@ -159,10 +159,10 @@ void TestRelateGCBatches(const std::vector<std::string>& wkts1,
   rmm::device_uvector<index_t> d_ids2(h_ids2.size(), cuda_stream);
   CUDA_CHECK(cudaMemcpyAsync(d_ids1.data(), h_ids1.data(),
                              h_ids1.size() * sizeof(index_t), cudaMemcpyHostToDevice,
-                             cuda_stream.value()));
+                             cuda_stream.get()));
   CUDA_CHECK(cudaMemcpyAsync(d_ids2.data(), h_ids2.data(),
                              h_ids2.size() * sizeof(index_t), cudaMemcpyHostToDevice,
-                             cuda_stream.value()));
+                             cuda_stream.get()));
 
   engine.Evaluate(cuda_stream, dev_geom2, predicate, d_ids1, d_ids2);
   auto out_ids1 = TestUtils::ToVector(cuda_stream, d_ids1);

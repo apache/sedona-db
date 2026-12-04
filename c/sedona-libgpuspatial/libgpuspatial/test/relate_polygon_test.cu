@@ -850,10 +850,10 @@ TEST(RelatePolygonRTTest, BatchMultiPairSortingAndAlignment) {
     rmm::device_uvector<index_t> d_ids2(h_ids2.size(), cuda_stream);
     CUDA_CHECK(cudaMemcpyAsync(d_ids1.data(), h_ids1.data(),
                                h_ids1.size() * sizeof(index_t), cudaMemcpyHostToDevice,
-                               cuda_stream.value()));
+                               cuda_stream.get()));
     CUDA_CHECK(cudaMemcpyAsync(d_ids2.data(), h_ids2.data(),
                                h_ids2.size() * sizeof(index_t), cudaMemcpyHostToDevice,
-                               cuda_stream.value()));
+                               cuda_stream.get()));
 
     engine.Evaluate(cuda_stream, dev_geom2, p, d_ids1, d_ids2);
     auto out_ids1 = TestUtils::ToVector(cuda_stream, d_ids1);
@@ -1200,9 +1200,9 @@ TEST(RelatePolygonTest, BatchLoopRangeBoundaryWithSmallMemoryQuota) {
   rmm::device_uvector<index_t> ids1(num_pairs, cuda_stream);
   rmm::device_uvector<index_t> ids2(num_pairs, cuda_stream);
   cudaMemcpyAsync(ids1.data(), h_ids.data(), num_pairs * sizeof(index_t),
-                  cudaMemcpyHostToDevice, cuda_stream.value());
+                  cudaMemcpyHostToDevice, cuda_stream.get());
   cudaMemcpyAsync(ids2.data(), h_ids.data(), num_pairs * sizeof(index_t),
-                  cudaMemcpyHostToDevice, cuda_stream.value());
+                  cudaMemcpyHostToDevice, cuda_stream.get());
 
   // Without the loop range break check (if ids_begin >= ids_size),
   // this would underflow on the trailing batch and attempt to allocate SIZE_MAX.
