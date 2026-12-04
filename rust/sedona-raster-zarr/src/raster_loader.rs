@@ -27,11 +27,9 @@
 //! the shard's index, once per shard and opened array) rather than
 //! decoding the whole shard.
 //!
-//! `load` treats its request slice as a batch (see the trait docs): the
-//! anchors are first reduced to the distinct stores, arrays and read regions
-//! they touch, then each store is built once, each array is
-//! opened once (one metadata round trip per distinct array rather than
-//! per request), and each distinct chunk is fetched once. Reads in flight
+//! `load` groups request anchors by store and array so requests share open
+//! handles. It then resolves each view to a chunk or array subset and fetches
+//! each distinct region of an array once per batch. Reads in flight
 //! are bounded by the loader's I/O budget ([`ZarrLoader::concurrency`]),
 //! which every concurrent `load` call on the loader and its clones shares:
 //! DataFusion runs one call per partition at once, and the budget is what
@@ -121,8 +119,9 @@ pub const DEFAULT_ARRAY_HANDLE_TTL: Duration = Duration::from_secs(300);
 
 /// Async raster byte loader for Zarr-backed bands.
 ///
-/// Within one `load` call the batch is reduced to its distinct stores,
-/// arrays and chunks (`LoadPlan`). Across calls the loader keeps two
+/// `AnchorPlan` identifies the distinct stores and arrays in a batch.
+/// After resolving each view, `load` uses `ReadKey` to deduplicate reads
+/// by array and region (a chunk or an array subset). Across calls the loader keeps two
 /// kinds of handle, never chunk bytes: the `ObjectStore` client per
 /// scheme and authority (a connection pool; see `store_client_key`) and
 /// the opened [`Array`] per `(store URI, array path)`, whose open is a
