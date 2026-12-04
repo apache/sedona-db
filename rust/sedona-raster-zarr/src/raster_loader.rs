@@ -67,6 +67,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lru::LruCache;
 use object_store::ObjectStore;
 use sedona_common::sedona_internal_datafusion_err;
+use sedona_raster::band_builder::MAX_BAND_DATA_LEN;
 use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoadRequest, RasterLoadResult};
 use sedona_raster::view_entries::ViewEntries;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -855,6 +856,24 @@ impl AsyncRasterLoader for ZarrLoader {
                 ),
             };
 
+            // Check the physical read after view pushdown and before any pixel I/O.
+            let read_shape = match &region {
+                ReadRegion::ArraySubset { shape, .. } => shape,
+                ReadRegion::Chunk(_) => &chunk_shape,
+            };
+            let bytes = read_shape
+                .iter()
+                .try_fold(file_dtype.byte_size() as u64, |n, &extent| {
+                    n.checked_mul(extent)
+                });
+            if !read_shape.contains(&0) && bytes.is_none_or(|n| n > MAX_BAND_DATA_LEN as u64) {
+                return Err(ArrowError::InvalidArgumentError(format!(
+                    "Loading Zarr array {array_path} with read shape {read_shape:?} and type \
+                     {file_dtype:?} exceeds the {MAX_BAND_DATA_LEN}-byte BinaryView limit per band. \
+                     Read with `tile=True` or apply RS_LazyTile() before loading pixels."
+                )));
+            }
+
             let read = intern(
                 &mut read_ids,
                 &mut reads,
@@ -1167,6 +1186,44 @@ mod tests {
             result[0].bytes.as_slice(),
             &[10, 11, 12, 20, 21, 22, 13, 14, 15, 23, 24, 25]
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_array_requires_a_smaller_read() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(FilesystemStore::new(tmp.path()).unwrap());
+        // Exactly 2 GiB of decoded pixels, one byte over the BinaryView limit.
+        ArrayBuilder::new(vec![32768, 32768], vec![2, 2], zarr_dtype::uint16(), 0u16)
+            .build(store, "/large")
+            .unwrap()
+            .store_metadata()
+            .unwrap();
+        let uri = build_array_anchor(&format!("file://{}", tmp.path().display()), "large");
+        let shape = [32768, 32768];
+        let req = RasterLoadRequest {
+            uri: &uri,
+            dim_names: &["y", "x"],
+            source_shape: &shape,
+            view: &ViewEntries::identity_for_shape(&shape),
+            data_type: BandDataType::UInt16,
+        };
+        let loader = ZarrLoader::new();
+        let message = loader.load(&[&req]).await.unwrap_err().to_string();
+        for detail in [
+            "2147483647-byte BinaryView limit",
+            "tile=True",
+            "RS_LazyTile()",
+        ] {
+            assert!(message.contains(detail), "{message}");
+        }
+
+        let tile = RasterLoadRequest {
+            view: &ViewEntries::identity_for_shape(&[2, 2]),
+            ..req
+        };
+        let result = loader.load(&[&tile]).await.unwrap();
+        assert_eq!(result[0].source_shape, [2, 2]);
+        assert_eq!(result[0].bytes.as_slice(), &[0; 8]);
     }
 
     #[tokio::test]
