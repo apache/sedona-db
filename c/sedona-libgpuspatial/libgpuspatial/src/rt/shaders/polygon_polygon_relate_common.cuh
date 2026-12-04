@@ -503,24 +503,65 @@ DEV_INLINE void FinalizePolygonRelate(const PARAMS_T& params, uint32_t pair_idx,
       has_b_in_e = (cur & IntersectionMatrix::BOUND_EXTER_2D) != 0;
     }
 
-    if (!has_b_in_i && !has_b_in_e) {
-      point_t interior_pt;
-      bool found = false;
-      if (!params.probe_polygons.empty()) {
-        found = detail::FindPolygonInteriorPoint(params.probe_polygons[probe_idx],
-                                                 interior_pt);
-      } else {
-        const auto& mp = params.probe_multi_polygons[probe_idx];
-        if (mp.num_polygons() > 0) {
-          found = detail::FindPolygonInteriorPoint(mp.get_polygon(0), interior_pt);
+    if (!params.probe_polygons.empty()) {
+      if (!has_b_in_i && !has_b_in_e) {
+        point_t interior_pt;
+        if (detail::FindPolygonInteriorPoint(params.probe_polygons[probe_idx],
+                                             interior_pt)) {
+          PointLocation loc = locate_point_fn(interior_pt);
+          int int_im = 0;
+          if (loc == PointLocation::kInside) {
+            int_im = IntersectionMatrix::INTER_INTER_2D;
+          } else if (loc == PointLocation::kOutside) {
+            int_im = IntersectionMatrix::INTER_EXTER_2D;
+          } else {
+            int_im =
+                IntersectionMatrix::INTER_INTER_2D | IntersectionMatrix::INTER_EXTER_2D;
+          }
+          atomicOr(const_cast<int*>(&params.IMs[pair_idx]),
+                   params.transpose ? IntersectionMatrix::Transpose(int_im) : int_im);
         }
       }
-      if (found) {
-        PointLocation loc = locate_point_fn(interior_pt);
-        int int_im = (loc == PointLocation::kInside) ? IntersectionMatrix::INTER_INTER_2D
-                                                     : IntersectionMatrix::INTER_EXTER_2D;
-        atomicOr(const_cast<int*>(&params.IMs[pair_idx]),
-                 params.transpose ? IntersectionMatrix::Transpose(int_im) : int_im);
+    } else {
+      bool has_i_in_i = (cur & IntersectionMatrix::INTER_INTER_2D) != 0;
+      bool has_i_in_e =
+          (cur & (params.transpose ? IntersectionMatrix::EXTER_INTER_2D
+                                   : IntersectionMatrix::INTER_EXTER_2D)) != 0;
+      bool has_b_on_b_1d = (cur & IntersectionMatrix::BOUND_BOUND_1D) != 0;
+
+      if ((!has_i_in_i || !has_i_in_e) &&
+          ((!has_b_in_i && !has_b_in_e) || has_b_on_b_1d)) {
+        const auto& mp = params.probe_multi_polygons[probe_idx];
+        bool found_inside = has_i_in_i;
+        bool found_outside = has_i_in_e;
+        for (uint32_t p = 0; p < mp.num_polygons(); ++p) {
+          point_t interior_pt;
+          if (detail::FindPolygonInteriorPoint(mp.get_polygon(p), interior_pt)) {
+            PointLocation loc = locate_point_fn(interior_pt);
+            if (loc == PointLocation::kInside) {
+              found_inside = true;
+            } else if (loc == PointLocation::kOutside) {
+              found_outside = true;
+            } else {
+              found_inside = true;
+              found_outside = true;
+            }
+            if (found_inside && found_outside) {
+              break;
+            }
+          }
+        }
+        int int_im = 0;
+        if (found_inside && !has_i_in_i) {
+          int_im |= IntersectionMatrix::INTER_INTER_2D;
+        }
+        if (found_outside && !has_i_in_e) {
+          int_im |= IntersectionMatrix::INTER_EXTER_2D;
+        }
+        if (int_im != 0) {
+          atomicOr(const_cast<int*>(&params.IMs[pair_idx]),
+                   params.transpose ? IntersectionMatrix::Transpose(int_im) : int_im);
+        }
       }
     }
   }

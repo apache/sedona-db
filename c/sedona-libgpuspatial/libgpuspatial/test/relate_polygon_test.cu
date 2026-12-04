@@ -768,6 +768,38 @@ TEST(RelatePolygonRTTest, MultiPolygonAllCombinationsAndPredicates) {
   TestRelatePolygonRT(mp1.c_str(), mp2_disjoint_in_gap.c_str());
 }
 
+TEST(RelatePolygonRTTest, MultiPolygonHoleAndSharedComponentOrder) {
+  // PR 1551 review comment: A has a component filling a hole in B and a component
+  // sharing 2D interior with B. Testing should not depend on component order in A.
+  std::string a_order1 =
+      "MULTIPOLYGON (((12 2, 14 2, 14 4, 12 4, 12 2)), ((0 0, 2 0, 2 2, 0 2, 0 0)))";
+  std::string a_order2 =
+      "MULTIPOLYGON (((0 0, 2 0, 2 2, 0 2, 0 0)), ((12 2, 14 2, 14 4, 12 4, 12 2)))";
+  std::string b =
+      "MULTIPOLYGON (((0 0, 2 0, 2 2, 0 2, 0 0)), ((10 0, 16 0, 16 6, 10 6, 10 0), (12 2, 14 2, 14 4, 12 4, 12 2)))";
+
+  TestRelatePolygonRT(a_order1.c_str(), b.c_str());
+  TestRelatePolygonRT(a_order2.c_str(), b.c_str());
+
+  // Both A and B have a disjoint component (setting BOUND_EXTER in both passes) plus
+  // an identical shared square (only BOUND_BOUND_1D, needing interior check for I-I).
+  std::string a_disjoint_and_shared =
+      "MULTIPOLYGON (((100 100, 102 100, 102 102, 100 102, 100 100)), "
+      "((0 0, 2 0, 2 2, 0 2, 0 0)))";
+  std::string b_disjoint_and_shared =
+      "MULTIPOLYGON (((200 200, 202 200, 202 202, 200 202, 200 200)), "
+      "((0 0, 2 0, 2 2, 0 2, 0 0)))";
+  TestRelatePolygonRT(a_disjoint_and_shared.c_str(), b_disjoint_and_shared.c_str());
+
+  // A has one component strictly inside B (setting BOUND_INTER) and another component
+  // filling a hole in B (only BOUND_BOUND_1D, needing interior check for I-E).
+  std::string a_inside_and_hole_fill =
+      "MULTIPOLYGON (((0.5 0.5, 1.5 0.5, 1.5 1.5, 0.5 1.5, 0.5 0.5)), "
+      "((12 2, 14 2, 14 4, 12 4, 12 2)))";
+  TestRelatePolygonRT(a_inside_and_hole_fill.c_str(), b.c_str());
+  TestRelatePolygonRT(b.c_str(), a_inside_and_hole_fill.c_str());
+}
+
 TEST(RelatePolygonRTTest, BatchMultiPairSortingAndAlignment) {
   // Verify that when evaluating many candidate pairs out-of-order across Pass 1 (sorted by
   // id2) and Pass 2 (re-sorted by id1 with IMs), every pair's IM is properly aligned.
