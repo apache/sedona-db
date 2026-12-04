@@ -554,12 +554,13 @@ struct SedonaCTableProvider {
   /// easily retrieved and serialized. The data type associated with the out
   /// array may be retrieved with the get_property_schema callback.
   ///
-  /// get_column_default takes no arguments and returns one non-null Struct
-  /// containing all literal defaults, with fields named after their columns.
-  /// Field types and metadata describe the literals. Absent fields have no
-  /// default; null field values represent literal NULL defaults. Nonliteral defaults
-  /// return EINVAL. Older providers return ENOTSUP from get_property_schema for this
-  /// property. The importer caches the defaults.
+  /// get_column_default:<column> takes no arguments. The suffix is the exact
+  /// column name. Both property callbacks inspect only that column. The schema
+  /// describes its literal type and metadata; the array has zero values for
+  /// no default or one value (possibly null) for a literal default. Nonliteral
+  /// defaults return EINVAL. Older providers return ENOTSUP for this property.
+  /// The importer fetches and retains each default on first lookup. Its
+  /// infallible TableProvider getter treats failed lookups as unavailable.
   int (*get_property)(const struct SedonaCTableProvider* self, const char* property,
                       struct SedonaCExecutionPlanArgs* args, struct ArrowArray* out,
                       struct SedonaCError* err);
