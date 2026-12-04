@@ -139,7 +139,7 @@ impl ZarrChunkReader {
             geo,
             group_transform,
             spatial_dim_indices,
-        } = open_and_validate(storage, group_uri, arrays).await?;
+        } = open_and_validate(storage, group_uri, arrays, tile).await?;
 
         let (spatial_dims_names, chunk_spatial_shape) = raster_spatial_metadata(
             &array_infos[0].dim_names,
@@ -322,6 +322,7 @@ async fn open_and_validate(
     storage: AsyncReadableListableStorage,
     group_uri: &str,
     arrays_filter: Option<&[String]>,
+    tile: bool,
 ) -> Result<OpenedGroup, ArrowError> {
     let group = Group::async_open(storage.clone(), "/").await.map_err(|e| {
         ArrowError::ExternalError(Box::new(sedona_internal_datafusion_err!(
@@ -404,7 +405,6 @@ async fn open_and_validate(
     };
 
     let array_infos = collect_array_infos(arrays)?;
-    validate_group_constraints(&array_infos)?;
 
     // Spatial-dim resolution. Two configurations are accepted:
     //   - dim_names ends with a recognized spatial pair — ["y", "x"],
@@ -416,6 +416,7 @@ async fn open_and_validate(
     // would produce wrong per-row transforms.
     let spatial_dim_indices =
         resolve_spatial_dim_indices(&array_infos[0].dim_names, geo.spatial_dims.as_deref())?;
+    validate_group_constraints(&array_infos, &spatial_dim_indices, tile)?;
 
     // Effective transform + CRS. An explicit transform wins (GeoZarr
     // `spatial:transform`, then the CF `GeoTransform`); failing that a
@@ -896,12 +897,13 @@ fn resolve_dim_names<S: ?Sized>(array: &Array<S>, path: &str) -> Result<Vec<Stri
     )))
 }
 
-/// Enforce group constraints. All arrays must agree on chunk grid shape,
-/// chunk shape, and dimension names. We do NOT enforce shared element
-/// shape (`array.shape()`) because users routinely group arrays with
-/// the same chunk grid but different totals (e.g. a coord variable with
-/// one fewer dim is rejected here anyway by the dim-name check).
-fn validate_group_constraints(infos: &[ArrayInfo]) -> Result<(), ArrowError> {
+/// All bands share a chunk layout and dimension names. A full-group raster
+/// also requires equal extents along its spatial dimensions.
+fn validate_group_constraints(
+    infos: &[ArrayInfo],
+    spatial_dim_indices: &[usize],
+    tile: bool,
+) -> Result<(), ArrowError> {
     let first = &infos[0];
     for other in &infos[1..] {
         if other.chunk_grid_shape != first.chunk_grid_shape {
@@ -927,6 +929,22 @@ fn validate_group_constraints(infos: &[ArrayInfo]) -> Result<(), ArrowError> {
                  Pass `arrays = [...]` to read only compatible arrays.",
                 first.path, other.path, first.dim_names, other.dim_names
             )));
+        }
+        if !tile {
+            for &axis in spatial_dim_indices {
+                if other.shape[axis] != first.shape[axis] {
+                    return Err(ArrowError::InvalidArgumentError(format!(
+                        "arrays {} and {} have different extents along spatial dimension {:?} \
+                         ({} vs {}). Pass `arrays=[...]` to select compatible arrays or \
+                         `tile=True` to read by chunk.",
+                        first.path,
+                        other.path,
+                        first.dim_names[axis],
+                        first.shape[axis],
+                        other.shape[axis]
+                    )));
+                }
+            }
         }
     }
     Ok(())
@@ -1158,6 +1176,52 @@ mod tests {
         );
         // Discovery: deterministic, sorted by path regardless of store order.
         assert_eq!(band_paths(&uri, None).await, ["/a0", "/a1", "/b2"]);
+    }
+
+    #[tokio::test]
+    async fn full_group_requires_matching_spatial_extents() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(FilesystemStore::new(tmp.path()).unwrap());
+        zarrs::group::GroupBuilder::new()
+            .build(store.clone(), "/")
+            .unwrap()
+            .store_metadata()
+            .unwrap();
+        for (name, shape) in [("/a", [4, 6]), ("/b", [3, 5])] {
+            ArrayBuilder::new(shape.to_vec(), vec![2, 3], data_type::uint8(), 0u8)
+                .dimension_names(Some(["y", "x"]))
+                .build(store.clone(), name)
+                .unwrap()
+                .store_metadata()
+                .unwrap();
+        }
+
+        let uri = format!("file://{}", tmp.path().display());
+        let storage = open_storage_from_uri(&uri, object_store_for_uri(&uri).unwrap()).unwrap();
+        let err = ZarrChunkReader::try_new_with_tile(storage.clone(), &uri, None, 8, false)
+            .await
+            .unwrap_err();
+        let ArrowError::InvalidArgumentError(message) = err else {
+            panic!("unexpected error: {err}");
+        };
+        for detail in [
+            "/a",
+            "/b",
+            "spatial dimension \"y\"",
+            "4 vs 3",
+            "arrays=[...]",
+            "tile=True",
+        ] {
+            assert!(message.contains(detail), "{message}");
+        }
+
+        let reader = ZarrChunkReader::try_new_with_tile(storage, &uri, None, 8, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.map(|batch| batch.unwrap().num_rows()).sum::<usize>(),
+            4
+        );
     }
 
     /// A sharded array reads as one row per inner chunk, not per shard.
