@@ -285,6 +285,37 @@ def test_isin_of_geometries_matches_geopandas():
         assert _rows(ours) == _rows(expected)
 
 
+@pytest.mark.parametrize("crs", [None, "EPSG:4326"])
+@pytest.mark.parametrize("as_frame", [False, True])
+def test_geometry_isin_uses_exact_matching(crs, as_frame):
+    # Reversing a line preserves spatial equality but changes membership;
+    # Empty and missing geometries remain distinct members.
+    expected = gpd.GeoDataFrame(
+        geometry=gpd.GeoSeries.from_wkt(
+            [
+                "LINESTRING (0 0, 1 1)",
+                "LINESTRING (1 1, 0 0)",
+                "POINT (1 2)",
+                "POINT (1 3)",
+                "POINT EMPTY",
+                None,
+            ],
+            crs=crs,
+        )
+    )
+    ours = sgpd.from_geopandas(expected)
+    values = [expected.geometry.iloc[i] for i in [0, 2, 4, 5]]
+    if as_frame:
+        actual = ours.isin({"geometry": values})["geometry"]
+        expected = expected.isin({"geometry": values})["geometry"]
+    else:
+        actual = ours.geometry.isin(values)
+        expected = expected.geometry.isin(values)
+    assert (
+        _values(actual) == _values(expected) == [True, False, True, False, True, True]
+    )
+
+
 @pytest.mark.parametrize(
     "values",
     [
