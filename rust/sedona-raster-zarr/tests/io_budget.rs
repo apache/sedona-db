@@ -18,13 +18,16 @@
 //! Measure HTTP requests, not the loader's own permit counters: a codec may
 //! fan one subset read out into several concurrent storage operations.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
+use axum::http::{Method, header};
 use axum::middleware::{Next, from_fn};
 use axum::response::Response;
 use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoadRequest};
@@ -40,6 +43,12 @@ use zarrs_filesystem::FilesystemStore;
 struct Reads {
     active: AtomicUsize,
     peak: AtomicUsize,
+    crop_gets: Mutex<Option<Vec<ShardGet>>>,
+}
+
+struct ShardGet {
+    path: String,
+    range: Option<String>,
 }
 
 struct ActiveRead(Arc<Reads>);
@@ -75,6 +84,18 @@ async fn assert_subset_io_budget(sharded: bool) {
                 if !req.uri().path().contains("/c/") {
                     return next.run(req).await;
                 }
+                if req.method() == Method::GET
+                    && let Some(gets) = reads.crop_gets.lock().unwrap().as_mut()
+                {
+                    let range = req
+                        .headers()
+                        .get(header::RANGE)
+                        .map(|value| value.to_str().unwrap().to_owned());
+                    gets.push(ShardGet {
+                        path: req.uri().path().to_owned(),
+                        range,
+                    });
+                }
                 let active = reads.active.fetch_add(1, Ordering::SeqCst) + 1;
                 reads.peak.fetch_max(active, Ordering::SeqCst);
                 let _active = ActiveRead(reads);
@@ -96,15 +117,15 @@ async fn assert_subset_io_budget(sharded: bool) {
     let crop = ViewEntries::new(vec![
         ViewEntry {
             source_axis: 0,
-            start: 1,
+            start: 0,
             step: 1,
             steps: 2,
         },
         ViewEntry {
             source_axis: 1,
-            start: 2,
+            start: 3,
             step: 1,
-            steps: 20,
+            steps: 6,
         },
     ]);
     let reqs: Vec<_> = [&full, &crop]
@@ -118,11 +139,20 @@ async fn assert_subset_io_budget(sharded: bool) {
         })
         .collect();
     let req_refs: Vec<_> = reqs.iter().collect();
-    let cropped: Vec<u8> = pixels[26..46]
+    let cropped: Vec<u8> = pixels[3..9]
         .iter()
-        .chain(&pixels[50..70])
+        .chain(&pixels[27..33])
         .copied()
         .collect();
+
+    if sharded {
+        // Isolate a cold crop so the full read cannot mask an extra shard fetch.
+        *reads.crop_gets.lock().unwrap() = Some(Vec::new());
+        let result = ZarrLoader::new().load(&[&reqs[1]]).await.unwrap();
+        assert_eq!(result[0].bytes.as_slice(), cropped);
+        let gets = reads.crop_gets.lock().unwrap().take().unwrap();
+        assert_crop_ranges(tmp.path(), gets);
+    }
 
     // Small budgets catch zarrs' default minimum of four. Five and seven
     // also catch rounding when it divides work between shards and codecs.
@@ -151,6 +181,37 @@ async fn assert_subset_io_budget(sharded: bool) {
             assert!(peak > 1, "subset reads should still run concurrently");
         }
     }
+}
+
+fn assert_crop_ranges(root: &Path, gets: Vec<ShardGet>) {
+    let mut expected = BTreeSet::new();
+    // Rows 0..2, columns 3..9 cover the top-right inner chunk of shard 0
+    // and the top-left of shard 1. Each shard has 24 raw u8 payload bytes
+    // followed by its index. Locate the chunks by their unique first pixel
+    // because the encoder can write them in any order.
+    for (shard, first_pixel) in [(0, 3), (1, 6)] {
+        let path = format!("/pixels/c/0/{shard}");
+        let bytes = std::fs::read(root.join(path.trim_start_matches('/'))).unwrap();
+        let start = bytes[..24].iter().position(|&v| v == first_pixel).unwrap();
+        for offset in (start..start + 6).chain(24..bytes.len()) {
+            expected.insert((path.clone(), offset));
+        }
+    }
+
+    // Compare byte coverage so request order, splitting and coalescing are immaterial.
+    let mut actual = BTreeSet::new();
+    for ShardGet { path, range } in gets {
+        let range = range.unwrap_or_else(|| panic!("whole-shard GET for {path}"));
+        let (start, end) = range
+            .strip_prefix("bytes=")
+            .unwrap()
+            .split_once('-')
+            .unwrap();
+        for offset in start.parse::<usize>().unwrap()..=end.parse::<usize>().unwrap() {
+            actual.insert((path.clone(), offset));
+        }
+    }
+    assert_eq!(actual, expected);
 }
 
 struct ServerAbort(tokio::task::AbortHandle);
