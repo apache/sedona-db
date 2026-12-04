@@ -60,7 +60,7 @@ async fn read_all(uri: &str, store: Arc<dyn ObjectStore>, arrays: Option<&[&str]
             .collect::<Vec<_>>()
     });
     let storage = open_storage_from_uri(uri, store).expect("open fixture storage");
-    let reader = ZarrChunkReader::try_new(storage, uri, arrays.as_deref(), 1024)
+    let reader = ZarrChunkReader::try_new(storage, uri, arrays.as_deref(), 1024, true)
         .await
         .expect("create fixture reader");
     let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();

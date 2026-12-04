@@ -97,10 +97,9 @@ impl std::fmt::Debug for ZarrChunkReader {
 }
 
 impl ZarrChunkReader {
-    /// Open a Zarr group and prepare a streaming reader over its chunk
-    /// grid. Performs all I/O for metadata up front (open group, parse
-    /// attributes, list arrays, validate constraints) so per-batch work
-    /// is cheap.
+    /// Open a Zarr group and read its metadata up front. With `tile = true`,
+    /// the reader emits one raster row per inner chunk. With `tile = false`,
+    /// it emits one row for the full group.
     ///
     /// `arrays`:
     /// - `None` — read every multi-dimensional array. 1-D arrays
@@ -115,18 +114,6 @@ impl ZarrChunkReader {
     /// `RecordBatch`. Must be ≥ 1; callers typically pass
     /// `SessionConfig::batch_size` (defaults to 8192).
     pub async fn try_new(
-        storage: AsyncReadableListableStorage,
-        group_uri: &str,
-        arrays: Option<&[String]>,
-        batch_size: usize,
-    ) -> Result<Self, ArrowError> {
-        Self::try_new_with_tile(storage, group_uri, arrays, batch_size, true).await
-    }
-
-    /// Open a Zarr group, optionally emitting one raster row per inner chunk.
-    /// `tile = false` emits one full-array raster row; `tile = true` preserves
-    /// the historical one-row-per-chunk behaviour.
-    pub async fn try_new_with_tile(
         storage: AsyncReadableListableStorage,
         group_uri: &str,
         arrays: Option<&[String]>,
@@ -1129,7 +1116,7 @@ mod tests {
     /// `arrays` list is the band order, discovery sorts by path.
     async fn band_paths(uri: &str, names: Option<&[String]>) -> Vec<String> {
         let storage = open_storage_from_uri(uri, object_store_for_uri(uri).unwrap()).unwrap();
-        let reader = ZarrChunkReader::try_new(storage, uri, names, 8)
+        let reader = ZarrChunkReader::try_new(storage, uri, names, 8, true)
             .await
             .unwrap();
         reader
@@ -1198,7 +1185,7 @@ mod tests {
 
         let uri = format!("file://{}", tmp.path().display());
         let storage = open_storage_from_uri(&uri, object_store_for_uri(&uri).unwrap()).unwrap();
-        let err = ZarrChunkReader::try_new_with_tile(storage.clone(), &uri, None, 8, false)
+        let err = ZarrChunkReader::try_new(storage.clone(), &uri, None, 8, false)
             .await
             .unwrap_err();
         let ArrowError::InvalidArgumentError(message) = err else {
@@ -1215,7 +1202,7 @@ mod tests {
             assert!(message.contains(detail), "{message}");
         }
 
-        let reader = ZarrChunkReader::try_new_with_tile(storage, &uri, None, 8, true)
+        let reader = ZarrChunkReader::try_new(storage, &uri, None, 8, true)
             .await
             .unwrap();
         assert_eq!(
@@ -1258,24 +1245,20 @@ mod tests {
 
         for name in ["sharded", "plain"] {
             let storage = open_storage_from_uri(&uri, object_store_for_uri(&uri).unwrap()).unwrap();
-            let reader = ZarrChunkReader::try_new(storage, &uri, Some(&[name.to_string()]), 8)
-                .await
-                .unwrap();
+            let reader =
+                ZarrChunkReader::try_new(storage, &uri, Some(&[name.to_string()]), 8, true)
+                    .await
+                    .unwrap();
             assert_eq!(reader.array_infos[0].chunk_grid_shape, [2, 2], "{name}");
             assert_eq!(reader.array_infos[0].chunk_shape, [2, 2], "{name}");
             let rows: usize = reader.map(|batch| batch.unwrap().num_rows()).sum();
             assert_eq!(rows, 4, "{name}");
 
             let storage = open_storage_from_uri(&uri, object_store_for_uri(&uri).unwrap()).unwrap();
-            let reader = ZarrChunkReader::try_new_with_tile(
-                storage,
-                &uri,
-                Some(&[name.to_string()]),
-                8,
-                false,
-            )
-            .await
-            .unwrap();
+            let reader =
+                ZarrChunkReader::try_new(storage, &uri, Some(&[name.to_string()]), 8, false)
+                    .await
+                    .unwrap();
             let rows: usize = reader.map(|batch| batch.unwrap().num_rows()).sum();
             assert_eq!(rows, 1, "full-array mode for {name}");
         }

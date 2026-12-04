@@ -87,7 +87,7 @@ impl PyZarrChunkReader {
         // `next()` on the returned reader is pure CPU and stays synchronous.
         let arrays_ref = arrays.as_deref();
         let reader = shared_runtime()
-            .block_on(ZarrChunkReader::try_new_with_tile(
+            .block_on(ZarrChunkReader::try_new(
                 storage, uri, arrays_ref, batch_size, tile,
             ))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;

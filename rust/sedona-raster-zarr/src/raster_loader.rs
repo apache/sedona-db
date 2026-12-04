@@ -952,11 +952,15 @@ fn native_subset(view: &ViewEntries) -> Option<(Vec<u64>, Vec<u64>)> {
     let mut start = Vec::with_capacity(view.len());
     let mut shape = Vec::with_capacity(view.len());
     for (axis, entry) in view.iter().enumerate() {
-        if entry.source_axis != axis as i64 || entry.step != 1 || entry.start < 0 || entry.steps < 0
-        {
+        if entry.source_axis != axis as i64 || entry.step != 1 {
             return None;
         }
-        start.push(u64::try_from(entry.start).ok()?);
+        // An empty axis selects no coordinates, so its view start is unconstrained.
+        start.push(if entry.steps == 0 {
+            0
+        } else {
+            u64::try_from(entry.start).ok()?
+        });
         shape.push(u64::try_from(entry.steps).ok()?);
     }
     Some((start, shape))
@@ -1269,6 +1273,38 @@ mod tests {
         assert_eq!(result[0].bytes.as_slice(), &[12, 20, 21, 15, 23, 24]);
         assert_eq!(result[0].source_shape, [2, 3]);
         assert!(result[0].view.is_identity(&[2, 3]));
+    }
+
+    #[tokio::test]
+    async fn zarr_loader_reads_empty_axis_with_start_past_array_extent() {
+        let tmp = TempDir::new().unwrap();
+        let uri = build_array_anchor(&build_two_array_zarr(&tmp), "temperature");
+        let view = ViewEntries::new(vec![
+            ViewEntry {
+                source_axis: 0,
+                start: 0,
+                step: 1,
+                steps: 2,
+            },
+            ViewEntry {
+                source_axis: 1,
+                start: 10,
+                step: 1,
+                steps: 0,
+            },
+        ]);
+        let req = RasterLoadRequest {
+            uri: &uri,
+            dim_names: &["y", "x"],
+            source_shape: &[2, 6],
+            view: &view,
+            data_type: BandDataType::UInt8,
+        };
+
+        let result = ZarrLoader::new().load(&[&req]).await.unwrap();
+        assert!(result[0].bytes.is_empty());
+        assert_eq!(result[0].source_shape, [2, 0]);
+        assert!(result[0].view.is_identity(&[2, 0]));
     }
 
     #[tokio::test]
