@@ -18,6 +18,8 @@
 #include "gpuspatial/loader/device_geometries.hpp"
 #include "gpuspatial/loader/parallel_wkb_loader.hpp"
 #include "gpuspatial/relate/distance.hpp"
+#include "gpuspatial/relate/distance_engine.cuh"
+#include "gpuspatial/utils/stopwatch.hpp"
 #include "nanoarrow/nanoarrow.hpp"
 #include "test_common.hpp"
 
@@ -409,6 +411,235 @@ TEST(GpuDistanceTest, ScalarTypeInferenceFloatAndDouble) {
   static_assert(std::is_same_v<decltype(d_bf_pd), double>);
   EXPECT_FLOAT_EQ(d_bf_pf, 25.0f);
   EXPECT_DOUBLE_EQ(d_bf_pd, 25.0);
+}
+
+// ============================================================================
+// 5. DistanceEngine (3-Tier Load-Balanced Thread / Warp / Block Tiled) Tests
+// ============================================================================
+
+namespace {
+
+template <typename PT = point_t>
+DeviceGeometries<PT, index_t> LoadWktBatch(rmm::cuda_stream_view stream,
+                                           const std::vector<std::string>& wkts) {
+  nanoarrow::UniqueArrayStream arr_stream;
+  ArrayStreamFromWKT({wkts}, GEOARROW_TYPE_WKB, arr_stream.get());
+
+  nanoarrow::UniqueSchema schema;
+  nanoarrow::UniqueArray array;
+  ArrowError error;
+  ArrowErrorSet(&error, "");
+  NANOARROW_THROW_NOT_OK(ArrowArrayStreamGetSchema(arr_stream.get(), schema.get(), &error));
+  NANOARROW_THROW_NOT_OK(ArrowArrayStreamGetNext(arr_stream.get(), array.get(), &error));
+
+  nanoarrow::UniqueArrayView array_view;
+  NANOARROW_THROW_NOT_OK(
+      ArrowArrayViewInitFromSchema(array_view.get(), schema.get(), &error));
+  NANOARROW_THROW_NOT_OK(ArrowArrayViewSetArray(array_view.get(), array.get(), &error));
+
+  ParallelWkbLoader<PT, index_t> loader;
+  loader.Init();
+  loader.Parse(stream, array_view.get(), 0, array_view->length);
+  return loader.Finish(stream);
+}
+
+template <typename PT = point_t>
+void VerifyBatchAgainstGeos(rmm::cuda_stream_view stream,
+                            const std::vector<std::string>& wkts1,
+                            const std::vector<std::string>& wkts2,
+                            const typename DistanceEngine<PT, index_t>::Config& cfg,
+                            bool use_indexed_api = false, double tol = 1e-9) {
+  using scalar_t = typename PT::scalar_t;
+  auto g1 = LoadWktBatch<PT>(stream, wkts1);
+  auto g2 = LoadWktBatch<PT>(stream, wkts2);
+
+  geos::io::WKTReader reader;
+  std::vector<std::unique_ptr<geos::geom::Geometry>> geos1, geos2;
+  for (const auto& s : wkts1) geos1.push_back(reader.read(s));
+  for (const auto& s : wkts2) geos2.push_back(reader.read(s));
+
+  DistanceEngine<PT, index_t> engine(cfg);
+  rmm::device_uvector<scalar_t> d_dists(0, stream);
+
+  if (!use_indexed_api) {
+    ASSERT_EQ(wkts1.size(), wkts2.size());
+    engine.ComputeDistances(stream, g1, g2, d_dists);
+    auto h_dists = TestUtils::ToVector(stream, d_dists);
+    stream.synchronize();
+    ASSERT_EQ(h_dists.size(), wkts1.size());
+    for (size_t i = 0; i < wkts1.size(); ++i) {
+      if (geos1[i]->isEmpty() || geos2[i]->isEmpty()) {
+        EXPECT_TRUE(std::isinf(h_dists[i])) << "Expected +inf at pair " << i;
+      } else {
+        double expected =
+            geos::operation::distance::DistanceOp::distance(*geos1[i], *geos2[i]);
+        EXPECT_NEAR(static_cast<double>(h_dists[i]), expected, tol)
+            << "Mismatch at pair " << i;
+      }
+    }
+  } else {
+    std::vector<index_t> h_ids1, h_ids2;
+    for (index_t i = 0; i < wkts1.size(); ++i) {
+      for (index_t j = 0; j < wkts2.size(); ++j) {
+        h_ids1.push_back(i);
+        h_ids2.push_back(j);
+      }
+    }
+    rmm::device_uvector<index_t> d_ids1(h_ids1.size(), stream);
+    rmm::device_uvector<index_t> d_ids2(h_ids2.size(), stream);
+    CUDA_CHECK(cudaMemcpyAsync(d_ids1.data(), h_ids1.data(),
+                               h_ids1.size() * sizeof(index_t), cudaMemcpyHostToDevice,
+                               stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_ids2.data(), h_ids2.data(),
+                               h_ids2.size() * sizeof(index_t), cudaMemcpyHostToDevice,
+                               stream));
+
+    engine.ComputeDistances(stream, g1, g2, ArrayView<index_t>(d_ids1),
+                            ArrayView<index_t>(d_ids2), d_dists);
+    auto h_dists = TestUtils::ToVector(stream, d_dists);
+    stream.synchronize();
+    ASSERT_EQ(h_dists.size(), h_ids1.size());
+    for (size_t k = 0; k < h_ids1.size(); ++k) {
+      index_t i = h_ids1[k], j = h_ids2[k];
+      if (geos1[i]->isEmpty() || geos2[j]->isEmpty()) {
+        EXPECT_TRUE(std::isinf(h_dists[k]))
+            << "Expected +inf at (" << i << "," << j << ")";
+      } else {
+        double expected =
+            geos::operation::distance::DistanceOp::distance(*geos1[i], *geos2[j]);
+        EXPECT_NEAR(static_cast<double>(h_dists[k]), expected, tol)
+            << "Mismatch at (" << i << "," << j << ")";
+      }
+    }
+  }
+}
+
+}  // namespace
+
+// Forces every pair through Tier 1 (Thread), Tier 2 (Warp), Tier 3 (Block + Smem Tiling),
+// and default 3-tier mode, verifying exact parity with GEOS across all geometry types.
+TEST(DistanceEngineTest, ForceEveryTierParity) {
+  rmm::cuda_stream stream;
+  std::srand(42);
+
+  std::vector<std::string> points = {"POINT(10 10)", "POINT(2 10)", "POINT(-5 0)",
+                                     "POINT EMPTY"};
+  std::vector<std::string> mpoints = {"MULTIPOINT((10 10), (1 2), EMPTY)",
+                                      "MULTIPOINT((50 50), (60 60))", "MULTIPOINT EMPTY"};
+  std::vector<std::string> lines = {
+      "LINESTRING(7 10, 13 10)",
+      "LINESTRING(0 0, 5 5, 10 0, 15 5, 20 0)",
+      "LINESTRING EMPTY",
+  };
+  std::vector<std::string> mlines = {
+      "MULTILINESTRING((7 10, 13 10), (25 0, 30 5))",
+      "MULTILINESTRING EMPTY",
+  };
+  std::vector<std::string> polys = {
+      "POLYGON((0 0, 20 0, 20 20, 0 20, 0 0), (5 5, 15 5, 15 15, 5 15, 5 5))",
+      MakeRandomPolygonWkt(30, 30, 5, 40),
+      "POLYGON EMPTY",
+  };
+  std::vector<std::string> mpolys = {
+      "MULTIPOLYGON(((0 0, 20 0, 20 20, 0 20, 0 0), (5 5, 15 5, 15 15, 5 15, 5 5)),"
+      "((40 40, 50 40, 50 50, 40 50, 40 40)))",
+      "MULTIPOLYGON EMPTY",
+  };
+
+  constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+  std::vector<DistanceEngine<point_t, index_t>::Config> configs = {
+      {64, 4096},    // Default 3-tier
+      {kMax, kMax},  // Forced Tier 1 (Thread)
+      {0, kMax},     // Forced Tier 2 (Warp)
+      {0, 0},        // Forced Tier 3 (Block + Shared-Memory Tiling)
+  };
+
+  for (const auto& cfg : configs) {
+    VerifyBatchAgainstGeos(stream, points, points, cfg, /*use_indexed_api=*/true);
+    VerifyBatchAgainstGeos(stream, points, mpoints, cfg, true);
+    VerifyBatchAgainstGeos(stream, mpoints, mpoints, cfg, true);
+    VerifyBatchAgainstGeos(stream, points, lines, cfg, true);
+    VerifyBatchAgainstGeos(stream, points, polys, cfg, true);
+    VerifyBatchAgainstGeos(stream, mpoints, polys, cfg, true);
+    VerifyBatchAgainstGeos(stream, lines, lines, cfg, true);
+    VerifyBatchAgainstGeos(stream, lines, mlines, cfg, true);
+    VerifyBatchAgainstGeos(stream, lines, polys, cfg, true);
+    VerifyBatchAgainstGeos(stream, polys, polys, cfg, true);
+    VerifyBatchAgainstGeos(stream, polys, mpolys, cfg, true);
+    VerifyBatchAgainstGeos(stream, mpolys, mpolys, cfg, true);
+  }
+
+  // Also verify Point<float, 2> instantiation across all three tiers.
+  using point_f = Point<float, 2>;
+  for (const auto& cfg : std::vector<DistanceEngine<point_f, index_t>::Config>{
+           {kMax, kMax}, {0, kMax}, {0, 0}}) {
+    VerifyBatchAgainstGeos<point_f>(stream, points, polys, cfg, /*use_indexed_api=*/true,
+                                    /*tol=*/1e-4);
+    VerifyBatchAgainstGeos<point_f>(stream, polys, polys, cfg, /*use_indexed_api=*/true,
+                                    /*tol=*/1e-4);
+  }
+}
+
+// Skewed batch mixing Tier 1, Tier 2, and Tier 3 (including 1000-vertex vs 500-vertex
+// polygons from GEOS GEOSDistanceTest test<2>) via both 1-to-1 and indexed APIs.
+TEST(DistanceEngineTest, SkewedThreeTierBatchAndPerf) {
+  rmm::cuda_stream stream;
+  std::srand(12345);
+
+  std::vector<std::string> wkts1, wkts2;
+  // 200 tiny Tier-1 polygons (5 vertices each -> W = 16)
+  for (int i = 0; i < 200; ++i) {
+    wkts1.push_back(MakeRandomPolygonWkt(i * 10.0, 0.0, 2.0, 5));
+    wkts2.push_back(MakeRandomPolygonWkt(i * 10.0 + 4.0, 1.0, 2.0, 5));
+  }
+  // 30 medium Tier-2 polygons (30 vertices each -> W = 900)
+  for (int i = 0; i < 30; ++i) {
+    wkts1.push_back(MakeRandomPolygonWkt(i * 20.0, 50.0, 5.0, 30));
+    wkts2.push_back(MakeRandomPolygonWkt(i * 20.0 + 11.0, 52.0, 5.0, 30));
+  }
+  // 8 large Tier-3 polygons (600..1000 vertices -> W = 360k..500k)
+  wkts1.push_back(MakeRandomPolygonWkt(-3, -8, 7, 1000));
+  wkts2.push_back(MakeRandomPolygonWkt(14, 22, 6, 500));
+  for (int i = 0; i < 7; ++i) {
+    wkts1.push_back(MakeRandomPolygonWkt(i * 50.0, 200.0, 10.0, 600));
+    wkts2.push_back(MakeRandomPolygonWkt(i * 50.0 + 25.0, 205.0, 10.0, 600));
+  }
+
+  DistanceEngine<point_t, index_t>::Config cfg;
+  VerifyBatchAgainstGeos(stream, wkts1, wkts2, cfg, /*use_indexed_api=*/false);
+
+  // Quick GPU vs GEOS timing on the skewed batch
+  auto g1 = LoadWktBatch(stream, wkts1);
+  auto g2 = LoadWktBatch(stream, wkts2);
+  DistanceEngine<point_t, index_t> engine(cfg);
+  rmm::device_uvector<double> d_dists(0, stream);
+
+  // Warmup
+  engine.ComputeDistances(stream, g1, g2, d_dists);
+  stream.synchronize();
+
+  Stopwatch sw(true);
+  engine.ComputeDistances(stream, g1, g2, d_dists);
+  stream.synchronize();
+  double gpu_ms = sw.stop();
+
+  geos::io::WKTReader reader;
+  std::vector<std::unique_ptr<geos::geom::Geometry>> geos1, geos2;
+  for (size_t i = 0; i < wkts1.size(); ++i) {
+    geos1.push_back(reader.read(wkts1[i]));
+    geos2.push_back(reader.read(wkts2[i]));
+  }
+  sw.start();
+  double sink = 0.0;
+  for (size_t i = 0; i < geos1.size(); ++i) {
+    sink += geos::operation::distance::DistanceOp::distance(*geos1[i], *geos2[i]);
+  }
+  double geos_ms = sw.stop();
+  (void)sink;
+
+  std::cout << "[PERF] Skewed 3-Tier DistanceEngine (" << wkts1.size()
+            << " pairs) | GEOS=" << geos_ms << " ms | GPU=" << gpu_ms
+            << " ms | Speedup=" << (geos_ms / gpu_ms) << "x" << std::endl;
 }
 
 }  // namespace gpuspatial
