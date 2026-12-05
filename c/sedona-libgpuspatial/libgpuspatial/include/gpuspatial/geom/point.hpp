@@ -219,6 +219,29 @@ class Point {
     return result;
   }
 
+  DEV_HOST_INLINE scalar_t distance_sq(const Point& other) const {
+    if (empty() || other.empty()) {
+      return std::numeric_limits<scalar_t>::infinity();
+    }
+    scalar_t sum = scalar_t{0};
+    for (int dim = 0; dim < N_DIM; dim++) {
+      scalar_t d = get_coordinate(dim) - other.get_coordinate(dim);
+      sum += d * d;
+    }
+    return sum;
+  }
+
+  template <typename OTHER_T>
+  DEV_HOST_INLINE auto distance_sq(const OTHER_T& other) const {
+    return other.distance_sq(*this);
+  }
+
+  template <typename OTHER_T>
+  DEV_HOST_INLINE auto distance(const OTHER_T& other) const {
+    auto d_sq = distance_sq(other);
+    return std::isinf(d_sq) ? d_sq : std::sqrt(d_sq);
+  }
+
  private:
   vec_t data_;
 };
