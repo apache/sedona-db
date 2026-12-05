@@ -183,7 +183,8 @@ OptixTraversableHandle RelateEngine<POINT_T, INDEX_T>::BuildBVH(
   auto* p_aabb_ring_ids = aabb_ring_ids.data();
   auto* p_aabb_vertex_offsets = aabb_vertex_offsets.data();
 
-  rmm::device_scalar<uint32_t> d_tail(0, stream);
+  rmm::device_scalar<uint32_t> d_tail(stream);
+  d_tail.set_value_to_zero_async(stream);
   auto* p_tail = d_tail.data();
 
   LaunchKernel(stream.value(), [=] __device__() {
@@ -298,7 +299,8 @@ OptixTraversableHandle RelateEngine<POINT_T, INDEX_T>::BuildBVH(
   auto* p_aabb_vertex_offsets = aabb_vertex_offsets.data();
   auto* p_aabb_seq_ids = aabb_seq_ids.data();
 
-  rmm::device_scalar<uint32_t> d_tail(0, stream);
+  rmm::device_scalar<uint32_t> d_tail(stream);
+  d_tail.set_value_to_zero_async(stream);
   auto* p_tail = d_tail.data();
 
   LaunchKernel(stream.value(), [=] __device__() {

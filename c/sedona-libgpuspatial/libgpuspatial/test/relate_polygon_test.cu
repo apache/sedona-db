@@ -68,7 +68,7 @@ DeviceGeometries<point_t, index_t> LoadDeviceGeometriesFromWKT(
   loader.Init();
   loader.Parse(cuda_stream, array_view.get(), 0, array->length);
   auto dev_geoms = loader.Finish(cuda_stream);
-  cuda_stream.synchronize();
+  cuda_stream.sync();
   return dev_geoms;
 }
 
@@ -143,7 +143,7 @@ void TestRelatePolygonRT(const char* wkt1, const char* wkt2, bool check_im) {
     ids2.set_element_to_zero_async(0, cuda_stream);
 
     engine.Evaluate(cuda_stream, dev_geom2, p, ids1, ids2);
-    cuda_stream.synchronize();
+    cuda_stream.sync();
     bool rt_res = !ids1.is_empty();
     bool geos_res = TestUtils::EvaluateGeosPredicate(p, geos_a.get(), geos_b.get());
 
@@ -850,15 +850,15 @@ TEST(RelatePolygonRTTest, BatchMultiPairSortingAndAlignment) {
     rmm::device_uvector<index_t> d_ids2(h_ids2.size(), cuda_stream);
     CUDA_CHECK(cudaMemcpyAsync(d_ids1.data(), h_ids1.data(),
                                h_ids1.size() * sizeof(index_t), cudaMemcpyHostToDevice,
-                               cuda_stream.value()));
+                               cuda_stream.get()));
     CUDA_CHECK(cudaMemcpyAsync(d_ids2.data(), h_ids2.data(),
                                h_ids2.size() * sizeof(index_t), cudaMemcpyHostToDevice,
-                               cuda_stream.value()));
+                               cuda_stream.get()));
 
     engine.Evaluate(cuda_stream, dev_geom2, p, d_ids1, d_ids2);
     auto out_ids1 = TestUtils::ToVector(cuda_stream, d_ids1);
     auto out_ids2 = TestUtils::ToVector(cuda_stream, d_ids2);
-    cuda_stream.synchronize();
+    cuda_stream.sync();
 
     std::vector<std::pair<index_t, index_t>> actual_pairs;
     for (size_t k = 0; k < out_ids1.size(); ++k) {
@@ -1141,7 +1141,7 @@ TEST(RelatePolygonRTTest, AllGeosPolygonPolygonTestSuite) {
       p_ids1.set_element_to_zero_async(0, cuda_stream);
       p_ids2.set_element_to_zero_async(0, cuda_stream);
       engine.Evaluate(cuda_stream, dev_geom2, p, p_ids1, p_ids2);
-      cuda_stream.synchronize();
+      cuda_stream.sync();
 
       bool rt_res = !p_ids1.is_empty();
       bool geos_res = TestUtils::EvaluateGeosPredicate(p, geos_a.get(), geos_b.get());
@@ -1200,15 +1200,15 @@ TEST(RelatePolygonTest, BatchLoopRangeBoundaryWithSmallMemoryQuota) {
   rmm::device_uvector<index_t> ids1(num_pairs, cuda_stream);
   rmm::device_uvector<index_t> ids2(num_pairs, cuda_stream);
   cudaMemcpyAsync(ids1.data(), h_ids.data(), num_pairs * sizeof(index_t),
-                  cudaMemcpyHostToDevice, cuda_stream.value());
+                  cudaMemcpyHostToDevice, cuda_stream.get());
   cudaMemcpyAsync(ids2.data(), h_ids.data(), num_pairs * sizeof(index_t),
-                  cudaMemcpyHostToDevice, cuda_stream.value());
+                  cudaMemcpyHostToDevice, cuda_stream.get());
 
   // Without the loop range break check (if ids_begin >= ids_size),
   // this would underflow on the trailing batch and attempt to allocate SIZE_MAX.
   EXPECT_NO_THROW({
     engine.Evaluate(cuda_stream, dev_geom2, Predicate::kIntersects, ids1, ids2);
-    cuda_stream.synchronize();
+    cuda_stream.sync();
   });
   EXPECT_EQ(ids1.size(), num_pairs);
 }
@@ -1235,7 +1235,7 @@ TEST(RelatePolygonTest, ZeroMemoryQuotaDoesNotDivideByZero) {
 
   EXPECT_NO_THROW({
     engine.Evaluate(cuda_stream, dev_geom2, Predicate::kIntersects, ids1, ids2);
-    cuda_stream.synchronize();
+    cuda_stream.sync();
   });
   EXPECT_EQ(ids1.size(), 1);
 }
