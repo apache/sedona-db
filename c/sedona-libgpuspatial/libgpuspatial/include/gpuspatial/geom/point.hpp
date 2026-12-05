@@ -219,13 +219,16 @@ class Point {
     return result;
   }
 
-  DEV_HOST_INLINE scalar_t distance_sq(const Point& other) const {
+  template <typename OTHER_SCALAR_T>
+  DEV_HOST_INLINE auto distance_sq(const Point<OTHER_SCALAR_T, N_DIM>& other) const {
+    using result_t = std::common_type_t<scalar_t, OTHER_SCALAR_T>;
     if (empty() || other.empty()) {
-      return std::numeric_limits<scalar_t>::infinity();
+      return std::numeric_limits<result_t>::infinity();
     }
-    scalar_t sum = scalar_t{0};
+    result_t sum = result_t{0};
     for (int dim = 0; dim < N_DIM; dim++) {
-      scalar_t d = get_coordinate(dim) - other.get_coordinate(dim);
+      result_t d = static_cast<result_t>(get_coordinate(dim)) -
+                   static_cast<result_t>(other.get_coordinate(dim));
       sum += d * d;
     }
     return sum;

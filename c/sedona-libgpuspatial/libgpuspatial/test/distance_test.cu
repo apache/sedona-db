@@ -386,10 +386,16 @@ TEST(GpuDistanceTest, ScalarTypeInferenceFloatAndDouble) {
 
   auto df = distance(pf1, pf2);
   auto dd = distance(pd1, pd2);
+  auto dfd = distance(pf1, pd2);
+  auto ddf = distance(pd1, pf2);
   static_assert(std::is_same_v<decltype(df), float>);
   static_assert(std::is_same_v<decltype(dd), double>);
+  static_assert(std::is_same_v<decltype(dfd), double>);
+  static_assert(std::is_same_v<decltype(ddf), double>);
   EXPECT_FLOAT_EQ(df, 5.0f);
   EXPECT_DOUBLE_EQ(dd, 5.0);
+  EXPECT_DOUBLE_EQ(dfd, 5.0);
+  EXPECT_DOUBLE_EQ(ddf, 5.0);
 
   LineSegment<point_f> seg_f(point_f(0.0f, 0.0f), point_f(10.0f, 0.0f));
   auto d_seg_f = seg_f.distance(point_f(5.0f, 3.0f));
