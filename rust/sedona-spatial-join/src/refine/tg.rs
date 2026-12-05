@@ -33,9 +33,39 @@ use crate::{
     refine::{
         IndexQueryResultRefiner, PreparedProbe,
         exec_mode_selector::{ExecModeSelector, SelectOptimalMode, get_or_update_execution_mode},
+        prepared_size::{PreparedSize, PreparedSizeModel},
     },
     spatial_predicate::{RelationPredicate, SpatialPredicate, SpatialRelationType},
     utils::init_once_array::InitOnceArray,
+};
+
+/// Memory of tg geometries parsed with the YStripes index. Points take 3.1-3.3 times their
+/// WKB size, lines 1.1-1.2 times plus a fixed part. Polygons take 1.5 times on real data but
+/// 2.8 times for regular polygons such as buffers: their size depends on shape more than
+/// on type, so they keep twice their WKB size.
+const TG_YSTRIPES_SIZES: PreparedSizeModel = PreparedSizeModel {
+    puntal: PreparedSize {
+        bytes_per_geometry: 0,
+        wkb_percent: 340,
+    },
+    lineal: PreparedSize {
+        bytes_per_geometry: 120,
+        wkb_percent: 120,
+    },
+    polygonal: PreparedSize {
+        bytes_per_geometry: 0,
+        wkb_percent: 200,
+    },
+};
+
+/// Memory of tg geometries parsed with the Natural index: as with YStripes, except
+/// polygons, which take 1.1 times their WKB size plus a fixed part.
+const TG_NATURAL_SIZES: PreparedSizeModel = PreparedSizeModel {
+    polygonal: PreparedSize {
+        bytes_per_geometry: 120,
+        wkb_percent: 115,
+    },
+    ..TG_YSTRIPES_SIZES
 };
 
 /// TG-specific optimal mode selector that chooses the best execution mode
@@ -149,6 +179,8 @@ pub(crate) struct TgRefiner {
     evaluator: Box<dyn TgPredicateEvaluator>,
     prepared_geoms: InitOnceArray<Option<tg::Geom>>,
     index_type: tg::IndexType,
+    /// Memory of build geometries parsed with `index_type`
+    prepared_sizes: PreparedSizeModel,
     mem_usage: AtomicUsize,
     exec_mode: OnceLock<ExecutionMode>,
     exec_mode_selector: Option<ExecModeSelector>,
@@ -164,9 +196,9 @@ impl TgRefiner {
         build_stats: GeoStatistics,
     ) -> Result<Self> {
         let evaluator: Box<dyn TgPredicateEvaluator> = create_evaluator(predicate)?;
-        let index_type = match options.tg.index_type {
-            TgIndexType::Natural => tg::IndexType::Natural,
-            TgIndexType::YStripes => tg::IndexType::YStripes,
+        let (index_type, prepared_sizes) = match options.tg.index_type {
+            TgIndexType::Natural => (tg::IndexType::Natural, TG_NATURAL_SIZES),
+            TgIndexType::YStripes => (tg::IndexType::YStripes, TG_YSTRIPES_SIZES),
         };
 
         let exec_mode = OnceLock::new();
@@ -203,6 +235,7 @@ impl TgRefiner {
             evaluator,
             prepared_geoms,
             index_type,
+            prepared_sizes,
             mem_usage: AtomicUsize::new(mem_usage),
             exec_mode,
             exec_mode_selector,
@@ -405,10 +438,7 @@ impl IndexQueryResultRefiner for TgRefiner {
             return 0;
         }
 
-        // TODO: This is a rough estimate of the memory usage of the tg geometry and
-        // may not be accurate.
-        // https://github.com/apache/sedona-db/issues/281
-        build_stats.total_size_bytes().unwrap_or(0) as usize * 2
+        self.prepared_sizes.estimate(build_stats)
     }
 
     fn mem_usage(&self) -> usize {
@@ -857,8 +887,12 @@ mod tests {
         let predicate = create_relation_predicate(relation_type);
         let options = SpatialJoinOptions::default();
         // 100 polygons of 31 points (509 WKB bytes each) and 100 of 71 points (1,149 bytes)
-        let simple = create_geo_stats(100, 3_100).with_total_size_bytes(50_900);
-        let complex = create_geo_stats(100, 7_100).with_total_size_bytes(114_900);
+        let simple = create_geo_stats(100, 3_100)
+            .with_polygonal_count(100)
+            .with_total_size_bytes(50_900);
+        let complex = create_geo_stats(100, 7_100)
+            .with_polygonal_count(100)
+            .with_total_size_bytes(114_900);
         let mut combined = simple.clone();
         combined.merge(&complex);
 
@@ -979,5 +1013,43 @@ mod tests {
 
         // Whether tg accepts this probe or not, pieces must do what one call does.
         let _ = assert_pieces_match_one_call(&make_refiner, &probe, &candidates);
+    }
+
+    /// The estimate follows the class of the build geometries and tg's index type: points
+    /// 3.4x their WKB size, lines 120 bytes plus 1.2x, polygons 2x with YStripes and
+    /// 120 bytes plus 1.15x with Natural.
+    #[rstest::rstest]
+    #[case(TgIndexType::YStripes, [100, 0, 0], 10_000, 34_000)]
+    #[case(TgIndexType::Natural, [100, 0, 0], 10_000, 34_000)]
+    #[case(TgIndexType::YStripes, [0, 100, 0], 100_000, 12_000 + 120_000)]
+    #[case(TgIndexType::Natural, [0, 100, 0], 100_000, 12_000 + 120_000)]
+    #[case(TgIndexType::YStripes, [0, 0, 100], 100_000, 200_000)]
+    #[case(TgIndexType::Natural, [0, 0, 100], 100_000, 12_000 + 115_000)]
+    fn test_tg_refiner_estimate_follows_geometry_class(
+        #[case] index_type: TgIndexType,
+        #[case] counts: [i64; 3],
+        #[case] wkb_bytes: i64,
+        #[case] expected: usize,
+    ) {
+        let [puntal, lineal, polygonal] = counts;
+        let options = SpatialJoinOptions {
+            execution_mode: ExecutionMode::PrepareBuild,
+            tg: sedona_common::TgOptions { index_type },
+            ..Default::default()
+        };
+        let build_stats = GeoStatistics::empty()
+            .with_total_geometries(puntal + lineal + polygonal)
+            .with_puntal_count(puntal)
+            .with_lineal_count(lineal)
+            .with_polygonal_count(polygonal)
+            .with_total_size_bytes(wkb_bytes);
+        let refiner = TgRefiner::try_new(
+            &create_relation_predicate(SpatialRelationType::Intersects),
+            options,
+            100,
+            build_stats.clone(),
+        )
+        .unwrap();
+        assert_eq!(refiner.estimate_max_memory_usage(&build_stats), expected);
     }
 }
