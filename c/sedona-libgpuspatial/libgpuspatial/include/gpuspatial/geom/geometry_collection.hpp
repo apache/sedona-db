@@ -31,6 +31,7 @@ template <typename POINT_T, typename INDEX_T>
 class GeometryCollection {
  public:
   using point_t = POINT_T;
+  using scalar_t = typename point_t::scalar_t;
   using line_segments_view_t = LineString<point_t>;
   using box_t = Box<Point<float, point_t::n_dim>>;
 
@@ -128,6 +129,78 @@ class GeometryCollection {
   }
 
   DEV_HOST_INLINE const box_t& get_mbr() const { return mbr_; }
+
+  DEV_HOST_INLINE bool empty() const {
+    for (INDEX_T i = 0; i < num_geometries(); ++i) {
+      switch (get_type(i)) {
+        case GeometryType::kPoint:
+          if (!get_point(i).empty()) return false;
+          break;
+        case GeometryType::kMultiPoint:
+          if (!get_multi_point(i).empty()) return false;
+          break;
+        case GeometryType::kLineString:
+          if (!get_line_string(i).empty()) return false;
+          break;
+        case GeometryType::kMultiLineString:
+          if (!get_multi_linestring(i).empty()) return false;
+          break;
+        case GeometryType::kPolygon:
+          if (!get_polygon(i).empty()) return false;
+          break;
+        case GeometryType::kMultiPolygon:
+          if (!get_multi_polygon(i).empty()) return false;
+          break;
+        default:
+          break;
+      }
+    }
+    return true;
+  }
+
+  template <typename OTHER_T>
+  DEV_HOST_INLINE scalar_t distance_sq(const OTHER_T& other) const {
+    if (empty() || other.empty()) {
+      return std::numeric_limits<scalar_t>::infinity();
+    }
+    scalar_t best = std::numeric_limits<scalar_t>::infinity();
+    for (INDEX_T i = 0; i < num_geometries(); ++i) {
+      scalar_t d_sq = std::numeric_limits<scalar_t>::infinity();
+      switch (get_type(i)) {
+        case GeometryType::kPoint:
+          d_sq = get_point(i).distance_sq(other);
+          break;
+        case GeometryType::kMultiPoint:
+          d_sq = get_multi_point(i).distance_sq(other);
+          break;
+        case GeometryType::kLineString:
+          d_sq = get_line_string(i).distance_sq(other);
+          break;
+        case GeometryType::kMultiLineString:
+          d_sq = get_multi_linestring(i).distance_sq(other);
+          break;
+        case GeometryType::kPolygon:
+          d_sq = get_polygon(i).distance_sq(other);
+          break;
+        case GeometryType::kMultiPolygon:
+          d_sq = get_multi_polygon(i).distance_sq(other);
+          break;
+        default:
+          break;
+      }
+      if (d_sq < best) {
+        best = d_sq;
+        if (best == scalar_t{0}) return scalar_t{0};
+      }
+    }
+    return best;
+  }
+
+  template <typename OTHER_T>
+  DEV_HOST_INLINE scalar_t distance(const OTHER_T& other) const {
+    scalar_t d_sq = distance_sq(other);
+    return std::isinf(d_sq) ? d_sq : std::sqrt(d_sq);
+  }
 
  private:
   ArrayView<GeometryType> feature_types_;
