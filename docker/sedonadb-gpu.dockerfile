@@ -37,6 +37,7 @@ RUN apt-get update && apt-get install -y \
     clang++-18 \
     libc++-18-dev \
     libc++abi-18-dev \
+    libunwind-18-dev \
     lld-18 \
     python3-venv \
     && rm -rf /var/lib/apt/lists/*
