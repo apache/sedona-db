@@ -104,6 +104,7 @@ jobs:
           ./bootstrap-vcpkg.sh
           cat <<'EOF' >> triplets/x64-linux.cmake
           if(PORT STREQUAL "snappy")
+              set(VCPKG_C_FLAGS "${VCPKG_C_FLAGS} -mno-avx")
               set(VCPKG_CXX_FLAGS "${VCPKG_CXX_FLAGS} -mno-avx")
           endif()
           EOF
