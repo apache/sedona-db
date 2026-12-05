@@ -102,6 +102,11 @@ jobs:
         run: |
           cd vcpkg
           ./bootstrap-vcpkg.sh
+          cat <<'EOF' >> triplets/x64-linux.cmake
+          if(PORT STREQUAL "snappy")
+              list(APPEND VCPKG_CMAKE_CONFIGURE_OPTIONS -DSNAPPY_HAVE_AVX2=OFF)
+          endif()
+          EOF
           cd ..
           echo "VCPKG_ROOT=$VCPKG_ROOT" >> $GITHUB_ENV
           echo "PATH=$VCPKG_ROOT:$PATH" >> $GITHUB_ENV
