@@ -65,6 +65,11 @@ impl SelectOptimalMode for GeoOptimalModeSelector {
             _ => None,
         }
     }
+
+    fn may_select_prepare_build(&self) -> bool {
+        // Only PrepareNone and PrepareProbe are selected
+        false
+    }
 }
 
 /// A refiner that uses the geo library to evaluate spatial predicates.

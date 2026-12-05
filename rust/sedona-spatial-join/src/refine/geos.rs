@@ -110,6 +110,19 @@ impl SelectOptimalMode for GeosOptimalModeSelector {
             },
         }
     }
+
+    fn may_select_prepare_build(&self) -> bool {
+        // Intersects, Contains and Covers select PrepareBuild for complex build geometries
+        matches!(
+            &self.predicate,
+            SpatialPredicate::Relation(RelationPredicate {
+                relation_type: SpatialRelationType::Intersects
+                    | SpatialRelationType::Contains
+                    | SpatialRelationType::Covers,
+                ..
+            })
+        )
+    }
 }
 
 /// A refiner that uses the GEOS library to evaluate spatial predicates.
@@ -119,6 +132,8 @@ pub(crate) struct GeosRefiner {
     mem_usage: AtomicUsize,
     exec_mode: OnceLock<ExecutionMode>,
     exec_mode_selector: Option<ExecModeSelector>,
+    /// Whether Speculative mode may select PrepareBuild for some statistics.
+    may_select_prepare_build: bool,
 }
 
 /// A wrapper around a GEOS Geometry and its corresponding PreparedGeometry.
@@ -207,6 +222,7 @@ impl GeosRefiner {
         let evaluator: Box<dyn GeosPredicateEvaluator> = create_evaluator(predicate);
 
         let exec_mode = OnceLock::new();
+        let mut may_select_prepare_build = false;
         let exec_mode_selector = match options.execution_mode {
             ExecutionMode::Speculative(n) => {
                 let selector = GeosOptimalModeSelector {
@@ -214,6 +230,7 @@ impl GeosRefiner {
                     min_points_for_build_preparation: options.geos.min_points_for_build_preparation
                         as f64,
                 };
+                may_select_prepare_build = selector.may_select_prepare_build();
                 if let Some(mode) = selector.select_without_probe_stats(&build_stats) {
                     exec_mode.set(mode).unwrap();
                     None
@@ -243,6 +260,7 @@ impl GeosRefiner {
             mem_usage: AtomicUsize::new(mem_usage),
             exec_mode,
             exec_mode_selector,
+            may_select_prepare_build,
         }
     }
 
@@ -473,6 +491,14 @@ impl IndexQueryResultRefiner for GeosRefiner {
     }
 
     fn estimate_max_memory_usage(&self, build_stats: &GeoStatistics) -> usize {
+        // The prepared geometry array is empty when the execution mode is already known
+        // and is not PrepareBuild. When Speculative mode may select PrepareBuild for other
+        // statistics, the index may combine this build partition with others and select it
+        // from their combined statistics, so the estimate is kept.
+        if self.prepared_geoms.is_empty() && !self.may_select_prepare_build {
+            return 0;
+        }
+
         // TODO: This is a rough estimate of the memory usage of the prepared geometry and
         // may not be accurate.
         // https://github.com/apache/sedona-db/issues/281
@@ -1055,6 +1081,141 @@ mod tests {
         };
         let refiner = GeosRefiner::new(&predicate, options, num_build_geoms, build_stats);
         assert!(refiner.prepared_geoms.is_empty());
+    }
+
+    // With 10 points per build geometry, Speculative mode selects PrepareNone for Contains,
+    // PrepareProbe for Within and PrepareNone for Touches up front; for Intersects it waits
+    // for probe statistics, so build geometries may still be prepared. Contains keeps its
+    // estimate: its mode depends on the build statistics, which may change when build
+    // partitions are combined.
+    #[rstest]
+    #[case(
+        SpatialRelationType::Intersects,
+        ExecutionMode::PrepareBuild,
+        true,
+        true
+    )]
+    #[case(
+        SpatialRelationType::Intersects,
+        ExecutionMode::PrepareProbe,
+        false,
+        false
+    )]
+    #[case(
+        SpatialRelationType::Intersects,
+        ExecutionMode::PrepareNone,
+        false,
+        false
+    )]
+    #[case(
+        SpatialRelationType::Intersects,
+        ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
+        true,
+        true
+    )]
+    #[case(SpatialRelationType::Contains, ExecutionMode::PrepareBuild, true, true)]
+    #[case(
+        SpatialRelationType::Contains,
+        ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
+        false,
+        true
+    )]
+    #[case(
+        SpatialRelationType::Within,
+        ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
+        false,
+        false
+    )]
+    #[case(
+        SpatialRelationType::Touches,
+        ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
+        false,
+        false
+    )]
+    fn test_geos_refiner_estimate_follows_execution_mode(
+        #[case] relation_type: SpatialRelationType,
+        #[case] execution_mode: ExecutionMode,
+        #[case] prepares_build: bool,
+        #[case] reserves_memory: bool,
+    ) {
+        let predicate = create_relation_predicate(relation_type);
+        let options = SpatialJoinOptions {
+            execution_mode,
+            ..Default::default()
+        };
+        // 100 build geometries of 10 points and 400 WKB bytes each
+        let build_stats = create_geo_stats(100, 1000).with_total_size_bytes(40_000);
+        let refiner = GeosRefiner::new(&predicate, options, 100, build_stats.clone());
+        assert_eq!(!refiner.prepared_geoms.is_empty(), prepares_build);
+
+        let estimate = refiner.estimate_max_memory_usage(&build_stats);
+        if reserves_memory {
+            assert!(estimate > 0);
+        } else {
+            assert_eq!(estimate, 0);
+        }
+    }
+
+    // A spatial partition's index may combine build partitions whose memory was estimated
+    // separately, and Speculative mode chooses again from their combined statistics: polygons
+    // of 31 points are not prepared on their own, but are once combined with polygons of 71
+    // points (51 on average, at least `geos.min_points_for_build_preparation`).
+    #[rstest]
+    fn test_geos_refiner_estimates_cover_combined_build_partitions(
+        #[values(SpatialRelationType::Contains, SpatialRelationType::Covers)]
+        relation_type: SpatialRelationType,
+    ) {
+        let predicate = create_relation_predicate(relation_type);
+        let options = SpatialJoinOptions::default();
+        // 100 polygons of 31 points (509 WKB bytes each) and 100 of 71 points (1,149 bytes)
+        let simple = create_geo_stats(100, 3_100).with_total_size_bytes(50_900);
+        let complex = create_geo_stats(100, 7_100).with_total_size_bytes(114_900);
+        let mut combined = simple.clone();
+        combined.merge(&complex);
+
+        let estimate = |stats: &GeoStatistics| {
+            GeosRefiner::new(&predicate, options.clone(), 100, stats.clone())
+                .estimate_max_memory_usage(stats)
+        };
+        let combined_refiner = GeosRefiner::new(&predicate, options.clone(), 200, combined.clone());
+        assert!(!combined_refiner.prepared_geoms.is_empty());
+        assert!(
+            estimate(&simple) + estimate(&complex)
+                >= combined_refiner.estimate_max_memory_usage(&combined)
+        );
+    }
+
+    // The memory estimate relies on `may_select_prepare_build`, so it must say whether the
+    // selector selects PrepareBuild for some statistics.
+    #[rstest]
+    fn test_geos_selector_may_select_prepare_build_matches_selection(
+        #[values(
+            create_relation_predicate(SpatialRelationType::Intersects),
+            create_relation_predicate(SpatialRelationType::Contains),
+            create_relation_predicate(SpatialRelationType::Within),
+            create_relation_predicate(SpatialRelationType::Covers),
+            create_relation_predicate(SpatialRelationType::CoveredBy),
+            create_relation_predicate(SpatialRelationType::Touches),
+            create_relation_predicate(SpatialRelationType::Crosses),
+            create_relation_predicate(SpatialRelationType::Overlaps),
+            create_relation_predicate(SpatialRelationType::Equals),
+            create_distance_predicate()
+        )]
+        predicate: SpatialPredicate,
+    ) {
+        use crate::refine::test_util::selects_prepare_build;
+
+        let selector = GeosOptimalModeSelector {
+            predicate,
+            min_points_for_build_preparation: SpatialJoinOptions::default()
+                .geos
+                .min_points_for_build_preparation
+                as f64,
+        };
+        assert_eq!(
+            selector.may_select_prepare_build(),
+            selects_prepare_build(&selector)
+        );
     }
 
     fn make_geos_refiner(
