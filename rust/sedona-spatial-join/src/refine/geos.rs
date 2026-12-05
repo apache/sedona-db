@@ -32,9 +32,30 @@ use crate::{
     refine::{
         IndexQueryResultRefiner, PreparedProbe,
         exec_mode_selector::{ExecModeSelector, SelectOptimalMode, get_or_update_execution_mode},
+        prepared_size::{PreparedSize, PreparedSizeModel},
     },
     spatial_predicate::{RelationPredicate, SpatialPredicate, SpatialRelationType},
     utils::init_once_array::InitOnceArray,
+};
+
+/// Memory of GEOS prepared geometries once their segment indexes are built, which line and
+/// polygon probes do. Points take about 270 bytes each, 13 times the 21 WKB bytes of an XY
+/// point, counted as a multiple of the WKB size so that multipoints grow with their size;
+/// lines 2.1 times their WKB size plus a fixed part on real data; polygons 4.2 times plus a
+/// fixed part.
+const GEOS_SIZES: PreparedSizeModel = PreparedSizeModel {
+    puntal: PreparedSize {
+        bytes_per_geometry: 0,
+        wkb_percent: 1_300,
+    },
+    lineal: PreparedSize {
+        bytes_per_geometry: 1_000,
+        wkb_percent: 220,
+    },
+    polygonal: PreparedSize {
+        bytes_per_geometry: 1_600,
+        wkb_percent: 430,
+    },
 };
 
 /// GEOS-specific optimal mode selector that chooses the best execution mode
@@ -457,10 +478,7 @@ impl PreparedProbe for GeosPreparedProbe<'_> {
 }
 
 fn estimate_prep_geom_in_mem_size(wkb: &Wkb<'_>) -> usize {
-    // TODO: This is a rough estimate of the memory usage of the prepared geometry and
-    // may not be accurate.
-    // https://github.com/apache/sedona-db/issues/281
-    wkb.buf().len() * 4
+    GEOS_SIZES.geometry_size(wkb)
 }
 
 impl IndexQueryResultRefiner for GeosRefiner {
@@ -499,10 +517,7 @@ impl IndexQueryResultRefiner for GeosRefiner {
             return 0;
         }
 
-        // TODO: This is a rough estimate of the memory usage of the prepared geometry and
-        // may not be accurate.
-        // https://github.com/apache/sedona-db/issues/281
-        build_stats.total_size_bytes().unwrap_or(0) as usize * 4
+        GEOS_SIZES.estimate(build_stats)
     }
 
     fn mem_usage(&self) -> usize {
@@ -1168,8 +1183,12 @@ mod tests {
         let predicate = create_relation_predicate(relation_type);
         let options = SpatialJoinOptions::default();
         // 100 polygons of 31 points (509 WKB bytes each) and 100 of 71 points (1,149 bytes)
-        let simple = create_geo_stats(100, 3_100).with_total_size_bytes(50_900);
-        let complex = create_geo_stats(100, 7_100).with_total_size_bytes(114_900);
+        let simple = create_geo_stats(100, 3_100)
+            .with_polygonal_count(100)
+            .with_total_size_bytes(50_900);
+        let complex = create_geo_stats(100, 7_100)
+            .with_polygonal_count(100)
+            .with_total_size_bytes(114_900);
         let mut combined = simple.clone();
         combined.merge(&complex);
 
@@ -1331,5 +1350,58 @@ mod tests {
         if execution_mode == ExecutionMode::PrepareProbe {
             assert!(is_external(&err), "{err}");
         }
+    }
+
+    /// The estimate follows the class of the build geometries: points 13x their WKB size,
+    /// lines 1,000 bytes plus 2.2x, polygons 1,600 bytes plus 4.3x.
+    #[rstest]
+    #[case([100, 0, 0], 2_100, 27_300)]
+    #[case([0, 100, 0], 100_000, 100_000 + 220_000)]
+    #[case([0, 0, 100], 100_000, 160_000 + 430_000)]
+    fn test_geos_refiner_estimate_follows_geometry_class(
+        #[case] counts: [i64; 3],
+        #[case] wkb_bytes: i64,
+        #[case] expected: usize,
+    ) {
+        let [puntal, lineal, polygonal] = counts;
+        let options = SpatialJoinOptions {
+            execution_mode: ExecutionMode::PrepareBuild,
+            ..Default::default()
+        };
+        let build_stats = GeoStatistics::empty()
+            .with_total_geometries(puntal + lineal + polygonal)
+            .with_puntal_count(puntal)
+            .with_lineal_count(lineal)
+            .with_polygonal_count(polygonal)
+            .with_total_size_bytes(wkb_bytes);
+        let refiner = GeosRefiner::new(
+            &create_relation_predicate(SpatialRelationType::Intersects),
+            options,
+            100,
+            build_stats.clone(),
+        );
+        assert_eq!(refiner.estimate_max_memory_usage(&build_stats), expected);
+    }
+
+    /// Each prepared build geometry counts the estimate of its class: a square of 93 WKB
+    /// bytes counts 1,600 + 4.3 * 93 bytes, rounded up.
+    #[test]
+    fn test_geos_refiner_counts_prepared_geometries_by_class() {
+        use crate::refine::test_util::*;
+
+        let predicate = create_relation_predicate(SpatialRelationType::Intersects);
+        let refiner = make_geos_refiner(&predicate, ExecutionMode::PrepareBuild);
+        let initial = refiner.mem_usage();
+        let probe_buf = make_wkb("POLYGON ((0 0, 0 5, 5 5, 5 0, 0 0))");
+        let probe = wkb::reader::read_wkb(&probe_buf).unwrap();
+        let bufs = square_wkbs();
+        assert!(bufs.iter().all(|buf| buf.len() == 93));
+        let wkbs: Vec<_> = bufs
+            .iter()
+            .map(|buf| wkb::reader::read_wkb(buf).unwrap())
+            .collect();
+
+        refiner.refine(&probe, &candidates(&wkbs, &[None])).unwrap();
+        assert_eq!(refiner.mem_usage(), initial + 50 * (1_600 + 400));
     }
 }

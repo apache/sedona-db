@@ -142,6 +142,7 @@ pub trait IndexQueryResultRefinerFactory: Send + Sync + std::fmt::Debug {
 mod exec_mode_selector;
 pub mod geo;
 pub mod geos;
+mod prepared_size;
 pub mod tg;
 
 #[derive(Debug)]
