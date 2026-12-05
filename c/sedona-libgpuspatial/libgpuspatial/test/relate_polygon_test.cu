@@ -74,7 +74,7 @@ DeviceGeometries<point_t, index_t> LoadDeviceGeometriesFromWKT(
 
 }  // namespace
 
-void TestRelatePolygonRT(const char* wkt1, const char* wkt2, bool check_im) {
+void TestRelatePolygonRT(const char* wkt1, const char* wkt2, bool check_im = true) {
   geos::io::WKTReader r;
   auto geos_a = r.read(wkt1);
   auto geos_b = r.read(wkt2);
@@ -333,211 +333,92 @@ TEST(RelatePolygonTest, PolygonLinesContainedCollinearEdge) {
 //======= A/A  =============
 
 TEST(RelatePolygonTest, PolygonsEdgeAdjacent) {
-  Polygon<point_t, index_t> poly1;
-  Polygon<point_t, index_t> poly2;
-  std::string wkt1 = "POLYGON ((1 3, 3 3, 3 1, 1 1, 1 3))";
-  std::string wkt2 = "POLYGON ((5 3, 5 1, 3 1, 3 3, 5 3))";
-  Context<point_t, index_t> ctx1, ctx2;
-
-  ParseWKTPolygon(ctx1, wkt1.c_str(), poly1);
-  ParseWKTPolygon(ctx2, wkt2.c_str(), poly2);
-  TestRelate(wkt1.c_str(), wkt2.c_str(), poly1, poly2);
+  TestRelatePolygonRT("POLYGON ((1 3, 3 3, 3 1, 1 1, 1 3))",
+                      "POLYGON ((5 3, 5 1, 3 1, 3 3, 5 3))");
 }
 
 TEST(RelatePolygonTest, PolygonsEdgeAdjacent2) {
-  Polygon<point_t, index_t> poly1;
-  Polygon<point_t, index_t> poly2;
-  std::string wkt1 = "POLYGON ((1 3, 4 3, 3 0, 1 1, 1 3))";
-  std::string wkt2 = "POLYGON ((5 3, 5 1, 3 0, 4 3, 5 3))";
-  Context<point_t, index_t> ctx1, ctx2;
-
-  ParseWKTPolygon(ctx1, wkt1.c_str(), poly1);
-  ParseWKTPolygon(ctx2, wkt2.c_str(), poly2);
-  TestRelate(wkt1.c_str(), wkt2.c_str(), poly1, poly2);
+  TestRelatePolygonRT("POLYGON ((1 3, 4 3, 3 0, 1 1, 1 3))",
+                      "POLYGON ((5 3, 5 1, 3 0, 4 3, 5 3))");
 }
 
 TEST(RelatePolygonTest, PolygonsNested) {
-  Polygon<point_t, index_t> poly1;
-  Polygon<point_t, index_t> poly2;
-  std::string wkt1 = "POLYGON ((1 9, 9 9, 9 1, 1 1, 1 9))";
-  std::string wkt2 = "POLYGON ((2 8, 8 8, 8 2, 2 2, 2 8))";
-  Context<point_t, index_t> ctx1, ctx2;
-
-  ParseWKTPolygon(ctx1, wkt1.c_str(), poly1);
-  ParseWKTPolygon(ctx2, wkt2.c_str(), poly2);
-  TestRelate(wkt1.c_str(), wkt2.c_str(), poly1, poly2);
+  TestRelatePolygonRT("POLYGON ((1 9, 9 9, 9 1, 1 1, 1 9))",
+                      "POLYGON ((2 8, 8 8, 8 2, 2 2, 2 8))");
 }
 
 TEST(RelatePolygonTest, PolygonsOverlapProper) {
-  Polygon<point_t, index_t> poly1;
-  Polygon<point_t, index_t> poly2;
-  std::string wkt1 = "POLYGON ((1 1, 1 7, 7 7, 7 1, 1 1))";
-  std::string wkt2 = "POLYGON ((2 8, 8 8, 8 2, 2 2, 2 8))";
-  Context<point_t, index_t> ctx1, ctx2;
-
-  ParseWKTPolygon(ctx1, wkt1.c_str(), poly1);
-  ParseWKTPolygon(ctx2, wkt2.c_str(), poly2);
-  TestRelate(wkt1.c_str(), wkt2.c_str(), poly1, poly2);
+  TestRelatePolygonRT("POLYGON ((1 1, 1 7, 7 7, 7 1, 1 1))",
+                      "POLYGON ((2 8, 8 8, 8 2, 2 2, 2 8))");
 }
 
 TEST(RelatePolygonTest, PolygonsOverlapAtNodes) {
-  Polygon<point_t, index_t> poly1;
-  Polygon<point_t, index_t> poly2;
-  std::string wkt1 = "POLYGON ((1 5, 5 5, 5 1, 1 1, 1 5))";
-  std::string wkt2 = "POLYGON ((7 3, 5 1, 3 3, 5 5, 7 3))";
-  Context<point_t, index_t> ctx1, ctx2;
-
-  ParseWKTPolygon(ctx1, wkt1.c_str(), poly1);
-  ParseWKTPolygon(ctx2, wkt2.c_str(), poly2);
-  TestRelate(wkt1.c_str(), wkt2.c_str(), poly1, poly2);
+  TestRelatePolygonRT("POLYGON ((1 5, 5 5, 5 1, 1 1, 1 5))",
+                      "POLYGON ((7 3, 5 1, 3 3, 5 5, 7 3))");
 }
 
 TEST(RelatePolygonTest, PolygonsContainedAtNodes) {
-  Polygon<point_t, index_t> poly1;
-  Polygon<point_t, index_t> poly2;
-  std::string wkt1 = "POLYGON ((1 5, 5 5, 6 2, 1 1, 1 5))";
-  std::string wkt2 = "POLYGON ((1 1, 5 5, 6 2, 1 1))";
-  Context<point_t, index_t> ctx1, ctx2;
-
-  ParseWKTPolygon(ctx1, wkt1.c_str(), poly1);
-  ParseWKTPolygon(ctx2, wkt2.c_str(), poly2);
-  TestRelate(wkt1.c_str(), wkt2.c_str(), poly1, poly2);
+  TestRelatePolygonRT("POLYGON ((1 5, 5 5, 6 2, 1 1, 1 5))",
+                      "POLYGON ((1 1, 5 5, 6 2, 1 1))");
 }
 
 TEST(RelatePolygonTest, PolygonsOverlappingWithBoundaryInside) {
-  Polygon<point_t, index_t> poly1;
-  MultiPolygon<point_t, index_t> m2;
-  std::string wkt1 = "POLYGON ((100 60, 140 100, 100 140, 60 100, 100 60))";
-  std::string wkt2 =
-      "MULTIPOLYGON (((80 40, 120 40, 120 80, 80 80, 80 40)), ((120 80, 160 80, 160 120, 120 120, 120 80)), ((80 120, 120 120, 120 160, 80 160, 80 120)), ((40 80, 80 80, 80 120, 40 120, 40 80)))";
-  Context<point_t, index_t> ctx1, ctx2;
-
-  ParseWKTPolygon(ctx1, wkt1.c_str(), poly1);
-  ParseWKTMultiPolygon(ctx2, wkt2.c_str(), m2);
-  TestRelate(wkt1.c_str(), wkt2.c_str(), poly1, m2);
+  TestRelatePolygonRT(
+      "POLYGON ((100 60, 140 100, 100 140, 60 100, 100 60))",
+      "MULTIPOLYGON (((80 40, 120 40, 120 80, 80 80, 80 40)), ((120 80, 160 80, 160 120, 120 120, 120 80)), ((80 120, 120 120, 120 160, 80 160, 80 120)), ((40 80, 80 80, 80 120, 40 120, 40 80)))");
 }
 
 TEST(RelatePolygonTest, PolygonsOverlapVeryNarrow) {
-  Polygon<point_t, index_t> poly1;
-  Polygon<point_t, index_t> poly2;
-  std::string wkt1 = "POLYGON ((120 100, 120 200, 200 200, 200 100, 120 100))";
-  std::string wkt2 = "POLYGON ((100 100, 100000 110, 100000 100, 100 100))";
-  Context<point_t, index_t> ctx1, ctx2;
-
-  ParseWKTPolygon(ctx1, wkt1.c_str(), poly1);
-  ParseWKTPolygon(ctx2, wkt2.c_str(), poly2);
-  TestRelate(wkt1.c_str(), wkt2.c_str(), poly1, poly2);
+  TestRelatePolygonRT("POLYGON ((120 100, 120 200, 200 200, 200 100, 120 100))",
+                      "POLYGON ((100 100, 100000 110, 100000 100, 100 100))");
 }
 
 TEST(RelatePolygonTest, ValidateRelateAA_86) {
-  Polygon<point_t, index_t> poly1;
-  Polygon<point_t, index_t> poly2;
-  std::string wkt1 = "POLYGON ((170 120, 300 120, 250 70, 120 70, 170 120))";
-  std::string wkt2 =
-      "POLYGON ((150 150, 410 150, 280 20, 20 20, 150 150), (170 120, 330 120, 260 50, 100 50, 170 120))";
-  Context<point_t, index_t> ctx1, ctx2;
-
-  ParseWKTPolygon(ctx1, wkt1.c_str(), poly1);
-  ParseWKTPolygon(ctx2, wkt2.c_str(), poly2);
-  TestRelate(wkt1.c_str(), wkt2.c_str(), poly1, poly2);
+  TestRelatePolygonRT(
+      "POLYGON ((170 120, 300 120, 250 70, 120 70, 170 120))",
+      "POLYGON ((150 150, 410 150, 280 20, 20 20, 150 150), (170 120, 330 120, 260 50, 100 50, 170 120))");
 }
 
 TEST(RelatePolygonTest, ValidateRelateAA_97) {
-  Polygon<point_t, index_t> poly1;
-  MultiPolygon<point_t, index_t> m2;
-  std::string wkt1 = "POLYGON ((330 150, 200 110, 150 150, 280 190, 330 150))";
-  std::string wkt2 =
-      "MULTIPOLYGON (((140 110, 260 110, 170 20, 50 20, 140 110)), ((300 270, 420 270, 340 190, 220 190, 300 270)))";
-  Context<point_t, index_t> ctx1, ctx2;
-
-  ParseWKTPolygon(ctx1, wkt1.c_str(), poly1);
-  ParseWKTMultiPolygon(ctx2, wkt2.c_str(), m2);
-  TestRelate(wkt1.c_str(), wkt2.c_str(), poly1, m2);
+  TestRelatePolygonRT(
+      "POLYGON ((330 150, 200 110, 150 150, 280 190, 330 150))",
+      "MULTIPOLYGON (((140 110, 260 110, 170 20, 50 20, 140 110)), ((300 270, 420 270, 340 190, 220 190, 300 270)))");
 }
 
 TEST(RelatePolygonTest, AdjacentPolygons) {
-  Polygon<point_t, index_t> poly1;
-  Polygon<point_t, index_t> poly2;
-  std::string wkt1 = "POLYGON ((1 9, 6 9, 6 1, 1 1, 1 9))";
-  std::string wkt2 = "POLYGON ((9 9, 9 4, 6 4, 6 9, 9 9))";
-  Context<point_t, index_t> ctx1, ctx2;
-
-  ParseWKTPolygon(ctx1, wkt1.c_str(), poly1);
-  ParseWKTPolygon(ctx2, wkt2.c_str(), poly2);
-  TestRelate(wkt1.c_str(), wkt2.c_str(), poly1, poly2);
+  TestRelatePolygonRT("POLYGON ((1 9, 6 9, 6 1, 1 1, 1 9))",
+                      "POLYGON ((9 9, 9 4, 6 4, 6 9, 9 9))");
 }
 
 TEST(RelatePolygonTest, AdjacentPolygonsTouchingAtPoint) {
-  Polygon<point_t, index_t> poly1;
-  Polygon<point_t, index_t> poly2;
-  std::string wkt1 = "POLYGON ((1 9, 6 9, 6 1, 1 1, 1 9))";
-  std::string wkt2 = "POLYGON ((9 9, 9 4, 6 4, 7 9, 9 9))";
-  Context<point_t, index_t> ctx1, ctx2;
-
-  ParseWKTPolygon(ctx1, wkt1.c_str(), poly1);
-  ParseWKTPolygon(ctx2, wkt2.c_str(), poly2);
-  TestRelate(wkt1.c_str(), wkt2.c_str(), poly1, poly2);
+  TestRelatePolygonRT("POLYGON ((1 9, 6 9, 6 1, 1 1, 1 9))",
+                      "POLYGON ((9 9, 9 4, 6 4, 7 9, 9 9))");
 }
 
 TEST(RelatePolygonTest, AdjacentPolygonsOverlappping) {
-  Polygon<point_t, index_t> poly1;
-  Polygon<point_t, index_t> poly2;
-  std::string wkt1 = "POLYGON ((1 9, 6 9, 6 1, 1 1, 1 9))";
-  std::string wkt2 = "POLYGON ((9 9, 9 4, 6 4, 5 9, 9 9))";
-  Context<point_t, index_t> ctx1, ctx2;
-
-  ParseWKTPolygon(ctx1, wkt1.c_str(), poly1);
-  ParseWKTPolygon(ctx2, wkt2.c_str(), poly2);
-  TestRelate(wkt1.c_str(), wkt2.c_str(), poly1, poly2);
+  TestRelatePolygonRT("POLYGON ((1 9, 6 9, 6 1, 1 1, 1 9))",
+                      "POLYGON ((9 9, 9 4, 6 4, 5 9, 9 9))");
 }
 
 TEST(RelatePolygonTest, ContainsProperlyPolygonContained) {
-  Polygon<point_t, index_t> poly1;
-  Polygon<point_t, index_t> poly2;
-  std::string wkt1 = "POLYGON ((1 9, 9 9, 9 1, 1 1, 1 9))";
-  std::string wkt2 = "POLYGON ((2 8, 5 8, 5 5, 2 5, 2 8))";
-  Context<point_t, index_t> ctx1, ctx2;
-
-  ParseWKTPolygon(ctx1, wkt1.c_str(), poly1);
-  ParseWKTPolygon(ctx2, wkt2.c_str(), poly2);
-  TestRelate(wkt1.c_str(), wkt2.c_str(), poly1, poly2);
+  TestRelatePolygonRT("POLYGON ((1 9, 9 9, 9 1, 1 1, 1 9))",
+                      "POLYGON ((2 8, 5 8, 5 5, 2 5, 2 8))");
 }
 
 TEST(RelatePolygonTest, ContainsProperlyPolygonTouching) {
-  Polygon<point_t, index_t> poly1;
-  Polygon<point_t, index_t> poly2;
-  std::string wkt1 = "POLYGON ((1 9, 9 9, 9 1, 1 1, 1 9))";
-  std::string wkt2 = "POLYGON ((9 1, 5 1, 5 5, 9 5, 9 1))";
-  Context<point_t, index_t> ctx1, ctx2;
-
-  ParseWKTPolygon(ctx1, wkt1.c_str(), poly1);
-  ParseWKTPolygon(ctx2, wkt2.c_str(), poly2);
-  TestRelate(wkt1.c_str(), wkt2.c_str(), poly1, poly2);
+  TestRelatePolygonRT("POLYGON ((1 9, 9 9, 9 1, 1 1, 1 9))",
+                      "POLYGON ((9 1, 5 1, 5 5, 9 5, 9 1))");
 }
 
 TEST(RelatePolygonTest, ContainsProperlyPolygonsOverlapping) {
-  MultiPolygon<point_t, index_t> m1;
-  Polygon<point_t, index_t> poly2;
-  std::string wkt1 = "MULTIPOLYGON (((1 9, 6 9, 6 4, 1 4, 1 9)), ((2 4, 6 7, 9 1, 2 4)))";
-  std::string wkt2 = "POLYGON ((5 5, 6 5, 6 4, 5 4, 5 5))";
-  Context<point_t, index_t> ctx1, ctx2;
-
-  ParseWKTMultiPolygon(ctx1, wkt1.c_str(), m1);
-  ParseWKTPolygon(ctx2, wkt2.c_str(), poly2);
-  TestRelate(wkt1.c_str(), wkt2.c_str(), m1, poly2);
+  TestRelatePolygonRT(
+      "MULTIPOLYGON (((1 9, 6 9, 6 4, 1 4, 1 9)), ((2 4, 6 7, 9 1, 2 4)))",
+      "POLYGON ((5 5, 6 5, 6 4, 5 4, 5 5))");
 }
 
-
 TEST(RelatePolygonTest, RepeatedPointAA) {
-  Polygon<point_t, index_t> poly1;
-  Polygon<point_t, index_t> poly2;
-  std::string wkt1 = "POLYGON ((1 9, 9 7, 9 1, 1 3, 1 9))";
-  std::string wkt2 = "POLYGON ((1 3, 1 3, 1 3, 3 7, 9 7, 9 7, 1 3))";
-  Context<point_t, index_t> ctx1, ctx2;
-
-  ParseWKTPolygon(ctx1, wkt1.c_str(), poly1);
-  ParseWKTPolygon(ctx2, wkt2.c_str(), poly2);
-  TestRelate(wkt1.c_str(), wkt2.c_str(), poly1, poly2);
+  TestRelatePolygonRT("POLYGON ((1 9, 9 7, 9 1, 1 3, 1 9))",
+                      "POLYGON ((1 3, 1 3, 1 3, 3 7, 9 7, 9 7, 1 3))");
 }
 
 
@@ -581,11 +462,7 @@ TEST(RelatePolygonTest, PolygonEmpty_vs_LineString) {
 }
 
 TEST(RelatePolygonTest, PolygonEmpty_vs_Polygon) {
-  Polygon<point_t, index_t> g1, g2;
-  Context<point_t, index_t> ctx1, ctx2;
-  ParseWKTPolygon(ctx1, E_POLY.c_str(), g1);
-  ParseWKTPolygon(ctx2, NE_POLY.c_str(), g2);
-  TestRelate(E_POLY.c_str(), NE_POLY.c_str(), g1, g2);
+  TestRelatePolygonRT(E_POLY.c_str(), NE_POLY.c_str());
 }
 
 
@@ -628,12 +505,7 @@ TEST(RelatePolygonTest, MultiPolygonEmpty_vs_LineString) {
 }
 
 TEST(RelatePolygonTest, MultiPolygonEmpty_vs_Polygon) {
-  MultiPolygon<point_t, index_t> g1;
-  Polygon<point_t, index_t> g2;
-  Context<point_t, index_t> ctx1, ctx2;
-  ParseWKTMultiPolygon(ctx1, E_MPOLY.c_str(), g1);
-  ParseWKTPolygon(ctx2, NE_POLY.c_str(), g2);
-  TestRelate(E_MPOLY.c_str(), NE_POLY.c_str(), g1, g2);
+  TestRelatePolygonRT(E_MPOLY.c_str(), NE_POLY.c_str());
 }
 
 TEST(RelatePolygonTest, Point_vs_PolygonEmpty) {
@@ -676,23 +548,12 @@ TEST(RelatePolygonTest, Polygon_vs_LineStringEmpty) {
 }
 
 TEST(RelatePolygonTest, Polygon_vs_PolygonEmpty) {
-  Polygon<point_t, index_t> g1, g2;
-  Context<point_t, index_t> ctx1, ctx2;
-  ParseWKTPolygon(ctx1, NE_POLY.c_str(), g1);
-  ParseWKTPolygon(ctx2, E_POLY.c_str(), g2);
-  TestRelate(NE_POLY.c_str(), E_POLY.c_str(), g1, g2);
+  TestRelatePolygonRT(NE_POLY.c_str(), E_POLY.c_str());
 }
 
 TEST(RelatePolygonTest, PreparedTest) {
-  Polygon<point_t, index_t> poly1;
-  Polygon<point_t, index_t> poly2;
-  std::string wkt1 = "POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))";
-  std::string wkt2 = "POLYGON((0.5 0.5, 1.5 0.5, 1.5 1.5, 0.5 1.5, 0.5 0.5))";
-  Context<point_t, index_t> ctx1, ctx2;
-
-  ParseWKTPolygon(ctx1, wkt1.c_str(), poly1);
-  ParseWKTPolygon(ctx2, wkt2.c_str(), poly2);
-  TestRelate(wkt1.c_str(), wkt2.c_str(), poly1, poly2);
+  TestRelatePolygonRT("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))",
+                      "POLYGON((0.5 0.5, 1.5 0.5, 1.5 1.5, 0.5 1.5, 0.5 0.5))");
 }
 
 
