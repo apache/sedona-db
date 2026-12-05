@@ -104,7 +104,7 @@ jobs:
           ./bootstrap-vcpkg.sh
           cat <<'EOF' >> triplets/x64-linux.cmake
           if(PORT STREQUAL "snappy")
-              list(APPEND VCPKG_CMAKE_CONFIGURE_OPTIONS -DSNAPPY_HAVE_AVX2=OFF)
+              set(VCPKG_CXX_FLAGS "${VCPKG_CXX_FLAGS} -mno-avx")
           endif()
           EOF
           cd ..
