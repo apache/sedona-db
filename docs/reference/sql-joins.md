@@ -40,6 +40,29 @@ INNER JOIN
     ON ST_Contains(countries.geometry, cities.geometry)
 ```
 
+### Points on shared boundaries
+
+`ST_Contains(polygon, point)` does not match a point on the polygon's boundary.
+Use `ST_Covers(polygon, point)` to include boundary points. A point on a shared
+boundary can then match both polygons. If you need one district per station,
+check the number of matches before aggregating:
+
+```sql
+SELECT
+    s.station_id,
+    COUNT(d.district_id) AS district_matches
+FROM stations AS s
+LEFT JOIN districts AS d
+    ON ST_Covers(d.geometry, s.geometry)
+GROUP BY s.station_id
+```
+
+This example assumes unique, non-null identifiers in both input tables.
+Zero matches means the station is unassigned. More than one match means the
+assignment is ambiguous, for example because polygons share an edge or overlap.
+Resolve those records using a policy appropriate to your data instead of
+counting the same station in multiple districts.
+
 ## K-Nearest Neighbor (KNN) Join
 
 Use the specialized `ST_KNN` function to find the *k* nearest neighbors from one table for each geometry in another. This is useful for proximity analysis.
