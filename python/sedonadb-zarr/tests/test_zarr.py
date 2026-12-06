@@ -45,25 +45,27 @@ def zarr_group(tmp_path):
     return tmp_path
 
 
-def test_format_spec_via_read(zarr_group):
+@pytest.mark.parametrize("tile", [False, True], ids=["untiled", "tiled"])
+def test_format_spec_via_read(zarr_group, tile):
     con = sedonadb.connect()
-    df = con.read(f"file://{zarr_group}", format=sedonadb_zarr.Zarr())
+    uri = zarr_group.as_uri()
+    df = con.read(uri, format=sedonadb_zarr.Zarr({"tile": tile}))
     arrow_tab = df.to_arrow_table()
-    assert arrow_tab.num_rows == 2
+    assert arrow_tab.num_rows == (2 if tile else 1)
     assert arrow_tab.column_names == ["raster"]
 
-    raster = arrow_tab["raster"][0].as_py()
-    assert isinstance(raster, Raster), f"raster row is {type(raster).__name__}"
-    assert raster.transform is not None
-    assert len(raster.bands) >= 1
-    band = raster.bands[0]
-    # `source_data` is empty (OutDb scan); `outdb_uri` points at this chunk.
-    assert len(band.source_data) == 0, (
-        f"OutDb band should have empty data; got {len(band.source_data)} bytes"
-    )
-    assert band.outdb_uri is not None and "#array=temperature" in band.outdb_uri, (
-        f"unexpected anchor: {band.outdb_uri!r}"
-    )
+    anchors = []
+    for row in arrow_tab["raster"]:
+        raster = row.as_py()
+        assert isinstance(raster, Raster)
+        assert raster.transform is not None
+        (band,) = raster.bands
+        assert len(band.source_data) == 0
+        anchors.append(band.outdb_uri)
+
+    array_uri = f"{uri}#array=temperature"
+    expected = [f"{array_uri}&chunk={y},0" for y in range(2)] if tile else [array_uri]
+    assert sorted(anchors) == expected
 
 
 def test_zarr_url_as_table(tmp_path):
@@ -82,8 +84,8 @@ def test_zarr_url_as_table(tmp_path):
 
     # The resolver keys off the path extension, so the group must live at a
     # `.zarr`-suffixed directory (pytest's `tmp_path` itself has no suffix).
-    # Same 2x2 UInt8 / (1, 2)-chunk layout as the `zarr_group` fixture, so it
-    # reads as two OutDb raster rows (one per chunk).
+    # Same 2x2 UInt8 / (1, 2)-chunk layout as the `zarr_group` fixture. The
+    # default scan represents the full group as one OutDb raster row.
     zarr_path = tmp_path / "temperature.zarr"
     root = zarr.open_group(str(zarr_path), mode="w")
     arr = root.create_array(
@@ -104,10 +106,10 @@ def test_zarr_url_as_table(tmp_path):
     expected = con.read(url, format="zarr").to_arrow_table()
 
     def assert_matches_expected(table):
-        # A row count of 2 already distinguishes the group resolving as a single
+        # A row count of 1 already distinguishes the group resolving as a single
         # table from a listing over its chunks (which would have a different
         # count), so matching the explicit read's row count is enough here.
-        assert table.num_rows == expected.num_rows == 2
+        assert table.num_rows == expected.num_rows == 1
         assert table.column_names == ["raster"]
 
     # The `file://` URL form is the primary SQL-text feature under test.
@@ -230,21 +232,23 @@ def test_rs_envelope_honors_skew(tmp_path):
     assert bounds == pytest.approx((10.0, 18.0, 13.0, 20.0))
 
 
-def test_format_spec_with_arrays_option(zarr_group):
+@pytest.mark.parametrize("tile", [False, True], ids=["untiled", "tiled"])
+def test_format_spec_with_arrays_option(zarr_group, tile):
     con = sedonadb.connect()
-    spec = sedonadb_zarr.Zarr().with_options({"arrays": ["temperature"]})
+    options = {"arrays": ["temperature"], "tile": tile}
+    spec = sedonadb_zarr.Zarr().with_options(options)
 
     # Check via constructor options
     df = con.read(f"file://{zarr_group}", format=spec)
-    assert df.to_arrow_table().num_rows == 2
+    assert df.to_arrow_table().num_rows == (2 if tile else 1)
 
     # Check via read(..., options={...})
     df = con.read(
         f"file://{zarr_group}",
-        options={"arrays": ["temperature"]},
+        options=options,
         format=sedonadb_zarr.Zarr(),
     )
-    assert df.to_arrow_table().num_rows == 2
+    assert df.to_arrow_table().num_rows == (2 if tile else 1)
 
 
 def test_arrays_option_order_is_band_order(tmp_path):
@@ -285,6 +289,24 @@ def test_format_spec_class_invariants():
     assert spec2 is not spec
 
 
+@pytest.mark.parametrize("tile", [False, True], ids=["untiled", "tiled"])
+def test_materializes_pixels_across_chunks(zarr_group, tile):
+    con = sedonadb.connect()
+    con.register(sedonadb_zarr.ZarrExtension())
+    source = con.read(zarr_group.as_uri(), format="zarr", options={"tile": tile})
+    table = source.select(raster=source.raster.funcs.rs_ensureloaded()).to_arrow_table()
+
+    expected = np.array([[10, 11], [20, 21]], dtype=np.uint8)
+    assert table.num_rows == (2 if tile else 1)
+    for row in table["raster"]:
+        band = row.as_py().bands[0]
+        if tile:
+            y = int(band.outdb_uri.split("&chunk=")[1].split(",")[0])
+            np.testing.assert_array_equal(band.to_numpy(), expected[y : y + 1])
+        else:
+            np.testing.assert_array_equal(band.to_numpy(), expected)
+
+
 def test_zarr_loader_supports_format():
     """Test format support checking."""
     loader = sedonadb_zarr.ZarrRasterLoader()
@@ -314,7 +336,8 @@ def test_zarr_loader_handle_stats_start_at_zero():
     }
 
 
-def test_zarr_extension_reports_handle_reuse_across_calls(zarr_group):
+@pytest.mark.parametrize("tile", [False, True], ids=["untiled", "tiled"])
+def test_zarr_extension_reports_handle_reuse_across_calls(zarr_group, tile):
     sd = sedonadb.connect()
     ext = sedonadb_zarr.ZarrExtension()
     assert ext.loader is None
@@ -324,11 +347,11 @@ def test_zarr_extension_reports_handle_reuse_across_calls(zarr_group):
     # This test counts loader calls, so the host's chunk cache must not
     # serve the second query: with it on, the loader is never called again.
     sd.sql("SET sedona.raster.cache_max_bytes = 0").execute()
-    t = sd.read(f"file://{zarr_group}", format="zarr")
+    t = sd.read(f"file://{zarr_group}", format="zarr", options={"tile": tile})
 
     def load_all():
         tab = t.select(raster=t.raster.funcs.rs_ensureloaded()).to_arrow_table()
-        assert tab.num_rows == 2
+        assert tab.num_rows == (2 if tile else 1)
 
     load_all()
     first = ext.loader.handle_stats()
@@ -392,7 +415,7 @@ def test_rs_ensure_loaded_with_zarr(tmp_path, numpy_dtype):
     sd.register(sedonadb_zarr.ZarrExtension())
 
     # Read the Zarr group as loaded rasters
-    t = sd.read(f"file://{tmp_path}", format="zarr")
+    t = sd.read(f"file://{tmp_path}", options={"tile": True}, format="zarr")
     loaded_tab = t.select(raster=t.raster.funcs.rs_ensureloaded()).to_arrow_table()
 
     # Verify we get the expected number of chunk rows
@@ -439,7 +462,7 @@ def test_sharded_array_reads_one_row_per_inner_chunk(tmp_path):
 
     sd = sedonadb.connect()
     sd.register(sedonadb_zarr.ZarrExtension())
-    t = sd.read(f"file://{tmp_path}", format="zarr")
+    t = sd.read(f"file://{tmp_path}", options={"tile": True}, format="zarr")
     tab = t.select(raster=t.raster.funcs.rs_ensureloaded()).to_arrow_table()
     assert tab.num_rows == 6
 
@@ -490,7 +513,7 @@ def test_dtype_mapping_roundtrips(tmp_path, numpy_dtype):
     con = sedonadb.connect()
     df = con.read(f"file://{tmp_path}", format=sedonadb_zarr.Zarr())
     tab = df.to_arrow_table()
-    assert tab.num_rows == 2
+    assert tab.num_rows == 1
 
     # We can't extract data because these are OutDB refs
     with pytest.raises(
