@@ -725,6 +725,40 @@ async fn nd_retiling_and_padding_use_composed_cached_views() {
 async fn gdal_default_cache_preserves_lazy_tile_descriptions_and_values() {
     use datafusion_common::cast::as_struct_array;
     use sedona_gdal::raster::types::Buffer as GdalBuffer;
+
+    async fn check_geotiff_export(ctx: &SedonaContext) {
+        for function in ["RS_LazyTile", "RS_Tile"] {
+            let batches = ctx
+                .sql(&format!(
+                    "SELECT RS_FromGDALRaster(RS_AsGeoTiff(RS_EnsureLoaded(t.tile))) AS rast
+                     FROM (SELECT UNNEST({function}(rast, 2, 2)) t FROM geotiff)
+                     WHERE t.x = 1 AND t.y = 0"
+                ))
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let batch = batches.iter().find(|b| b.num_rows() > 0).unwrap();
+            let rasters =
+                RasterStructArray::try_new(as_struct_array(batch.column(0)).unwrap()).unwrap();
+            let raster = rasters.get(0).unwrap();
+            assert_eq!(raster.width().unwrap(), 2);
+            assert_eq!(raster.height().unwrap(), 2);
+            assert_eq!(raster.transform(), &[2., 1., 0., 0., 0., -1.]);
+            assert_eq!(
+                raster
+                    .band(0)
+                    .unwrap()
+                    .nd_buffer()
+                    .unwrap()
+                    .as_contiguous()
+                    .unwrap(),
+                &[2, 3, 7, 8]
+            );
+        }
+    }
+
     let tmp = tempfile::TempDir::new().unwrap();
     let path = tmp.path().join("lazy-tiles.tif");
     sedona_gdal::global::with_global_gdal(|gdal| {
@@ -761,6 +795,9 @@ async fn gdal_default_cache_preserves_lazy_tile_descriptions_and_values() {
     ctx.ctx
         .register_batch("geotiff", metadata[0].clone())
         .unwrap();
+    // Export succeeds for a cold window read and must also succeed when the
+    // full source is cached and the same tile becomes a strided buffer view.
+    check_geotiff_export(&ctx).await;
     let warm = ctx
         .sql("SELECT RS_EnsureLoaded(rast) FROM geotiff")
         .await
@@ -805,4 +842,5 @@ async fn gdal_default_cache_preserves_lazy_tile_descriptions_and_values() {
             .value(0),
         8.
     );
+    check_geotiff_export(&ctx).await;
 }
