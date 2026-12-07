@@ -126,23 +126,17 @@ void MemoryManager::Init(bool use_pool, int init_pool_precent) {
 }
 
 size_t MemoryManager::get_available_device_memory() const {
-  auto [free_bytes, total_bytes] = rmm::available_device_memory();
   if (!is_initialized_ || !use_pool_ || !tracker_.has_value() || !pool_mr_.has_value()) {
-    return free_bytes;
+    return rmm::available_device_memory().first;
   }
 
   // --- POOL STRATEGY ---
   // Available memory is unpooled CUDA free memory plus unused capacity inside
-  // the RMM pool.
-  size_t pool_total = pool_mr_->pool_size();
-  size_t used = tracker_->get_allocated_bytes();
-  size_t pool_free = (pool_total > used) ? (pool_total - used) : 0;
-  size_t avail = free_bytes + pool_free;
-
-  // Safety Buffer: 5% of TOTAL capacity (not just pool capacity)
-  size_t safety_buffer = static_cast<size_t>(total_bytes * 0.05);
-
-  return (avail > safety_buffer) ? (avail - safety_buffer) : 0;
+  // the RMM pool, sampled consistently across concurrent pool expansions.
+  return detail::compute_available_pool_device_memory(
+      [this]() { return pool_mr_->pool_size(); },
+      []() { return rmm::available_device_memory(); },
+      [this]() { return tracker_->get_allocated_bytes(); });
 }
 
 size_t MemoryManager::get_available_host_memory() {
