@@ -20,7 +20,8 @@ ipykernel
 matplotlib
 mike
 mkdocs
-mkdocs-git-revision-date-localized-plugin
+# 1.8.0 warns on every generated reference page (no git history), which fails the strict build
+mkdocs-git-revision-date-localized-plugin<1.8
 mkdocs-glightbox
 mkdocs-macros-plugin
 mkdocs-material
