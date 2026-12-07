@@ -72,6 +72,7 @@ class MemoryManager {
   bool is_initialized_ = false;
   bool use_pool_ = false;
 
+  std::optional<PoolMR> pool_mr_;
   std::optional<Tracker> tracker_;
 };
 }  // namespace gpuspatial

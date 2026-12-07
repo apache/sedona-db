@@ -87,8 +87,9 @@ struct GpuSpatialRuntimeExporter {
       gpuspatial::MemoryManager::instance().Init(config->use_cuda_memory_pool,
                                                  config->cuda_memory_pool_init_precent);
 
-      static_cast<private_data_t*>(self->private_data)
-          ->payload.rt_engine->Init(rt_config);
+      auto* payload = &static_cast<private_data_t*>(self->private_data)->payload;
+      payload->device_id = config->device_id;
+      payload->rt_engine->Init(rt_config);
     });
   }
 
