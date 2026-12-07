@@ -24,6 +24,7 @@ template <typename POINT_T>
 class LineString {
  public:
   using point_t = POINT_T;
+  using scalar_t = typename point_t::scalar_t;
   using line_segment_t = LineSegment<point_t>;
   using box_t = Box<Point<float, point_t::n_dim>>;
 
@@ -69,6 +70,50 @@ class LineString {
   DEV_HOST_INLINE bool empty() const { return num_segments() == 0; }
 
   DEV_HOST_INLINE const box_t& get_mbr() const { return mbr_; }
+
+  DEV_HOST_INLINE scalar_t distance_sq(const point_t& p) const {
+    if (p.empty() || empty()) {
+      return std::numeric_limits<scalar_t>::infinity();
+    }
+    scalar_t best = std::numeric_limits<scalar_t>::infinity();
+    for (size_t i = 0; i < num_segments(); ++i) {
+      scalar_t d_sq = get_line_segment(i).distance_sq(p);
+      if (d_sq < best) {
+        best = d_sq;
+        if (best == scalar_t{0}) return scalar_t{0};
+      }
+    }
+    return best;
+  }
+
+  DEV_HOST_INLINE scalar_t distance_sq(const LineString& other) const {
+    if (empty() || other.empty()) {
+      return std::numeric_limits<scalar_t>::infinity();
+    }
+    scalar_t best = std::numeric_limits<scalar_t>::infinity();
+    for (size_t i = 0; i < num_segments(); ++i) {
+      auto seg1 = get_line_segment(i);
+      for (size_t j = 0; j < other.num_segments(); ++j) {
+        scalar_t d_sq = seg1.distance_sq(other.get_line_segment(j));
+        if (d_sq < best) {
+          best = d_sq;
+          if (best == scalar_t{0}) return scalar_t{0};
+        }
+      }
+    }
+    return best;
+  }
+
+  template <typename OTHER_T>
+  DEV_HOST_INLINE auto distance_sq(const OTHER_T& other) const {
+    return other.distance_sq(*this);
+  }
+
+  template <typename OTHER_T>
+  DEV_HOST_INLINE auto distance(const OTHER_T& other) const {
+    auto d_sq = distance_sq(other);
+    return std::isinf(d_sq) ? d_sq : std::sqrt(d_sq);
+  }
 
  private:
   ArrayView<point_t> vertices_;

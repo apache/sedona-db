@@ -25,6 +25,7 @@ use sedona_gdal::raster::types::DatasetOptions;
 use sedona_gdal::raster::types::GdalDataType;
 use sedona_raster::geo_transform::GeoTransform;
 
+use object_store::path::Path as ObjectStorePath;
 use sedona_raster::traits::{RasterRef, is_spatial_dim_pair, nodata_f64_to_bytes};
 use sedona_schema::raster::BandDataType;
 use url::Url;
@@ -488,39 +489,47 @@ pub fn open_gdal_dataset(gdal: &Gdal, url: &str, open_options: Option<&[&str]>) 
     .map_err(convert_gdal_err)
 }
 
-/// Reconstruct a GDAL source URI from an object store URL and its decoded object path.
+/// Reconstruct a GDAL source from an object store URL and its decoded object path.
 ///
-/// Object store paths are decoded, whereas remote GDAL sources must be valid URLs. Use
-/// [`Url::set_path`] so URL delimiters in object names (for example `#` and `?`) remain
-/// path data instead of becoming URL fragments or queries. Local `file://` sources keep
-/// their filesystem spelling because GDAL receives those as filesystem paths after
-/// normalization.
+/// The spelling GDAL needs depends on the backing store:
+///
+/// * HTTP(S) paths are URLs, so encode every decoded object-path segment.
+/// * Cloud VSI drivers take a literal bucket/container key, not a URL-encoded key.
+/// * Local files keep their filesystem spelling for the existing `file://` normalizer.
 ///
 /// Every GDAL-backed file source that starts with [`object_store::ObjectMeta::location`]
 /// should use this function rather than concatenating strings.
 pub(crate) fn gdal_path_from_object_store_location(
     base_url: &str,
-    location: &str,
+    location: &ObjectStorePath,
 ) -> Result<String> {
     let mut url = Url::parse(base_url).map_err(|error| {
         exec_datafusion_err!("Invalid object store URL '{base_url}' for GDAL raster: {error}")
     })?;
 
     if url.scheme().eq_ignore_ascii_case("file") {
-        return Ok(format!("{base_url}{location}"));
+        let separator = if base_url.ends_with('/') { "" } else { "/" };
+        return Ok(format!("{base_url}{separator}{}", location.as_ref()));
     }
 
-    let base_path = url.path().trim_end_matches('/');
-    // `Url::set_path` preserves `%` under the assumption it is already an
-    // escape. Object store locations are decoded, so restore a literal `%` to
-    // `%25` before asking `Url` to encode the remaining URL delimiters.
-    let location = location.trim_start_matches('/').replace('%', "%25");
-    let path = if base_path.is_empty() {
-        format!("/{location}")
-    } else {
-        format!("{base_path}/{location}")
-    };
-    url.set_path(&path);
+    if matches!(
+        url.scheme().to_ascii_lowercase().as_str(),
+        "s3" | "s3a" | "gs" | "gcs" | "az" | "wasb" | "wasbs" | "abfs" | "abfss"
+    ) {
+        let base_url = base_url.trim_end_matches('/');
+        return Ok(format!("{base_url}/{}", location.as_ref()));
+    }
+
+    let mut segments = url.path_segments_mut().map_err(|_| {
+        exec_datafusion_err!(
+            "Object store URL '{base_url}' cannot be used as a hierarchical GDAL URL"
+        )
+    })?;
+    segments.pop_if_empty();
+    for part in location.parts() {
+        segments.push(part.as_ref());
+    }
+    drop(segments);
     Ok(url.into())
 }
 
@@ -528,6 +537,8 @@ pub(crate) fn gdal_path_from_object_store_location(
 ///
 /// Supported translations:
 /// - `file://...` -> `/...` (or local Windows path)
+/// - `file:/...` -> `/...` (or local Windows path), the spelling Hadoop's `Path` gives a
+///   local file, as Spark's `input_file_name()` returns it
 /// - `s3://bucket/key` -> `/vsis3/bucket/key`
 /// - `s3a://bucket/key` -> `/vsis3/bucket/key`
 /// - `gs://bucket/key` -> `/vsigs/bucket/key`
@@ -550,20 +561,13 @@ pub(crate) fn normalize_outdb_source_path(path: &str) -> String {
         return path.to_string();
     }
 
-    if let Some(rest) = strip_scheme_prefix(path, "file://") {
-        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-        #[cfg(windows)]
-        {
-            return rest.trim_start_matches('/').to_string();
-        }
-        #[cfg(not(windows))]
-        {
-            return if rest.starts_with('/') {
-                rest.to_string()
-            } else {
-                format!("/{rest}")
-            };
-        }
+    // `file://[localhost]/path`, or `file:/path` with no authority at all.
+    let local_path = match strip_scheme_prefix(path, "file://") {
+        Some(rest) => Some(rest.strip_prefix("localhost").unwrap_or(rest)),
+        None => strip_scheme_prefix(path, "file:").filter(|rest| rest.starts_with('/')),
+    };
+    if let Some(rest) = local_path {
+        return local_file_path(rest, cfg!(windows));
     }
 
     if let Some(rest) = strip_scheme_prefix(path, "s3://") {
@@ -609,6 +613,28 @@ pub(crate) fn normalize_outdb_source_path(path: &str) -> String {
     }
 
     path.to_string()
+}
+
+/// The local path named by what follows `file:` or `file://[localhost]`.
+///
+/// On Windows a path that starts with a drive letter (`/C:/x.tif`) drops the
+/// slashes in front of it. Any other path keeps its root, so `/rasters/x.tif`
+/// stays on the root of the current drive rather than under the working
+/// directory.
+fn local_file_path(rest: &str, windows: bool) -> String {
+    let unrooted = rest.trim_start_matches('/');
+    if windows && starts_with_drive_letter(unrooted) {
+        unrooted.to_string()
+    } else if rest.starts_with('/') {
+        rest.to_string()
+    } else {
+        format!("/{rest}")
+    }
+}
+
+fn starts_with_drive_letter(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 fn strip_scheme_prefix<'a>(value: &'a str, scheme_prefix: &str) -> Option<&'a str> {
@@ -825,17 +851,27 @@ mod tests {
             normalize_outdb_source_path("/tmp/test.tif"),
             "/tmp/test.tif"
         );
-        #[cfg(not(windows))]
-        {
-            assert_eq!(
-                normalize_outdb_source_path("file:///tmp/test.tif"),
-                "/tmp/test.tif"
-            );
-            assert_eq!(
-                normalize_outdb_source_path("file://localhost/tmp/test.tif"),
-                "/tmp/test.tif"
-            );
-        }
+        assert_eq!(
+            normalize_outdb_source_path("file:///tmp/test.tif"),
+            "/tmp/test.tif"
+        );
+        assert_eq!(
+            normalize_outdb_source_path("file://localhost/tmp/test.tif"),
+            "/tmp/test.tif"
+        );
+        assert_eq!(
+            normalize_outdb_source_path("file:/tmp/test.tif"),
+            "/tmp/test.tif"
+        );
+        assert_eq!(
+            normalize_outdb_source_path("FILE:/tmp/test.tif"),
+            "/tmp/test.tif"
+        );
+        // Without a leading slash, `file:` does not name a local path.
+        assert_eq!(
+            normalize_outdb_source_path("file:test.tif"),
+            "file:test.tif"
+        );
         assert_eq!(
             normalize_outdb_source_path("relative/path/test.tif"),
             "relative/path/test.tif"
@@ -859,6 +895,32 @@ mod tests {
         assert_eq!(
             normalize_outdb_source_path("/vsiadls/my-filesystem/test.tif"),
             "/vsiadls/my-filesystem/test.tif"
+        );
+    }
+
+    #[test]
+    fn test_local_file_path_keeps_the_root_without_a_drive_letter() {
+        for windows in [false, true] {
+            assert_eq!(
+                local_file_path("/rasters/tile.tif", windows),
+                "/rasters/tile.tif"
+            );
+            assert_eq!(
+                local_file_path("rasters/tile.tif", windows),
+                "/rasters/tile.tif"
+            );
+        }
+        assert_eq!(
+            local_file_path("/C:/rasters/tile.tif", true),
+            "C:/rasters/tile.tif"
+        );
+        assert_eq!(
+            local_file_path("///c:/rasters/tile.tif", true),
+            "c:/rasters/tile.tif"
+        );
+        assert_eq!(
+            local_file_path("/C:/rasters/tile.tif", false),
+            "/C:/rasters/tile.tif"
         );
     }
 

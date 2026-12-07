@@ -27,7 +27,7 @@ use wkb::reader::Wkb;
 use crate::{
     index::IndexQueryResult,
     refine::{
-        IndexQueryResultRefiner,
+        IndexQueryResultRefiner, PreparedProbe,
         exec_mode_selector::{ExecModeSelector, SelectOptimalMode, get_or_update_execution_mode},
     },
     spatial_predicate::{SpatialPredicate, SpatialRelationType},
@@ -64,6 +64,11 @@ impl SelectOptimalMode for GeoOptimalModeSelector {
             SpatialPredicate::KNearestNeighbors(_) => Some(ExecutionMode::PrepareNone),
             _ => None,
         }
+    }
+
+    fn may_select_prepare_build(&self) -> bool {
+        // Only PrepareNone and PrepareProbe are selected
+        false
     }
 }
 
@@ -150,6 +155,35 @@ impl GeoRefiner {
     }
 }
 
+/// A probe that a [`GeoRefiner`] evaluates as it is, without preparing anything, for
+/// refining its candidates in several calls.
+///
+/// Its loop is that of `refine_prepare_none`. `refine` keeps its own copy, for the reason
+/// given on the tg and GEOS prepared probes.
+struct GeoUnpreparedProbe<'a, 'b> {
+    refiner: &'a GeoRefiner,
+    probe: &'a Wkb<'b>,
+}
+
+impl PreparedProbe for GeoUnpreparedProbe<'_, '_> {
+    fn refine(
+        &mut self,
+        index_query_results: &[IndexQueryResult],
+        matches: &mut Vec<(i32, i32)>,
+    ) -> Result<()> {
+        for index_result in index_query_results {
+            if self.refiner.evaluator.evaluate(
+                index_result.wkb,
+                self.probe,
+                index_result.distance,
+            )? {
+                matches.push(index_result.position);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl IndexQueryResultRefiner for GeoRefiner {
     fn refine(
         &self,
@@ -166,6 +200,30 @@ impl IndexQueryResultRefiner for GeoRefiner {
                 self.refine_prepare_none(probe, index_query_results)
             }
             ExecutionMode::PrepareProbe => self.refine_prepare_probe(probe, index_query_results),
+            ExecutionMode::Speculative(_) => {
+                sedona_internal_err!(
+                    "Speculative execution mode should be translated to other execution modes"
+                )
+            }
+        }
+    }
+
+    fn prepare_probe<'a>(
+        &'a self,
+        probe: &'a Wkb<'_>,
+        _num_candidates: usize,
+    ) -> Result<Option<Box<dyn PreparedProbe + 'a>>> {
+        match self.actual_execution_mode() {
+            ExecutionMode::PrepareNone | ExecutionMode::PrepareBuild => {
+                Ok(Some(Box::new(GeoUnpreparedProbe {
+                    refiner: self,
+                    probe,
+                })))
+            }
+            // geo's prepared geometry holds `Rc`s, so it is not `Send` and cannot be kept
+            // while the join yields, and preparing it again for every piece would cost more
+            // than it saves: refine such a probe in one call.
+            ExecutionMode::PrepareProbe => Ok(None),
             ExecutionMode::Speculative(_) => {
                 sedona_internal_err!(
                     "Speculative execution mode should be translated to other execution modes"
@@ -336,7 +394,7 @@ impl GeoPredicateEvaluator for GeoDistance {
 
 /// Macro to generate relation evaluators that use the relate() method
 macro_rules! impl_relate_evaluator {
-    ($struct_name:ident, $geo_method:ident $(,)?) => {
+    ($struct_name:ident, $geo_method:ident, $probe_geo_method:ident $(,)?) => {
         #[derive(Debug)]
         struct $struct_name;
 
@@ -363,19 +421,20 @@ macro_rules! impl_relate_evaluator {
                     Ok(geom) => geom,
                     Err(_) => return Ok(false),
                 };
-                Ok(probe.relate(&build_geom).$geo_method())
+                // Preparing the probe reverses the operands, so use the converse relation.
+                Ok(probe.relate(&build_geom).$probe_geo_method())
             }
         }
     };
 }
 
 // Generate relate-based evaluators using the macro
-impl_relate_evaluator!(GeoTouches, is_touches);
-impl_relate_evaluator!(GeoCrosses, is_crosses);
-impl_relate_evaluator!(GeoOverlaps, is_overlaps);
-impl_relate_evaluator!(GeoCovers, is_covers);
-impl_relate_evaluator!(GeoCoveredBy, is_coveredby);
-impl_relate_evaluator!(GeoEquals, is_equal_topo);
+impl_relate_evaluator!(GeoTouches, is_touches, is_touches);
+impl_relate_evaluator!(GeoCrosses, is_crosses, is_crosses);
+impl_relate_evaluator!(GeoOverlaps, is_overlaps, is_overlaps);
+impl_relate_evaluator!(GeoCovers, is_covers, is_coveredby);
+impl_relate_evaluator!(GeoCoveredBy, is_coveredby, is_covers);
+impl_relate_evaluator!(GeoEquals, is_equal_topo, is_equal_topo);
 
 #[cfg(test)]
 mod tests {
@@ -385,7 +444,9 @@ mod tests {
     use datafusion_common::ScalarValue;
     use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::expressions::{Column, Literal};
+    use rstest::rstest;
     use sedona_common::DEFAULT_SPECULATIVE_THRESHOLD;
+    use sedona_testing::create::make_wkb;
     use std::sync::Arc;
 
     /// Helper function to create a dummy PhysicalExpr for testing
@@ -417,6 +478,55 @@ mod tests {
             Arc::new(Literal::new(ScalarValue::Float64(Some(100.0)))),
             JoinSide::None,
         ))
+    }
+
+    #[rstest]
+    #[case(SpatialRelationType::Covers, false, true)]
+    #[case(SpatialRelationType::CoveredBy, false, false)]
+    #[case(SpatialRelationType::Covers, true, false)]
+    #[case(SpatialRelationType::CoveredBy, true, true)]
+    fn test_geo_covers_direction(
+        #[case] relation_type: SpatialRelationType,
+        #[case] reverse: bool,
+        #[case] expected_inside: bool,
+        #[values("POINT(5 5)", "POINT(0 5)", "POINT(15 5)")] point: &str,
+        #[values(
+            ExecutionMode::PrepareNone,
+            ExecutionMode::PrepareBuild,
+            ExecutionMode::PrepareProbe
+        )]
+        execution_mode: ExecutionMode,
+    ) {
+        let polygon_buf = make_wkb("POLYGON((0 0, 0 10, 10 10, 10 0, 0 0))");
+        let polygon = wkb::reader::read_wkb(&polygon_buf).unwrap();
+        let point_buf = make_wkb(point);
+        let point_geom = wkb::reader::read_wkb(&point_buf).unwrap();
+        let (build, probe) = if reverse {
+            (&point_geom, &polygon)
+        } else {
+            (&polygon, &point_geom)
+        };
+        let predicate = create_relation_predicate(relation_type);
+        let refiner = GeoRefiner::new(
+            &predicate,
+            SpatialJoinOptions {
+                execution_mode,
+                ..Default::default()
+            },
+            create_geo_stats(1, 5),
+        );
+        let candidates = [IndexQueryResult {
+            wkb: build,
+            distance: None,
+            geom_idx: 0,
+            position: (0, 0),
+        }];
+        let expected = if expected_inside && point != "POINT(15 5)" {
+            vec![(0, 0)]
+        } else {
+            vec![]
+        };
+        assert_eq!(refiner.refine(probe, &candidates).unwrap(), expected);
     }
 
     #[test]
@@ -584,5 +694,96 @@ mod tests {
 
         let result = selector.select(&simple_build_stats, &complex_probe_stats);
         assert_eq!(result, ExecutionMode::PrepareProbe);
+    }
+
+    fn make_geo_refiner(
+        predicate: &SpatialPredicate,
+        execution_mode: ExecutionMode,
+    ) -> Arc<dyn IndexQueryResultRefiner> {
+        let options = SpatialJoinOptions {
+            execution_mode,
+            ..Default::default()
+        };
+        Arc::new(GeoRefiner::new(
+            predicate,
+            options,
+            create_geo_stats(50, 250),
+        ))
+    }
+
+    #[rstest]
+    fn test_geo_refine_in_pieces_matches_one_call(
+        #[values(ExecutionMode::PrepareNone, ExecutionMode::PrepareBuild)]
+        execution_mode: ExecutionMode,
+        #[values(
+            SpatialRelationType::Intersects,
+            SpatialRelationType::Contains,
+            SpatialRelationType::Within,
+            SpatialRelationType::Touches
+        )]
+        relation_type: SpatialRelationType,
+        #[values("POLYGON ((0 0, 0 5, 5 5, 5 0, 0 0))", "POINT (2.5 2.5)")] probe: &str,
+    ) {
+        use crate::refine::test_util::*;
+
+        let predicate = create_relation_predicate(relation_type);
+        let probe_buf = make_wkb(probe);
+        let probe = wkb::reader::read_wkb(&probe_buf).unwrap();
+        let bufs = square_wkbs();
+        let wkbs: Vec<_> = bufs
+            .iter()
+            .map(|buf| wkb::reader::read_wkb(buf).unwrap())
+            .collect();
+        let candidates = candidates(&wkbs, &[None]);
+
+        let make_refiner = || make_geo_refiner(&predicate, execution_mode);
+        let matches = assert_pieces_match_one_call(&make_refiner, &probe, &candidates).unwrap();
+        if matches!(relation_type, SpatialRelationType::Intersects) {
+            assert!(!matches.is_empty());
+        }
+    }
+
+    #[rstest]
+    fn test_geo_refine_in_pieces_distance(
+        #[values(ExecutionMode::PrepareNone, ExecutionMode::PrepareBuild)]
+        execution_mode: ExecutionMode,
+    ) {
+        use crate::refine::test_util::*;
+
+        let predicate = create_distance_predicate();
+        let probe_buf = make_wkb("POINT (0 0)");
+        let probe = wkb::reader::read_wkb(&probe_buf).unwrap();
+        let build_buf = make_wkb("POINT (3 4)");
+        let wkbs = [wkb::reader::read_wkb(&build_buf).unwrap()];
+        // The point is 5 away from the probe: only the distances 5 and 6 match.
+        let candidates = candidates(&wkbs, &[Some(4.5), Some(5.0), Some(6.0), None]);
+
+        let make_refiner = || make_geo_refiner(&predicate, execution_mode);
+        let matches = assert_pieces_match_one_call(&make_refiner, &probe, &candidates).unwrap();
+        let expected: Vec<(i32, i32)> = (0..200)
+            .filter(|i| matches!(i % 4, 1 | 2))
+            .map(|i| (0, i))
+            .collect();
+        assert_eq!(matches, expected);
+    }
+
+    #[test]
+    fn test_geo_prepare_probe_mode_refines_in_one_call() {
+        let predicate = create_relation_predicate(SpatialRelationType::Intersects);
+        let refiner = make_geo_refiner(&predicate, ExecutionMode::PrepareProbe);
+        let probe_buf = make_wkb("POINT EMPTY");
+        let probe = wkb::reader::read_wkb(&probe_buf).unwrap();
+        assert!(refiner.prepare_probe(&probe, 200).unwrap().is_none());
+
+        // A probe that geo cannot convert matches nothing, as before.
+        let build_buf = make_wkb("POLYGON ((0 0, 0 5, 5 5, 5 0, 0 0))");
+        let build = wkb::reader::read_wkb(&build_buf).unwrap();
+        let candidates = [IndexQueryResult {
+            wkb: &build,
+            distance: None,
+            geom_idx: 0,
+            position: (0, 0),
+        }];
+        assert_eq!(refiner.refine(&probe, &candidates).unwrap(), vec![]);
     }
 }
