@@ -512,6 +512,7 @@ mod tests {
             geo_statistics,
             bbox_samples: BoundingBoxSamples::empty(),
             estimated_spatial_index_memory_usage: estimated_usage,
+            estimated_prepared_build_memory_usage: 0,
             reservation: new_reservation(memory_pool),
             metrics: CollectBuildSideMetrics::new(0, &ExecutionPlanMetricsSet::new()),
         })

@@ -50,8 +50,22 @@ pub(crate) trait SelectOptimalMode: Send + Sync {
     /// The index of a spatial partition selects the execution mode again from the combined
     /// statistics of the build partitions it holds, so build geometries may be prepared even
     /// when the statistics of their own partition lead to another mode. Refiners keep their
-    /// memory estimate for prepared build geometries when this returns true.
+    /// memory estimate for prepared build geometries when this returns true, and the build side
+    /// collector counts it when [`Self::may_select_prepare_build_for`] holds for the statistics
+    /// of all build partitions.
     fn may_select_prepare_build(&self) -> bool;
+
+    /// Whether `select` or `select_without_probe_stats` may return `PrepareBuild` for build
+    /// geometries with the statistics `build_stats` and some probe statistics.
+    ///
+    /// By default, this follows the mode that `select_without_probe_stats` returns for
+    /// `build_stats`, if any, and is otherwise [`Self::may_select_prepare_build`].
+    fn may_select_prepare_build_for(&self, build_stats: &GeoStatistics) -> bool {
+        match self.select_without_probe_stats(build_stats) {
+            Some(mode) => mode == ExecutionMode::PrepareBuild,
+            None => self.may_select_prepare_build(),
+        }
+    }
 }
 
 /// Select the optimal execution mode for the refinement phase of spatial join
@@ -101,6 +115,35 @@ impl ExecModeSelector {
     fn select_optimal_mode(&self, probe_stats: &GeoStatistics) -> ExecutionMode {
         self.selector.select(&self.build_stats, probe_stats)
     }
+
+    /// Whether the selector may select `PrepareBuild` for the build statistics and some probe
+    /// statistics.
+    fn may_select_prepare_build(&self) -> bool {
+        self.selector
+            .may_select_prepare_build_for(&self.build_stats)
+    }
+}
+
+/// Whether a refiner whose execution mode is `exec_mode`, or else is selected by
+/// `exec_mode_selector`, or else is `default_exec_mode`, may prepare build geometries.
+pub(crate) fn may_prepare_build(
+    exec_mode: &OnceLock<ExecutionMode>,
+    exec_mode_selector: &Option<ExecModeSelector>,
+    default_exec_mode: ExecutionMode,
+) -> bool {
+    if let Some(mode) = exec_mode.get() {
+        *mode == ExecutionMode::PrepareBuild
+    } else if let Some(selector) = exec_mode_selector {
+        match selector.optimal_mode() {
+            Some(mode) => mode == ExecutionMode::PrepareBuild,
+            None => {
+                default_exec_mode == ExecutionMode::PrepareBuild
+                    || selector.may_select_prepare_build()
+            }
+        }
+    } else {
+        default_exec_mode == ExecutionMode::PrepareBuild
+    }
 }
 
 /// Get the current execution mode or update it with the optimal mode if it is not set.
@@ -147,8 +190,111 @@ mod tests {
         }
     }
 
+    /// Selects `PrepareBuild` only for probe geometries more complex than build geometries.
+    struct ComplexProbeSelector;
+
+    impl SelectOptimalMode for ComplexProbeSelector {
+        fn select(&self, build: &GeoStatistics, probe: &GeoStatistics) -> ExecutionMode {
+            let mean = |stats: &GeoStatistics| stats.mean_points_per_geometry().unwrap_or(0.0);
+            if mean(probe) > mean(build) {
+                ExecutionMode::PrepareBuild
+            } else {
+                ExecutionMode::PrepareProbe
+            }
+        }
+
+        fn select_without_probe_stats(
+            &self,
+            _build_stats: &GeoStatistics,
+        ) -> Option<ExecutionMode> {
+            None
+        }
+
+        fn may_select_prepare_build(&self) -> bool {
+            true
+        }
+    }
+
+    /// Selects `PrepareNone` from probe statistics.
+    struct PrepareNoneSelector;
+
+    impl SelectOptimalMode for PrepareNoneSelector {
+        fn select(&self, _build: &GeoStatistics, _probe: &GeoStatistics) -> ExecutionMode {
+            ExecutionMode::PrepareNone
+        }
+
+        fn select_without_probe_stats(
+            &self,
+            _build_stats: &GeoStatistics,
+        ) -> Option<ExecutionMode> {
+            None
+        }
+
+        fn may_select_prepare_build(&self) -> bool {
+            false
+        }
+    }
+
     fn create_stats_with_geom_count(count: i64) -> GeoStatistics {
         GeoStatistics::empty().with_total_geometries(count)
+    }
+
+    // Build geometries may be prepared in the modes that `get_or_update_execution_mode` may
+    // return: the mode set, or else the mode selected, or else, until the selector selects
+    // one, the default mode and any mode that the selector may select
+    #[test]
+    fn test_may_prepare_build_follows_execution_mode() {
+        let build_stats = create_stats_with_geom_count(10).with_total_points(100);
+        let selector = |selector: Arc<dyn SelectOptimalMode>, probe_points: Option<i64>| {
+            let selector = ExecModeSelector::new(build_stats.clone(), 10, selector);
+            if let Some(points) = probe_points {
+                selector
+                    .merge_probe_stats(create_stats_with_geom_count(10).with_total_points(points));
+            }
+            Some(selector)
+        };
+        let unset = OnceLock::new();
+        let (build, probe) = (ExecutionMode::PrepareBuild, ExecutionMode::PrepareProbe);
+
+        assert!(may_prepare_build(&OnceLock::from(build), &None, probe));
+        assert!(!may_prepare_build(&OnceLock::from(probe), &None, build));
+        assert!(may_prepare_build(&unset, &None, build));
+        assert!(!may_prepare_build(&unset, &None, probe));
+
+        let complex_probe = Arc::new(ComplexProbeSelector);
+        assert!(may_prepare_build(
+            &unset,
+            &selector(complex_probe.clone(), None),
+            probe
+        ));
+        assert!(may_prepare_build(
+            &unset,
+            &selector(complex_probe.clone(), Some(1000)),
+            probe
+        ));
+        assert!(!may_prepare_build(
+            &unset,
+            &selector(complex_probe, Some(10)),
+            build
+        ));
+        assert!(may_prepare_build(
+            &unset,
+            &selector(Arc::new(PrepareNoneSelector), None),
+            build
+        ));
+        assert!(!may_prepare_build(
+            &unset,
+            &selector(Arc::new(PrepareNoneSelector), None),
+            probe
+        ));
+    }
+
+    // Without probe statistics, a selector may select PrepareBuild for some probe side
+    // whenever it may select it at all
+    #[test]
+    fn test_may_select_prepare_build_for_without_probe_stats() {
+        let build_stats = create_stats_with_geom_count(100).with_total_points(1000);
+        assert!(ComplexProbeSelector.may_select_prepare_build_for(&build_stats));
     }
 
     #[test]

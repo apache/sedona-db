@@ -32,7 +32,9 @@ use crate::{
     index::IndexQueryResult,
     refine::{
         IndexQueryResultRefiner, PreparedProbe,
-        exec_mode_selector::{ExecModeSelector, SelectOptimalMode, get_or_update_execution_mode},
+        exec_mode_selector::{
+            ExecModeSelector, SelectOptimalMode, get_or_update_execution_mode, may_prepare_build,
+        },
         prepared_size::{PreparedSize, PreparedSizeModel},
     },
     spatial_predicate::{RelationPredicate, SpatialPredicate, SpatialRelationType},
@@ -139,8 +141,14 @@ impl SelectOptimalMode for TgOptimalModeSelector {
                 match predicate.relation_type {
                     SpatialRelationType::Intersects => {
                         // Both PrepareBuild and PrepareProbe can be used for intersects predicate.
-                        // We need statistics from the probe side to select the optimal execution mode.
-                        None
+                        // Build geometries are prepared only when they are more complex than probe
+                        // geometries: if they are not prepared for probe geometries without points,
+                        // they are not prepared whatever the probe side. Otherwise, we need
+                        // statistics from the probe side to select the optimal execution mode.
+                        match self.select_intersects(build_stats, &GeoStatistics::empty()) {
+                            ExecutionMode::PrepareBuild => None,
+                            mode => Some(mode),
+                        }
                     }
                     SpatialRelationType::Contains | SpatialRelationType::Covers => {
                         // PrepareBuild is the only execution mode that works for Contains and Covers.
@@ -441,6 +449,14 @@ impl IndexQueryResultRefiner for TgRefiner {
         self.prepared_sizes.estimate(build_stats)
     }
 
+    fn may_prepare_build_geometries(&self) -> bool {
+        may_prepare_build(
+            &self.exec_mode,
+            &self.exec_mode_selector,
+            ExecutionMode::PrepareProbe,
+        )
+    }
+
     fn mem_usage(&self) -> usize {
         self.mem_usage.load(Ordering::Relaxed)
     }
@@ -575,7 +591,7 @@ mod tests {
     #[test]
     fn test_tg_refiner_intersects_predicate_needs_stats() {
         let predicate = create_relation_predicate(SpatialRelationType::Intersects);
-        let build_stats = create_geo_stats(100, 1000);
+        let build_stats = create_geo_stats(100, 8000); // 80 points per geometry (complex)
         let options = SpatialJoinOptions {
             execution_mode: ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
             ..Default::default()
@@ -588,6 +604,24 @@ mod tests {
 
         // Before probe stats, should return default mode
         assert_eq!(refiner.actual_execution_mode(), ExecutionMode::PrepareProbe);
+    }
+
+    #[test]
+    fn test_tg_refiner_intersects_simple_build_immediate_selection() {
+        let predicate = create_relation_predicate(SpatialRelationType::Intersects);
+        let build_stats = create_geo_stats(100, 1000); // 10 points per geometry (simple)
+        let options = SpatialJoinOptions {
+            execution_mode: ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
+            ..Default::default()
+        };
+
+        let refiner = TgRefiner::try_new(&predicate, options, 100, build_stats).unwrap();
+
+        // Build geometries of 32 points or fewer on average are not prepared whatever the probe
+        // side, so Intersects should immediately select PrepareProbe
+        assert_eq!(refiner.actual_execution_mode(), ExecutionMode::PrepareProbe);
+        assert!(!refiner.need_more_probe_stats());
+        assert!(refiner.prepared_geoms.is_empty());
     }
 
     #[test]
@@ -802,11 +836,10 @@ mod tests {
         assert!(refiner.prepared_geoms.is_empty());
     }
 
-    // With 10 points per build geometry, Speculative mode selects PrepareNone for Contains,
-    // PrepareProbe for Within and PrepareNone for Touches up front; for Intersects it waits
-    // for probe statistics, so build geometries may still be prepared. Contains keeps its
-    // estimate: its mode depends on the build statistics, which may change when build
-    // partitions are combined.
+    // With 10 points per build geometry, Speculative mode selects PrepareProbe for Intersects,
+    // PrepareNone for Contains, PrepareProbe for Within and PrepareNone for Touches up front.
+    // Intersects and Contains keep their estimate: their mode depends on the build statistics,
+    // which may change when build partitions are combined.
     #[rstest::rstest]
     #[case(
         SpatialRelationType::Intersects,
@@ -829,7 +862,7 @@ mod tests {
     #[case(
         SpatialRelationType::Intersects,
         ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
-        true,
+        false,
         true
     )]
     #[case(SpatialRelationType::Contains, ExecutionMode::PrepareBuild, true, true)]
@@ -935,6 +968,108 @@ mod tests {
             selector.may_select_prepare_build(),
             selects_prepare_build(&selector)
         );
+    }
+
+    // The build side collector counts the memory estimated for prepared build geometries only
+    // when `may_select_prepare_build_for` holds for the statistics of the whole build side.
+    #[rstest::rstest]
+    fn test_tg_selector_may_select_prepare_build_for_matches_selection(
+        #[values(
+            create_relation_predicate(SpatialRelationType::Intersects),
+            create_relation_predicate(SpatialRelationType::Contains),
+            create_relation_predicate(SpatialRelationType::Within),
+            create_relation_predicate(SpatialRelationType::Covers),
+            create_relation_predicate(SpatialRelationType::CoveredBy),
+            create_relation_predicate(SpatialRelationType::Touches),
+            create_relation_predicate(SpatialRelationType::Crosses),
+            create_relation_predicate(SpatialRelationType::Overlaps),
+            create_relation_predicate(SpatialRelationType::Equals),
+            create_distance_predicate()
+        )]
+        predicate: SpatialPredicate,
+    ) {
+        use crate::refine::test_util::assert_may_select_prepare_build_for_matches_selection;
+
+        let selector = TgOptimalModeSelector { predicate };
+        assert_may_select_prepare_build_for_matches_selection(&selector);
+    }
+
+    // tg prepares build geometries of more than 32 points on average for `Intersects`, and of
+    // at least 32 points for `Contains` and `Covers`.
+    #[rstest::rstest]
+    #[case(
+        SpatialRelationType::Intersects,
+        ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
+        6,
+        false
+    )]
+    #[case(
+        SpatialRelationType::Intersects,
+        ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
+        32,
+        false
+    )]
+    #[case(
+        SpatialRelationType::Intersects,
+        ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
+        33,
+        true
+    )]
+    #[case(
+        SpatialRelationType::Contains,
+        ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
+        31,
+        false
+    )]
+    #[case(
+        SpatialRelationType::Contains,
+        ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
+        51,
+        true
+    )]
+    #[case(
+        SpatialRelationType::Touches,
+        ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD),
+        80,
+        false
+    )]
+    #[case(SpatialRelationType::Intersects, ExecutionMode::PrepareBuild, 6, true)]
+    #[case(
+        SpatialRelationType::Intersects,
+        ExecutionMode::PrepareProbe,
+        80,
+        false
+    )]
+    fn test_tg_refiner_may_prepare_build_geometries_follows_build_statistics(
+        #[case] relation_type: SpatialRelationType,
+        #[case] execution_mode: ExecutionMode,
+        #[case] mean_points: i64,
+        #[case] may_prepare: bool,
+    ) {
+        let predicate = create_relation_predicate(relation_type);
+        let options = SpatialJoinOptions {
+            execution_mode,
+            ..Default::default()
+        };
+        let build_stats = create_geo_stats(100, 100 * mean_points);
+        let refiner = TgRefiner::try_new(&predicate, options, 0, build_stats).unwrap();
+        assert_eq!(refiner.may_prepare_build_geometries(), may_prepare);
+    }
+
+    #[test]
+    fn test_tg_refiner_may_prepare_build_geometries_follows_probe_selection() {
+        let predicate = create_relation_predicate(SpatialRelationType::Intersects);
+        let build_stats = create_geo_stats(100, 8000); // 80 points per geometry
+        let options = SpatialJoinOptions {
+            execution_mode: ExecutionMode::Speculative(50),
+            ..Default::default()
+        };
+        let refiner = TgRefiner::try_new(&predicate, options, 100, build_stats).unwrap();
+        assert!(refiner.may_prepare_build_geometries());
+
+        // More complex probe geometries (100 points per geometry) select PrepareProbe
+        refiner.merge_probe_stats(create_geo_stats(50, 5000));
+        assert!(!refiner.may_prepare_build_geometries());
     }
 
     #[rstest::rstest]

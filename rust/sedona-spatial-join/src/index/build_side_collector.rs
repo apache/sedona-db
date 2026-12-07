@@ -60,7 +60,14 @@ pub(crate) struct BuildPartition {
     /// The estimated memory usage of building spatial index from all the data
     /// collected in this partition. The estimated memory used by the global
     /// spatial index will be the sum of these per-partition estimation.
+    /// [`BuildSideBatchesCollector::collect`] leaves out the build geometries that
+    /// the refiner prepares, which [`BuildSideBatchesCollector::collect_all`] adds
+    /// if the refiner may prepare build geometries for the statistics of all partitions.
     pub estimated_spatial_index_memory_usage: usize,
+
+    /// The estimated memory of the build geometries of this partition once prepared
+    /// by the refiner.
+    pub estimated_prepared_build_memory_usage: usize,
 
     /// Memory reservation for tracking the maximum memory usage when collecting
     /// the build side. This reservation won't be freed even when spilling is
@@ -144,13 +151,15 @@ impl BuildSideBatchesCollector {
     /// This method grows the given memory reservation as if an in-memory spatial
     /// index will be built for all collected batches. If the reservation cannot
     /// be grown, batches are spilled to disk and the reservation is left at its
-    /// peak value.
+    /// peak value. It leaves out the build geometries that the refiner prepares,
+    /// which [`Self::collect_all`] reserves once it knows whether the refiner
+    /// prepares them.
     ///
     /// The reservation represents memory available for loading the spatial index.
     /// Across all partitions, the sum of their reservations forms a soft memory
     /// cap for subsequent spatial join operations. Reservations grown here are
     /// not released until the spatial join operator completes.
-    pub async fn collect(
+    async fn collect(
         &self,
         mut stream: SendableEvaluatedBatchStream,
         reservation: MemoryReservation,
@@ -224,15 +233,20 @@ impl BuildSideBatchesCollector {
         }
 
         let geo_statistics = analyzer.finish();
-        let extra_mem = self.join_provider.estimate_extra_memory_usage(
-            &geo_statistics,
-            &self.spatial_predicate,
-            &self.spatial_join_options,
-        );
+        // The refiner of an index holding all build partitions chooses whether to prepare
+        // build geometries from their statistics, so `collect_all` reserves their memory
+        // once those are known.
+        let (index_mem, prepared_build_mem) = self
+            .join_provider
+            .estimate_index_and_prepared_build_memory_usage(
+                &geo_statistics,
+                &self.spatial_predicate,
+                &self.spatial_join_options,
+            );
 
         // Try to grow the reservation a bit more to account for any underestimation of
         // memory usage. We proceed even when the growth fails.
-        let additional_reservation = extra_mem + (extra_mem + reservation.size()) / 5;
+        let additional_reservation = index_mem + (index_mem + reservation.size()) / 5;
         if let Err(e) = reservation.try_grow(additional_reservation) {
             log::debug!(
                 "Failed to grow reservation by {} bytes to account for spatial index building memory usage. \
@@ -271,7 +285,7 @@ impl BuildSideBatchesCollector {
             }
         };
 
-        let estimated_spatial_index_memory_usage = total_size_bytes + extra_mem;
+        let estimated_spatial_index_memory_usage = total_size_bytes + index_mem;
 
         Ok(BuildPartition {
             num_rows: total_num_rows,
@@ -279,6 +293,7 @@ impl BuildSideBatchesCollector {
             geo_statistics,
             bbox_samples: bbox_sampler.into_samples(),
             estimated_spatial_index_memory_usage,
+            estimated_prepared_build_memory_usage: prepared_build_mem,
             reservation,
             metrics,
         })
@@ -307,13 +322,15 @@ impl BuildSideBatchesCollector {
             "each build stream must have a metrics collector"
         );
 
-        if concurrent {
+        let mut partitions = if concurrent {
             self.collect_all_concurrently(streams, reservations, metrics_vec, seed)
-                .await
+                .await?
         } else {
             self.collect_all_sequentially(streams, reservations, metrics_vec, seed)
-                .await
-        }
+                .await?
+        };
+        self.reserve_prepared_build_memory(&mut partitions);
+        Ok(partitions)
     }
 
     async fn collect_all_concurrently(
@@ -406,6 +423,71 @@ impl BuildSideBatchesCollector {
         Ok(results)
     }
 
+    /// Counts the memory of the build geometries that the refiner prepares in the estimates
+    /// of `partitions`, and tries to reserve it, if the refiner may prepare build geometries
+    /// for the statistics of all partitions combined, from which the refiner of an index
+    /// holding them all chooses whether to.
+    fn reserve_prepared_build_memory(&self, partitions: &mut [BuildPartition]) {
+        if partitions
+            .iter()
+            .all(|partition| partition.estimated_prepared_build_memory_usage == 0)
+        {
+            return;
+        }
+
+        let mut build_stats = GeoStatistics::empty();
+        for partition in partitions.iter() {
+            build_stats.merge(&partition.geo_statistics);
+        }
+        if !self.join_provider.may_prepare_build_geometries(
+            &build_stats,
+            &self.spatial_predicate,
+            &self.spatial_join_options,
+        ) {
+            log::debug!(
+                "The refiner does not prepare build geometries for the statistics of the build \
+                side, so the memory estimated for them is not counted"
+            );
+            return;
+        }
+
+        // `collect` has reserved the index of every partition already, which may leave no room
+        // for the margins, so the estimate of every partition is reserved before any margin.
+        // Proceed even when the growth fails.
+        let mut reserved = Vec::with_capacity(partitions.len());
+        for partition in partitions.iter_mut() {
+            let prepared_build_mem = partition.estimated_prepared_build_memory_usage;
+            partition.estimated_spatial_index_memory_usage += prepared_build_mem;
+            let result = partition.reservation.try_grow(prepared_build_mem);
+            reserved.push(result.is_ok());
+            if let Err(e) = result {
+                log::debug!(
+                    "Failed to grow reservation by {} bytes to account for prepared build \
+                    geometries. Current reservation: {} bytes. reason: {:?}",
+                    prepared_build_mem,
+                    partition.reservation.size(),
+                    e,
+                );
+            }
+        }
+        // Then reserve a bit more, as in `collect`, for the prepared build geometries reserved
+        for (partition, reserved) in partitions.iter_mut().zip(reserved) {
+            if !reserved {
+                continue;
+            }
+            let margin = partition.estimated_prepared_build_memory_usage / 5;
+            if let Err(e) = partition.reservation.try_grow(margin) {
+                log::debug!(
+                    "Failed to grow reservation by {} bytes to account for any underestimation \
+                    of prepared build geometries. Current reservation: {} bytes. reason: {:?}",
+                    margin,
+                    partition.reservation.size(),
+                    e,
+                );
+            }
+        }
+    }
+
     fn spill_in_mem_batches(
         &self,
         in_mem_batches: &mut Vec<EvaluatedBatch>,
@@ -452,6 +534,7 @@ impl BuildSideBatchesCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::memory_plan::{PartitionMemorySummary, compute_memory_plan};
     use crate::join_provider::DefaultSpatialJoinProvider;
     use crate::{
         operand_evaluator::EvaluatedGeometryArray,
@@ -459,14 +542,18 @@ mod tests {
     };
     use arrow_array::{ArrayRef, BinaryArray, Int32Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
-    use datafusion_common::ScalarValue;
-    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
-    use datafusion_physical_expr::expressions::Literal;
+    use datafusion_execution::memory_pool::{
+        GreedyMemoryPool, MemoryConsumer, MemoryPool, UnboundedMemoryPool,
+    };
+    use datafusion_physical_expr::expressions::Column;
     use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use futures::TryStreamExt;
-    use sedona_common::SpatialJoinOptions;
+    use rstest::rstest;
+    use sedona_common::{SpatialJoinOptions, SpatialLibrary};
     use sedona_geometry::wkb_factory::wkb_point;
     use sedona_schema::datatypes::WKB_GEOMETRY;
+    use sedona_testing::create::make_wkb;
 
     fn test_schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]))
@@ -489,21 +576,105 @@ mod tests {
     }
 
     fn build_collector() -> BuildSideBatchesCollector {
+        build_collector_with(
+            SpatialRelationType::Intersects,
+            SpatialJoinOptions::default(),
+        )
+    }
+
+    fn build_collector_with(
+        relation_type: SpatialRelationType,
+        options: SpatialJoinOptions,
+    ) -> BuildSideBatchesCollector {
         let expr: Arc<dyn datafusion_physical_expr::PhysicalExpr> =
-            Arc::new(Literal::new(ScalarValue::Null));
+            Arc::new(Column::new("geom", 1));
         let predicate = SpatialPredicate::Relation(RelationPredicate::new(
             Arc::clone(&expr),
             expr,
-            SpatialRelationType::Intersects,
+            relation_type,
         ));
 
         BuildSideBatchesCollector::new(
             predicate,
-            SpatialJoinOptions::default(),
+            options,
             Arc::new(RuntimeEnv::default()),
             SpillCompression::Uncompressed,
             Arc::new(DefaultSpatialJoinProvider),
         )
+    }
+
+    fn geos_options() -> SpatialJoinOptions {
+        SpatialJoinOptions {
+            spatial_library: SpatialLibrary::Geos,
+            min_index_side_bbox_samples: 1,
+            max_index_side_bbox_samples: 4,
+            ..Default::default()
+        }
+    }
+
+    /// WKB of a polygon around (`x` 0) whose ring has `points` points, the last closing it.
+    fn polygon_wkb(x: f64, points: usize) -> Vec<u8> {
+        let vertices = points - 1;
+        let ring: Vec<String> = (0..points)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * (i % vertices) as f64 / vertices as f64;
+                format!("{} {}", x + angle.cos(), angle.sin())
+            })
+            .collect();
+        make_wkb(&format!("POLYGON (({}))", ring.join(", ")))
+    }
+
+    /// A batch of 20 polygons whose rings have `points` points.
+    fn polygon_batch(points: usize) -> Result<EvaluatedBatch> {
+        let ids: Vec<i32> = (0..20).collect();
+        let wkbs = (0..20)
+            .map(|i| Some(polygon_wkb(3.0 * i as f64, points)))
+            .collect();
+        sample_batch(&ids, wkbs)
+    }
+
+    /// A stream of `count` polygons whose rings have `points` points, in a `geom` column.
+    fn polygon_stream(count: usize, points: usize) -> Result<SendableRecordBatchStream> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            WKB_GEOMETRY.to_storage_field("geom", true)?,
+        ]));
+        let ids = Int32Array::from_iter_values(0..count as i32);
+        let wkbs: Vec<Vec<u8>> = (0..count)
+            .map(|i| polygon_wkb(3.0 * i as f64, points))
+            .collect();
+        let geoms = BinaryArray::from_iter_values(wkbs);
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(geoms)])?;
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::iter([Ok(batch)]),
+        )))
+    }
+
+    /// Collects with `collector`, reserving memory from `pool`, a build partition for each
+    /// `(count, points)` of `partitions`, of `count` polygons whose rings have `points` points.
+    async fn collect_polygons(
+        collector: &BuildSideBatchesCollector,
+        pool: &Arc<dyn MemoryPool>,
+        partitions: &[(usize, usize)],
+        concurrent: bool,
+    ) -> Result<Vec<BuildPartition>> {
+        let metrics_set = ExecutionPlanMetricsSet::new();
+        let mut streams = Vec::new();
+        let mut reservations = Vec::new();
+        let mut metrics_vec = Vec::new();
+        for (k, &(count, points)) in partitions.iter().enumerate() {
+            streams.push(polygon_stream(count, points)?);
+            reservations.push(
+                MemoryConsumer::new(format!("build-side-test[{k}]"))
+                    .with_can_spill(true)
+                    .register(pool),
+            );
+            metrics_vec.push(CollectBuildSideMetrics::new(k, &metrics_set));
+        }
+        collector
+            .collect_all(streams, reservations, metrics_vec, concurrent, 7)
+            .await
     }
 
     fn memory_reservation(limit: usize) -> (MemoryReservation, Arc<dyn MemoryPool>) {
@@ -600,6 +771,169 @@ mod tests {
         let spill_metrics = metrics.spill_metrics();
         assert!(spill_metrics.spill_file_count.value() >= 1);
         assert!(spill_metrics.spilled_rows.value() >= 1);
+        Ok(())
+    }
+
+    // The refiner chooses whether to prepare build geometries from the statistics of all build
+    // partitions, so `collect` reserves the memory of the index without them, which GEOS
+    // estimates for polygons and `Intersects`.
+    #[tokio::test]
+    async fn collect_reserves_index_memory_without_prepared_build_geometries() -> Result<()> {
+        let collector = build_collector_with(SpatialRelationType::Intersects, geos_options());
+        let (reservation, _pool) = memory_reservation(10 * 1024 * 1024);
+        let sampler = BoundingBoxSampler::try_new(1, 4, 1.0, 7)?;
+        let bbox_mem = sampler.estimate_maximum_memory_usage();
+        let stream = build_stream(vec![polygon_batch(6)?]);
+        let metrics_set = ExecutionPlanMetricsSet::new();
+        let metrics = CollectBuildSideMetrics::new(0, &metrics_set);
+
+        let partition = collector
+            .collect(stream, reservation, sampler, metrics)
+            .await?;
+
+        let (stats, predicate, options) = (
+            &partition.geo_statistics,
+            &collector.spatial_predicate,
+            &collector.spatial_join_options,
+        );
+        let (index, prepared) = collector
+            .join_provider
+            .estimate_index_and_prepared_build_memory_usage(stats, predicate, options);
+        let batches = partition.metrics.total_size_bytes.value();
+        let collected = bbox_mem + batches;
+        assert!(prepared > 0);
+        assert_eq!(partition.estimated_prepared_build_memory_usage, prepared);
+        assert_eq!(
+            partition.estimated_spatial_index_memory_usage,
+            batches + index
+        );
+        assert_eq!(
+            partition.reservation.size(),
+            collected + index + (index + collected) / 5
+        );
+        Ok(())
+    }
+
+    // The memory of prepared build geometries is counted, and reserved, only when the refiner
+    // may prepare build geometries for the statistics of all build partitions. GEOS prepares
+    // them from 50 points per geometry on average: for `Contains`, 20 polygons of 31 points
+    // in one partition and 20 of 71 in another (51 on average), or 30 of 71 and 10 of 31 (61),
+    // but not 20 of 31 in both, nor 10 of 71 and 30 of 31 (41); an empty partition does not
+    // count; for `Intersects`, not polygons of 6 points.
+    #[rstest]
+    #[case(SpatialRelationType::Contains, [(20, 31), (20, 71)], true)]
+    #[case(SpatialRelationType::Contains, [(30, 71), (10, 31)], true)]
+    #[case(SpatialRelationType::Contains, [(0, 31), (20, 71)], true)]
+    #[case(SpatialRelationType::Contains, [(20, 31), (20, 31)], false)]
+    #[case(SpatialRelationType::Contains, [(10, 71), (30, 31)], false)]
+    #[case(SpatialRelationType::Intersects, [(20, 6), (20, 6)], false)]
+    #[case(SpatialRelationType::Intersects, [(20, 71), (20, 71)], true)]
+    #[tokio::test]
+    async fn collect_all_counts_prepared_build_memory_for_the_statistics_of_all_partitions(
+        #[case] relation_type: SpatialRelationType,
+        #[case] partitions: [(usize, usize); 2],
+        #[case] counted: bool,
+        #[values(false, true)] concurrent: bool,
+    ) -> Result<()> {
+        let options = geos_options();
+        let collector = build_collector_with(relation_type, options.clone());
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100 * 1024 * 1024));
+        let bbox_mem = BoundingBoxSampler::try_new(
+            options.min_index_side_bbox_samples,
+            options.max_index_side_bbox_samples,
+            options.target_index_side_bbox_sampling_rate,
+            7,
+        )?
+        .estimate_maximum_memory_usage();
+
+        let partitions = collect_polygons(&collector, &pool, &partitions, concurrent).await?;
+
+        for partition in &partitions {
+            let (index, prepared) = collector
+                .join_provider
+                .estimate_index_and_prepared_build_memory_usage(
+                    &partition.geo_statistics,
+                    &collector.spatial_predicate,
+                    &options,
+                );
+            let batches = partition.metrics.total_size_bytes.value();
+            let collected = bbox_mem + batches;
+            let (counted_estimate, counted_reservation) = if counted {
+                (prepared, prepared + prepared / 5)
+            } else {
+                (0, 0)
+            };
+            assert_eq!(prepared > 0, partition.num_rows > 0);
+            assert_eq!(partition.estimated_prepared_build_memory_usage, prepared);
+            assert_eq!(
+                partition.estimated_spatial_index_memory_usage,
+                batches + index + counted_estimate
+            );
+            assert_eq!(
+                partition.reservation.size(),
+                collected + index + (index + collected) / 5 + counted_reservation
+            );
+        }
+        Ok(())
+    }
+
+    // `collect` reserves the index of every build partition before `collect_all` reserves
+    // their prepared build geometries, so there may be no room left for the margins that one
+    // reservation of both would have had. The prepared build geometries of every partition
+    // are reserved before any margin, and the build side still fits in one index, whatever
+    // the order and sizes of the partitions.
+    #[rstest]
+    #[tokio::test]
+    async fn collect_all_reserves_prepared_build_memory_without_margin_when_it_does_not_fit(
+        #[values([(60, 201), (2, 31)], [(2, 31), (60, 201)], [(30, 201), (30, 201)])]
+        partitions: [(usize, usize); 2],
+        #[values(false, true)] concurrent: bool,
+    ) -> Result<()> {
+        let collector = build_collector_with(SpatialRelationType::Contains, geos_options());
+
+        let unbounded: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let measured = collect_polygons(&collector, &unbounded, &partitions, concurrent).await?;
+        let prepared: Vec<usize> = measured
+            .iter()
+            .map(|p| p.estimated_prepared_build_memory_usage)
+            .collect();
+        let index_reserved: usize = std::iter::zip(&measured, &prepared)
+            .map(|(p, prepared)| p.reservation.size() - (prepared + prepared / 5))
+            .sum();
+        let limit = index_reserved + prepared[0] + prepared[1];
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let partitions = collect_polygons(&collector, &pool, &partitions, concurrent).await?;
+        let plan = compute_memory_plan(partitions.iter().map(PartitionMemorySummary::from))?;
+        assert_eq!(pool.reserved(), limit);
+        assert_eq!(plan.num_partitions, 1);
+        Ok(())
+    }
+
+    // The margin covers an underestimate of the prepared build geometries reserved, so a
+    // partition whose prepared build geometries do not fit gets no margin either.
+    #[rstest]
+    #[tokio::test]
+    async fn collect_all_reserves_no_margin_for_prepared_build_memory_it_cannot_reserve(
+        #[values(false, true)] concurrent: bool,
+    ) -> Result<()> {
+        let collector = build_collector_with(SpatialRelationType::Contains, geos_options());
+        let partitions = [(30, 201), (30, 201)];
+
+        let unbounded: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let measured = collect_polygons(&collector, &unbounded, &partitions, concurrent).await?;
+        let prepared = measured[0].estimated_prepared_build_memory_usage;
+        assert_eq!(measured[1].estimated_prepared_build_memory_usage, prepared);
+        let index_reserved: usize = measured
+            .iter()
+            .map(|p| p.reservation.size() - (prepared + prepared / 5))
+            .sum();
+        // Room for the prepared build geometries of one partition and both margins
+        let limit = index_reserved + prepared + 2 * (prepared / 5);
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let _partitions = collect_polygons(&collector, &pool, &partitions, concurrent).await?;
+        assert_eq!(pool.reserved(), index_reserved + prepared + prepared / 5);
         Ok(())
     }
 
