@@ -48,8 +48,8 @@ TEST(MemoryManagerTest, ConcurrentPoolGrowthDoesNotDoubleCount) {
   };
   auto get_used = [&]() { return used; };
 
-  size_t avail = detail::compute_available_pool_device_memory(get_pool_size, get_device_mem,
-                                                              get_used);
+  size_t avail = detail::compute_available_pool_device_memory(get_pool_size,
+                                                              get_device_mem, get_used);
   const size_t expected_reserve = static_cast<size_t>(total * 0.05);
   EXPECT_EQ(avail, 20 * kGiB - expected_reserve);
 }
@@ -88,8 +88,7 @@ TEST(MemoryManagerTest, BusyGpuSafetyBufferDoesNotZeroOutUsableMemory) {
   const size_t free_cuda = 1 * kGiB;  // total avail = 1 GiB + 1 GiB = 2 GiB
 
   size_t avail = detail::compute_available_pool_device_memory(
-      [&]() { return pool_size; },
-      [&]() { return std::make_pair(free_cuda, total); },
+      [&]() { return pool_size; }, [&]() { return std::make_pair(free_cuda, total); },
       [&]() { return used; });
   EXPECT_EQ(avail, 1 * kGiB);
 }
@@ -97,8 +96,7 @@ TEST(MemoryManagerTest, BusyGpuSafetyBufferDoesNotZeroOutUsableMemory) {
 TEST(MemoryManagerTest, ZeroFreeMemoryReturnsZero) {
   const size_t total = 48 * kGiB;
   size_t avail = detail::compute_available_pool_device_memory(
-      [&]() { return 48 * kGiB; },
-      [&]() { return std::make_pair(size_t{0}, total); },
+      [&]() { return 48 * kGiB; }, [&]() { return std::make_pair(size_t{0}, total); },
       [&]() { return 48 * kGiB; });
   EXPECT_EQ(avail, 0u);
 }
