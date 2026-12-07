@@ -317,6 +317,127 @@ impl WraparoundInterval {
             (self.inner, Interval::empty())
         }
     }
+
+    /// Compute the smallest interval that is the union of self and value within finite bounds
+    ///
+    /// This is like [IntervalTrait::merge_value], except that `bounds` (e.g., `(-180, 180)`)
+    /// says where the values wrap around, so the result can be the narrowest interval
+    /// containing both, whether or not it wraps around. For example, merging `179` into
+    /// `(-179, -179)` gives the wraparound interval `(179, -179)` rather than `(-179, 179)`.
+    /// See [WraparoundInterval::merge_interval_within] for details.
+    pub fn merge_value_within(&self, value: f64, bounds: &Interval) -> Self {
+        if value.is_nan() {
+            return *self;
+        }
+
+        self.merge_interval_within(&Self::new(value, value), bounds)
+    }
+
+    /// Compute the smallest interval that is the union of self and other within finite bounds
+    ///
+    /// This is like [IntervalTrait::merge_interval], except that `bounds` (e.g., `(-180, 180)`)
+    /// says where the values wrap around. Within the bounds, the width of every interval is
+    /// known (`hi - lo` for a non-wraparound interval and `bounds.width() - (lo - hi)` for a
+    /// wraparound interval), so the result is the narrowest interval that contains both,
+    /// whether or not it wraps around. When a wraparound and a non-wraparound result are
+    /// equally narrow, the non-wraparound one is chosen. If self and other together cover
+    /// all of the bounds, the result is `bounds`.
+    ///
+    /// The bounds' endpoints are treated as the same point, so a value equal to
+    /// `bounds.hi()` is also adjacent to `bounds.lo()`.
+    ///
+    /// Widths are compared as computed, so with non-integer bounds, rounding may decide
+    /// between two results whose widths are mathematically equal.
+    ///
+    /// If `bounds` doesn't have a finite, positive width, or either interval is full or has
+    /// an endpoint outside `bounds` (including NaN), this returns the same result as
+    /// [IntervalTrait::merge_interval].
+    pub fn merge_interval_within(&self, other: &Self, bounds: &Interval) -> Self {
+        if self.is_empty() {
+            return *other;
+        }
+
+        if other.is_empty() {
+            return *self;
+        }
+
+        let domain = bounds.width();
+        let within = |interval: &Self| {
+            bounds.intersects_value(interval.inner.lo) && bounds.intersects_value(interval.inner.hi)
+        };
+        if !(domain.is_finite() && domain > 0.0) || !within(self) || !within(other) {
+            return self.merge_interval(other);
+        }
+
+        // The width of the interval from lo to hi, going up from lo and wrapping around
+        // from bounds.hi() to bounds.lo() if hi < lo.
+        let width = |lo: f64, hi: f64| {
+            if lo <= hi {
+                hi - lo
+            } else {
+                domain - (lo - hi)
+            }
+        };
+
+        // Whether the interval from lo to hi is the whole of the bounds
+        let is_bounds = |lo: f64, hi: f64| lo == bounds.lo && hi == bounds.hi;
+        // The bounds' endpoints are the same point
+        let normalize = |value: f64| if value == bounds.hi { bounds.lo } else { value };
+        // Orders values by how far they are, going up, from start (wrapping around)
+        let position = |start: f64, value: f64| (normalize(value) < start, normalize(value));
+        // Whether the interval from lo to hi contains interval. This only compares
+        // endpoints, so rounding can't reject the interval that contains both.
+        let contains = |lo: f64, hi: f64, interval: &Self| {
+            if is_bounds(lo, hi) {
+                return true;
+            }
+
+            if is_bounds(interval.inner.lo, interval.inner.hi) {
+                return false;
+            }
+
+            let start = normalize(lo);
+            let inner_lo = position(start, interval.inner.lo);
+            let inner_hi = position(start, interval.inner.hi);
+            inner_lo <= inner_hi && inner_hi <= position(start, hi)
+        };
+
+        // The smallest interval containing both is one of these, or all of the bounds if
+        // neither contains both.
+        let candidates = [
+            (self.inner.lo, self.inner.hi),
+            (other.inner.lo, other.inner.hi),
+            (self.inner.lo, other.inner.hi),
+            (other.inner.lo, self.inner.hi),
+        ];
+
+        let mut best: Option<(f64, f64)> = None;
+        for (lo, hi) in candidates {
+            if !contains(lo, hi, self) || !contains(lo, hi, other) {
+                continue;
+            }
+
+            best = match best {
+                None => Some((lo, hi)),
+                Some((best_lo, best_hi)) => {
+                    let (candidate_width, best_width) = (width(lo, hi), width(best_lo, best_hi));
+                    // On a tie, prefer the non-wraparound interval
+                    if candidate_width < best_width
+                        || (candidate_width == best_width && lo <= hi && best_lo > best_hi)
+                    {
+                        Some((lo, hi))
+                    } else {
+                        Some((best_lo, best_hi))
+                    }
+                }
+            };
+        }
+
+        match best {
+            Some((lo, hi)) => Self::new(lo, hi),
+            None => Self::new(bounds.lo, bounds.hi),
+        }
+    }
 }
 
 impl From<(f64, f64)> for WraparoundInterval {
@@ -1324,6 +1445,287 @@ mod test {
 
         // Expanding by 5 should make excluded region disappear: (5+5, 15-5) = (10, 10)
         assert_eq!(wraparound2.expand_by(5.0), WraparoundInterval::full());
+    }
+
+    #[test]
+    fn wraparound_interval_merge_value_within() {
+        let bounds = Interval::new(-180.0, 180.0);
+
+        // Merging successive values across the antimeridian should wrap around
+        let merged = WraparoundInterval::empty()
+            .merge_value_within(-179.0, &bounds)
+            .merge_value_within(179.0, &bounds);
+        assert_eq!(merged, WraparoundInterval::new(179.0, -179.0));
+        // ...where merge_value() doesn't
+        assert_eq!(
+            WraparoundInterval::empty()
+                .merge_value(-179.0)
+                .merge_value(179.0),
+            WraparoundInterval::new(-179.0, 179.0)
+        );
+
+        // Further values move the nearer endpoint
+        assert_eq!(
+            merged.merge_value_within(170.0, &bounds),
+            WraparoundInterval::new(170.0, -179.0)
+        );
+        assert_eq!(
+            merged.merge_value_within(-170.0, &bounds),
+            WraparoundInterval::new(179.0, -170.0)
+        );
+
+        // A value inside the interval doesn't change it
+        assert_eq!(merged.merge_value_within(180.0, &bounds), merged);
+        assert_eq!(merged.merge_value_within(-180.0, &bounds), merged);
+
+        // Values that don't need to wrap around give the same result as merge_value()
+        let finite = WraparoundInterval::new(10.0, 20.0);
+        assert_eq!(
+            finite.merge_value_within(30.0, &bounds),
+            WraparoundInterval::new(10.0, 30.0)
+        );
+        assert_eq!(
+            finite.merge_value_within(0.0, &bounds),
+            WraparoundInterval::new(0.0, 20.0)
+        );
+
+        // A value closer to the other side wraps around
+        assert_eq!(
+            finite.merge_value_within(-170.0, &bounds),
+            WraparoundInterval::new(10.0, -170.0)
+        );
+
+        // Ties prefer the non-wraparound interval
+        assert_eq!(
+            WraparoundInterval::new(0.0, 0.0).merge_value_within(180.0, &bounds),
+            WraparoundInterval::new(0.0, 180.0)
+        );
+        assert_eq!(
+            WraparoundInterval::new(0.0, 0.0).merge_value_within(-180.0, &bounds),
+            WraparoundInterval::new(-180.0, 0.0)
+        );
+
+        // NaN is ignored
+        assert_eq!(merged.merge_value_within(f64::NAN, &bounds), merged);
+        assert_eq!(
+            WraparoundInterval::empty().merge_value_within(f64::NAN, &bounds),
+            WraparoundInterval::empty()
+        );
+    }
+
+    #[test]
+    fn wraparound_interval_merge_interval_within() {
+        let bounds = Interval::new(-180.0, 180.0);
+        let east = WraparoundInterval::new(170.0, 175.0);
+        let west = WraparoundInterval::new(-175.0, -170.0);
+
+        // Empty intervals
+        assert_eq!(
+            WraparoundInterval::empty().merge_interval_within(&east, &bounds),
+            east
+        );
+        assert_eq!(
+            east.merge_interval_within(&WraparoundInterval::empty(), &bounds),
+            east
+        );
+
+        // Two intervals on either side of the antimeridian
+        assert_eq!(
+            east.merge_interval_within(&west, &bounds),
+            WraparoundInterval::new(170.0, -170.0)
+        );
+        assert_eq!(
+            west.merge_interval_within(&east, &bounds),
+            WraparoundInterval::new(170.0, -170.0)
+        );
+        // ...where merge_interval() doesn't wrap around
+        assert_eq!(
+            east.merge_interval(&west),
+            WraparoundInterval::new(-175.0, 175.0)
+        );
+
+        // Non-integer coordinates
+        assert_eq!(
+            WraparoundInterval::new(170.1, 175.3)
+                .merge_interval_within(&WraparoundInterval::new(-175.7, -170.2), &bounds),
+            WraparoundInterval::new(170.1, -170.2)
+        );
+        assert_eq!(
+            WraparoundInterval::new(-0.3, 0.7)
+                .merge_interval_within(&WraparoundInterval::new(179.9, -179.9), &bounds),
+            WraparoundInterval::new(-0.3, -179.9)
+        );
+
+        // Two intervals that are closer without wrapping around
+        let a = WraparoundInterval::new(-10.0, 0.0);
+        let b = WraparoundInterval::new(10.0, 20.0);
+        assert_eq!(
+            a.merge_interval_within(&b, &bounds),
+            WraparoundInterval::new(-10.0, 20.0)
+        );
+
+        // An interval that contains the other
+        let wraparound = WraparoundInterval::new(160.0, -160.0);
+        assert_eq!(wraparound.merge_interval_within(&east, &bounds), wraparound);
+        assert_eq!(east.merge_interval_within(&wraparound, &bounds), wraparound);
+        assert_eq!(
+            WraparoundInterval::new(-180.0, 10.0)
+                .merge_interval_within(&WraparoundInterval::new(180.0, 180.0), &bounds),
+            WraparoundInterval::new(-180.0, 10.0)
+        );
+
+        // A wraparound interval and an interval that extends it
+        assert_eq!(
+            wraparound.merge_interval_within(&WraparoundInterval::new(-165.0, -150.0), &bounds),
+            WraparoundInterval::new(160.0, -150.0)
+        );
+        assert_eq!(
+            wraparound.merge_interval_within(&WraparoundInterval::new(150.0, 165.0), &bounds),
+            WraparoundInterval::new(150.0, -160.0)
+        );
+
+        // Two wraparound intervals
+        assert_eq!(
+            wraparound.merge_interval_within(&WraparoundInterval::new(170.0, -150.0), &bounds),
+            WraparoundInterval::new(160.0, -150.0)
+        );
+
+        // Intervals that together cover the bounds
+        assert_eq!(
+            WraparoundInterval::new(0.0, 10.0)
+                .merge_interval_within(&WraparoundInterval::new(10.0, 0.0), &bounds),
+            WraparoundInterval::new(-180.0, 180.0)
+        );
+        assert_eq!(
+            WraparoundInterval::new(-180.0, 0.0)
+                .merge_interval_within(&WraparoundInterval::new(0.0, 180.0), &bounds),
+            WraparoundInterval::new(-180.0, 180.0)
+        );
+        assert_eq!(
+            WraparoundInterval::new(-180.0, 180.0).merge_interval_within(&wraparound, &bounds),
+            WraparoundInterval::new(-180.0, 180.0)
+        );
+
+        // Ties prefer the non-wraparound interval
+        assert_eq!(
+            WraparoundInterval::new(-90.0, -90.0)
+                .merge_interval_within(&WraparoundInterval::new(90.0, 90.0), &bounds),
+            WraparoundInterval::new(-90.0, 90.0)
+        );
+    }
+
+    #[test]
+    fn wraparound_interval_merge_within_falls_back() {
+        let bounds = Interval::new(-180.0, 180.0);
+        let east = WraparoundInterval::new(170.0, 175.0);
+        let west = WraparoundInterval::new(-175.0, -170.0);
+
+        // Full intervals and intervals outside the bounds merge as merge_interval() does
+        for other in [
+            WraparoundInterval::full(),
+            WraparoundInterval::new(170.0, 190.0),
+            WraparoundInterval::new(-190.0, -170.0),
+        ] {
+            assert_eq!(
+                east.merge_interval_within(&other, &bounds),
+                east.merge_interval(&other)
+            );
+            assert_eq!(
+                other.merge_interval_within(&east, &bounds),
+                other.merge_interval(&east)
+            );
+        }
+        assert_eq!(
+            east.merge_value_within(190.0, &bounds),
+            east.merge_value(190.0)
+        );
+
+        // Bounds that aren't finite with lo < hi merge as merge_interval() does
+        for bad_bounds in [
+            Interval::empty(),
+            Interval::full(),
+            Interval::new(0.0, 0.0),
+            Interval::new(180.0, -180.0),
+            Interval::new(f64::NAN, 180.0),
+            Interval::new(-f64::MAX, f64::MAX),
+        ] {
+            assert_eq!(
+                east.merge_interval_within(&west, &bad_bounds),
+                east.merge_interval(&west)
+            );
+        }
+    }
+
+    /// Check merge_interval_within() against a brute force search over every interval with
+    /// endpoints in grid, which must include -180 and 180. The smallest interval containing
+    /// two intervals has its endpoints on the grid if theirs are, so the search finds it.
+    fn check_merge_within_is_smallest_cover(grid: &[f64]) {
+        let bounds = Interval::new(-180.0, 180.0);
+        let width = |interval: &WraparoundInterval| {
+            if interval.is_wraparound() {
+                360.0 - (interval.lo() - interval.hi())
+            } else {
+                interval.hi() - interval.lo()
+            }
+        };
+
+        // Which of these values (the grid points and the midpoints between them) an
+        // interval contains, as a bit mask, treating -180 and 180 as the same point.
+        let mut samples = grid[..grid.len() - 1].to_vec();
+        samples.extend(grid.windows(2).map(|pair| (pair[0] + pair[1]) / 2.0));
+        assert!(samples.len() <= 64);
+        let covered = |interval: &WraparoundInterval| -> u64 {
+            samples
+                .iter()
+                .enumerate()
+                .filter(|(_, value)| {
+                    interval.intersects_value(**value)
+                        || (**value == -180.0 && interval.intersects_value(180.0))
+                })
+                .fold(0, |mask, (i, _)| mask | (1 << i))
+        };
+
+        let mut intervals = Vec::new();
+        for lo in grid {
+            for hi in grid {
+                let interval = WraparoundInterval::new(*lo, *hi);
+                intervals.push((interval, covered(&interval), width(&interval)));
+            }
+        }
+
+        for (a, a_covered, _) in &intervals {
+            for (b, b_covered, _) in &intervals {
+                let needed = a_covered | b_covered;
+                let merged = a.merge_interval_within(b, &bounds);
+                assert_eq!(
+                    covered(&merged) & needed,
+                    needed,
+                    "{a:?} merged with {b:?} gave {merged:?}, which doesn't contain both"
+                );
+
+                let smallest = intervals
+                    .iter()
+                    .filter(|(_, candidate_covered, _)| candidate_covered & needed == needed)
+                    .map(|(_, _, candidate_width)| *candidate_width)
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    (width(&merged) - smallest).abs() < 1e-9,
+                    "{a:?} merged with {b:?} gave {merged:?}, but the smallest width is {smallest}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wraparound_interval_merge_within_is_smallest_cover() {
+        let grid: Vec<f64> = (-6..=6).map(|i| i as f64 * 30.0).collect();
+        check_merge_within_is_smallest_cover(&grid);
+
+        // Non-integer coordinates, where widths and offsets are rounded
+        check_merge_within_is_smallest_cover(&[
+            -180.0, -179.9, -170.2, -100.7, -45.25, -0.3, 0.1, 33.3, 89.9, 120.7, 170.1, 179.9,
+            180.0,
+        ]);
     }
 
     #[test]
