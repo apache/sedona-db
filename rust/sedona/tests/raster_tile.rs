@@ -720,6 +720,7 @@ async fn nd_retiling_and_padding_use_composed_cached_views() {
     );
 }
 
+#[cfg(feature = "gdal")]
 #[tokio::test]
 async fn gdal_default_cache_preserves_lazy_tile_descriptions_and_values() {
     use datafusion_common::cast::as_struct_array;
