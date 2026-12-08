@@ -123,7 +123,13 @@ jobs:
         run: |
           # Keep this export in sync with the export in dev/release/verify-release-candidate.sh
           export MATURIN_PEP517_ARGS="--features s2geography"
-          pip install -e "python/sedonadb/[test]" -vv
+          pip install "python/sedonadb/[test]" -vv
+
+      - name: Check installed sedonadb types
+        run: |
+          python -m pip install mypy
+          cd "$RUNNER_TEMP"
+          python -m mypy --strict --warn-unused-ignores "$GITHUB_WORKSPACE/python/sedonadb/tests/typing_examples.py"
 
       - name: Install sedonadb-zarr
         run: |
@@ -154,7 +160,7 @@ jobs:
       - name: Run doctests (sedonadb)
         run: |
           cd python/sedonadb
-          python -m pytest --doctest-modules python/
+          python -m pytest --doctest-modules --pyargs sedonadb
 
       - name: Run tests (sedonadb-expr)
         run: |

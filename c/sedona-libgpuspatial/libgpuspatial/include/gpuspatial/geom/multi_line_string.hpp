@@ -24,6 +24,7 @@ template <typename POINT_T, typename INDEX_T>
 class MultiLineString {
  public:
   using point_t = POINT_T;
+  using scalar_t = typename point_t::scalar_t;
   using box_t = Box<Point<float, point_t::n_dim>>;
 
   MultiLineString() = default;
@@ -54,6 +55,51 @@ class MultiLineString {
   }
   DEV_HOST_INLINE const box_t& get_mbr() const { return mbr_; }
 
+  DEV_HOST_INLINE scalar_t distance_sq(const MultiLineString& other) const {
+    if (empty() || other.empty()) {
+      return std::numeric_limits<scalar_t>::infinity();
+    }
+    scalar_t best = std::numeric_limits<scalar_t>::infinity();
+    for (size_t i = 0; i < num_line_strings(); ++i) {
+      auto ls1 = get_line_string(i);
+      if (ls1.empty()) continue;
+      for (size_t j = 0; j < other.num_line_strings(); ++j) {
+        auto ls2 = other.get_line_string(j);
+        if (ls2.empty()) continue;
+        scalar_t d_sq = ls1.distance_sq(ls2);
+        if (d_sq < best) {
+          best = d_sq;
+          if (best == scalar_t{0}) return scalar_t{0};
+        }
+      }
+    }
+    return best;
+  }
+
+  template <typename OTHER_T>
+  DEV_HOST_INLINE scalar_t distance_sq(const OTHER_T& other) const {
+    if (empty() || other.empty()) {
+      return std::numeric_limits<scalar_t>::infinity();
+    }
+    scalar_t best = std::numeric_limits<scalar_t>::infinity();
+    for (size_t i = 0; i < num_line_strings(); ++i) {
+      auto ls = get_line_string(i);
+      if (ls.empty()) continue;
+      scalar_t d_sq = ls.distance_sq(other);
+      if (d_sq < best) {
+        best = d_sq;
+        if (best == scalar_t{0}) return scalar_t{0};
+      }
+    }
+    return best;
+  }
+
+  template <typename OTHER_T>
+  DEV_HOST_INLINE scalar_t distance(const OTHER_T& other) const {
+    scalar_t d_sq = distance_sq(other);
+    return std::isinf(d_sq) ? d_sq : std::sqrt(d_sq);
+  }
+
  private:
   ArrayView<INDEX_T> prefix_sum_part_;
   ArrayView<point_t> vertices_;
@@ -64,6 +110,7 @@ template <typename POINT_T, typename INDEX_T>
 class MultiLineStringArrayView {
  public:
   using point_t = POINT_T;
+  using scalar_t = typename point_t::scalar_t;
   using box_t = Box<Point<float, point_t::n_dim>>;
   using geometry_t = MultiLineString<POINT_T, INDEX_T>;
 

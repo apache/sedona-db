@@ -164,9 +164,8 @@ TEST_F(CWrapperTest, InitializeJoiner) {
   auto point_path = TestUtils::GetTestDataPath("synthetic_pip/points.parquet");
 
   // ReadParquet loads the file into batches (std::vector<std::shared_ptr<arrow::Array>>)
-  // Assuming batch_size=1000 or similar default inside ReadParquet
-  auto poly_arrays = gpuspatial::ReadParquet(poly_path);
-  auto point_arrays = gpuspatial::ReadParquet(point_path);
+  auto poly_arrays = gpuspatial::ReadParquet(poly_path, "geometry");
+  auto point_arrays = gpuspatial::ReadParquet(point_path, "geometry");
 
   // 2. Setup GEOS C++ Objects
   auto factory = geos::geom::GeometryFactory::create();

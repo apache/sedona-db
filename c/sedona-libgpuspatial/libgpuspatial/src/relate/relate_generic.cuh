@@ -30,7 +30,6 @@
 #include <thrust/remove.h>
 #include <thrust/tuple.h>
 #include <cuda/std/iterator>
-#include <type_traits>
 
 namespace gpuspatial {
 namespace detail {
@@ -47,18 +46,6 @@ void EvaluateGeneric(const rmm::cuda_stream_view& stream,
   GPUSPATIAL_LOG_INFO(
       "Refine with generic kernel, geom1 %zu, geom2 %zu, predicate %s, result size %zu",
       geom_array1.size(), geom_array2.size(), PredicateToString(predicate), ids_size);
-  if ((std::is_same_v<GEOM1_ARRAY_VIEW_T, PolygonArrayView<POINT_T, INDEX_T>> &&
-       std::is_same_v<GEOM2_ARRAY_VIEW_T, PolygonArrayView<POINT_T, INDEX_T>>) ||
-      (std::is_same_v<GEOM1_ARRAY_VIEW_T, PolygonArrayView<POINT_T, INDEX_T>> &&
-       std::is_same_v<GEOM2_ARRAY_VIEW_T, MultiPolygonArrayView<POINT_T, INDEX_T>>) ||
-      (std::is_same_v<GEOM1_ARRAY_VIEW_T, MultiPolygonArrayView<POINT_T, INDEX_T>> &&
-       std::is_same_v<GEOM2_ARRAY_VIEW_T, PolygonArrayView<POINT_T, INDEX_T>>) ||
-      (std::is_same_v<GEOM1_ARRAY_VIEW_T, MultiPolygonArrayView<POINT_T, INDEX_T>> &&
-       std::is_same_v<GEOM2_ARRAY_VIEW_T, MultiPolygonArrayView<POINT_T, INDEX_T>>)) {
-    GPUSPATIAL_LOG_WARN(
-        "Evaluate Polygon-Polygon relate with the GPU, which is not well-tested and the "
-        "performance may be poor.");
-  }
   auto zip_begin =
       thrust::make_zip_iterator(thrust::make_tuple(ids1.begin(), ids2.begin()));
   auto zip_end = thrust::make_zip_iterator(thrust::make_tuple(ids1.end(), ids2.end()));

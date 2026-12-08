@@ -219,6 +219,32 @@ class Point {
     return result;
   }
 
+  template <typename OTHER_SCALAR_T>
+  DEV_HOST_INLINE auto distance_sq(const Point<OTHER_SCALAR_T, N_DIM>& other) const {
+    using result_t = std::common_type_t<scalar_t, OTHER_SCALAR_T>;
+    if (empty() || other.empty()) {
+      return std::numeric_limits<result_t>::infinity();
+    }
+    result_t sum = result_t{0};
+    for (int dim = 0; dim < N_DIM; dim++) {
+      result_t d = static_cast<result_t>(get_coordinate(dim)) -
+                   static_cast<result_t>(other.get_coordinate(dim));
+      sum += d * d;
+    }
+    return sum;
+  }
+
+  template <typename OTHER_T>
+  DEV_HOST_INLINE auto distance_sq(const OTHER_T& other) const {
+    return other.distance_sq(*this);
+  }
+
+  template <typename OTHER_T>
+  DEV_HOST_INLINE auto distance(const OTHER_T& other) const {
+    auto d_sq = distance_sq(other);
+    return std::isinf(d_sq) ? d_sq : std::sqrt(d_sq);
+  }
+
  private:
   vec_t data_;
 };
