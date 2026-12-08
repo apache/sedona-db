@@ -17,6 +17,8 @@
 
 //! Require explicit semantics for geometry comparisons and equality keys.
 
+use std::borrow::Cow;
+
 use arrow_schema::{DataType, Field};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -45,18 +47,24 @@ impl AnalyzerRule for RejectGeometryComparisons {
 fn validate_node(plan: &LogicalPlan) -> Result<()> {
     // Expressions refer to input fields, including both sides of semi/anti
     // joins even though only one side appears in their output schema.
-    let mut schema = DFSchema::empty();
-    for input in plan.inputs() {
-        schema.merge(input.schema());
-    }
-    if let LogicalPlan::TableScan(scan) = plan {
-        schema = DFSchema::try_from_qualified_schema(
-            scan.table_name.clone(),
-            scan.source.schema().as_ref(),
-        )?;
-    } else if plan.inputs().is_empty() {
-        schema = plan.schema().as_ref().clone();
-    }
+    let schema = match plan.inputs().as_slice() {
+        [] => match plan {
+            LogicalPlan::TableScan(scan) if scan.filters.is_empty() => return Ok(()),
+            LogicalPlan::TableScan(scan) => Cow::Owned(DFSchema::try_from_qualified_schema(
+                scan.table_name.clone(),
+                scan.source.schema().as_ref(),
+            )?),
+            _ => Cow::Borrowed(plan.schema().as_ref()),
+        },
+        [input] => Cow::Borrowed(input.schema().as_ref()),
+        inputs => {
+            let mut schema = DFSchema::empty();
+            for input in inputs {
+                schema.merge(input.schema());
+            }
+            Cow::Owned(schema)
+        }
+    };
 
     match plan {
         LogicalPlan::Distinct(Distinct::All(input)) => {
