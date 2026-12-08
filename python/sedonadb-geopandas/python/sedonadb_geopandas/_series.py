@@ -3578,6 +3578,31 @@ class GeoSeries(Series):
 
     # -- binary operations -----------------------------------------------
 
+    def _compare(self, other, op):
+        from sedonadb.expr import Literal
+
+        if op not in (operator.eq, operator.ne):
+            return super()._compare(other, op)
+
+        rhs = _operand(self._df, other)
+        if not isinstance(rhs, Expr):
+            rhs = self._df._ctx.lit(rhs)
+        schema = self._df.select(rhs.alias("x")).schema
+        if schema.geometry_column_indices:
+            left, right = self._expr.geo.as_binary(), rhs.geo.as_binary()
+            # GeoPandas compares geometries structurally and two missing
+            # geometries compare equal.
+            equal = (left == right).funcs.coalesce(left.is_null() & right.is_null())
+        elif other is None or (
+            isinstance(other, (Literal, pa.Scalar))
+            and pa.types.is_null(pa.schema(schema).field("x").type)
+        ):
+            equal = self._expr.is_null()
+        else:
+            # A geometry never compares equal to a value of another kind.
+            equal = self._expr.is_null() & lit(False)
+        return Series(self._df, equal if op is operator.eq else ~equal, self._name)
+
     def _other(self, other):
         """The right-hand side of a binary geometry operation, as an expression.
 

@@ -19,6 +19,7 @@ astype(), isna(), isin(), where(), replace(), round() and abs(), against
 pandas and GeoPandas."""
 
 import math
+import operator
 
 import geopandas as gpd
 import numpy as np
@@ -26,6 +27,7 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 import shapely
+from sedonadb.expr import lit
 from shapely.geometry import Point
 
 import sedonadb_geopandas as sgpd
@@ -283,6 +285,35 @@ def test_isin_of_geometries_matches_geopandas():
         ours = _ours()[columns].isin(values)
         expected = _geopandas()[columns].isin(values)
         assert _rows(ours) == _rows(expected)
+
+
+@pytest.mark.parametrize("op", [operator.eq, operator.ne])
+@pytest.mark.parametrize("crs", [None, "EPSG:4326"])
+def test_geometry_equality_masks_match_geopandas(op, crs):
+    line = shapely.LineString([(0, 0), (1, 1)])
+    reverse = shapely.reverse(line)
+    expected = gpd.GeoDataFrame(
+        {
+            "id": range(5),
+            "other": gpd.GeoSeries([line, line, None, Point(), None], crs=crs),
+        },
+        geometry=gpd.GeoSeries([line, reverse, Point(), Point(), None], crs=crs),
+    )
+    ours = sgpd.from_geopandas(expected)
+    for rhs, expected_rhs in [
+        (line, line),
+        (lit(line), line),
+        (Point(), Point()),
+        (None, None),
+        (lit(None), None),
+        (pd.NA, pd.NA),
+        (line.wkb, line.wkb),
+        (ours["other"], expected["other"]),
+    ]:
+        mask = op(ours.geometry, rhs)
+        expected_mask = op(expected.geometry, expected_rhs)
+        assert _values(mask) == _values(expected_mask)
+        assert _rows(ours[mask]) == _rows(expected[expected_mask])
 
 
 @pytest.mark.parametrize("crs", [None, "EPSG:4326"])
