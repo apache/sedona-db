@@ -356,6 +356,19 @@ impl SedonaType {
         }
     }
 
+    /// Return this type with its CRS replaced by `crs`
+    ///
+    /// A geometry or geography keeps its storage and edges. Types that carry
+    /// no CRS are returned unchanged.
+    pub fn with_crs(&self, crs: Crs) -> SedonaType {
+        match self {
+            SedonaType::Wkb(edges, _) => SedonaType::Wkb(*edges, crs),
+            SedonaType::WkbLarge(edges, _) => SedonaType::WkbLarge(*edges, crs),
+            SedonaType::WkbView(edges, _) => SedonaType::WkbView(*edges, crs),
+            _ => self.clone(),
+        }
+    }
+
     /// Return true if this is an item-level CRS wrapper type.
     ///
     /// The `crs` field must be [`DataType::Utf8View`], which is what
@@ -707,6 +720,22 @@ mod tests {
 
         let non_geo = SedonaType::Arrow(DataType::Int32);
         assert_eq!(non_geo.crs(), &Crs::None);
+
+        let utm = deserialize_crs("EPSG:32721").unwrap();
+        assert_eq!(
+            geometry.with_crs(utm.clone()),
+            SedonaType::Wkb(Edges::Planar, utm.clone())
+        );
+        assert_eq!(
+            SedonaType::WkbLarge(Edges::Spherical, Crs::None).with_crs(utm.clone()),
+            SedonaType::WkbLarge(Edges::Spherical, utm.clone())
+        );
+        assert_eq!(
+            SedonaType::WkbView(Edges::Planar, utm.clone()).with_crs(Crs::None),
+            SedonaType::WkbView(Edges::Planar, Crs::None)
+        );
+        assert_eq!(non_geo.with_crs(utm.clone()), non_geo);
+        assert_eq!(SedonaType::Raster.with_crs(utm), SedonaType::Raster);
 
         let item_crs = SedonaType::new_item_crs(&WKB_GEOMETRY).unwrap();
         assert!(item_crs.is_item_crs());
