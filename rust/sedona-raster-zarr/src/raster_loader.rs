@@ -613,19 +613,17 @@ impl HandleCache {
     /// Open the array and cache its handle, counted as a miss.
     async fn open(&self, store_uri: &str, array_path: &str) -> Result<SharedArray, ArrowError> {
         let storage = open_storage_from_uri(store_uri, self.store(store_uri)?)?;
-        let array = Array::async_open(storage.clone(), array_path)
-            .await
-            .map_err(|e| {
-                ArrowError::ExternalError(Box::new(sedona_internal_datafusion_err!(
-                    "failed to open Zarr array {array_path} in {store_uri}: {e}"
-                )))
-            })?;
-        self.array_misses.fetch_add(1, Ordering::Relaxed);
         let storage: AsyncReadableStorage = Arc::new(BudgetedStorage {
             inner: storage,
             budget: self.budget.clone(),
         });
-        let array: SharedArray = Arc::new(OpenedArray::new(array.with_storage(storage)));
+        let array = Array::async_open(storage, array_path).await.map_err(|e| {
+            ArrowError::ExternalError(Box::new(sedona_internal_datafusion_err!(
+                "failed to open Zarr array {array_path} in {store_uri}: {e}"
+            )))
+        })?;
+        self.array_misses.fetch_add(1, Ordering::Relaxed);
+        let array: SharedArray = Arc::new(OpenedArray::new(array));
         lock(&self.arrays).put(
             (store_uri.to_string(), array_path.to_string()),
             ArrayHandle {
@@ -826,7 +824,7 @@ impl AsyncRasterLoader for ZarrLoader {
                     req.view.clone(),
                 ),
                 (Some(indices), Some((local_start, shape))) => {
-                    let start = offset_chunk_subset(indices, &chunk_shape, &local_start)?;
+                    let start = offset_chunk_subset(array, indices, &local_start)?;
                     if subset_in_bounds(&start, &shape, array_shape) {
                         let visible_shape = shape_i64(&shape, req.uri)?;
                         let identity = ViewEntries::identity_for_shape(&visible_shape);
@@ -979,23 +977,34 @@ fn shape_i64(shape: &[u64], uri: &str) -> Result<Vec<i64>, ArrowError> {
 }
 
 fn offset_chunk_subset(
+    array: &OpenedArray,
     chunk_indices: &[u64],
-    chunk_shape: &[u64],
     local_start: &[u64],
 ) -> Result<Vec<u64>, ArrowError> {
-    chunk_indices
+    let origin = match &array.subchunk_grid {
+        Some(grid) => grid
+            .chunk_origin(chunk_indices)
+            .map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?
+            .ok_or_else(|| {
+                ArrowError::InvalidArgumentError(format!(
+                    "invalid Zarr inner chunk indices {chunk_indices:?}"
+                ))
+            })?,
+        None => array.array.chunk_origin(chunk_indices).map_err(|e| {
+            ArrowError::InvalidArgumentError(format!(
+                "invalid Zarr chunk indices {chunk_indices:?}: {e}"
+            ))
+        })?,
+    };
+    origin
         .iter()
-        .zip(chunk_shape)
         .zip(local_start)
-        .map(|((&index, &size), &local)| {
-            index
-                .checked_mul(size)
-                .and_then(|base| base.checked_add(local))
-                .ok_or_else(|| {
-                    ArrowError::InvalidArgumentError(format!(
-                        "Zarr chunk subset offset overflows u64: {index} * {size} + {local}"
-                    ))
-                })
+        .map(|(&base, &local)| {
+            base.checked_add(local).ok_or_else(|| {
+                ArrowError::InvalidArgumentError(format!(
+                    "Zarr chunk subset offset overflows u64: {base} + {local}"
+                ))
+            })
         })
         .collect()
 }
@@ -1337,6 +1346,85 @@ mod tests {
         assert_eq!(result[0].bytes.as_slice(), &[11, 12, 14, 15]);
         assert_eq!(result[0].source_shape, [2, 2]);
         assert!(result[0].view.is_identity(&[2, 2]));
+    }
+
+    #[tokio::test]
+    async fn chunk_crop_uses_rectangular_grid_origin() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(FilesystemStore::new(tmp.path()).unwrap());
+        let array = ArrayBuilder::new(
+            [1, 7],
+            r#"{"name":"rectangular","configuration":{"chunk_shape":[1,[2,3,2]]}}"#,
+            zarr_dtype::uint8(),
+            FillValue::from(0u8),
+        )
+        .build(store, "/pixels")
+        .unwrap();
+        array.store_metadata().unwrap();
+        array
+            .store_array_subset(&array.subset_all(), &[0u8, 1, 2, 3, 4, 5, 6])
+            .unwrap();
+
+        let uri = build_chunk_anchor(
+            &format!("file://{}", tmp.path().display()),
+            "pixels",
+            &[0, 2],
+        );
+        let view = ViewEntries::new(vec![
+            ViewEntry {
+                source_axis: 0,
+                start: 0,
+                step: 1,
+                steps: 1,
+            },
+            ViewEntry {
+                source_axis: 1,
+                start: 0,
+                step: 1,
+                steps: 1,
+            },
+        ]);
+        let req = RasterLoadRequest {
+            uri: &uri,
+            dim_names: &["y", "x"],
+            source_shape: &[1, 2],
+            view: &view,
+            data_type: BandDataType::UInt8,
+        };
+        let result = ZarrLoader::new().load(&[&req]).await.unwrap();
+        assert_eq!(result[0].bytes.as_slice(), &[5]);
+    }
+
+    #[tokio::test]
+    async fn escaped_array_anchor_selects_the_requested_array() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(FilesystemStore::new(tmp.path()).unwrap());
+        for (name, pixel) in [("a", 10u8), ("a&b", 20u8)] {
+            let array = ArrayBuilder::new([1, 1], [1, 1], zarr_dtype::uint8(), 0u8)
+                .build(store.clone(), &format!("/{name}"))
+                .unwrap();
+            array.store_metadata().unwrap();
+            array.store_chunk(&[0, 0], vec![pixel]).unwrap();
+        }
+        let store_uri = format!("file://{}", tmp.path().display());
+        let loader = ZarrLoader::new();
+        for uri in [
+            build_array_anchor(&store_uri, "a&b"),
+            build_chunk_anchor(&store_uri, "a&b", &[0, 0]),
+        ] {
+            let view = ViewEntries::identity_for_shape(&[1, 1]);
+            let req = RasterLoadRequest {
+                uri: &uri,
+                dim_names: &["y", "x"],
+                source_shape: &[1, 1],
+                view: &view,
+                data_type: BandDataType::UInt8,
+            };
+            assert_eq!(
+                loader.load(&[&req]).await.unwrap()[0].bytes.as_slice(),
+                &[20]
+            );
+        }
     }
 
     /// A sharded array's anchor indexes an inner chunk: the bytes come

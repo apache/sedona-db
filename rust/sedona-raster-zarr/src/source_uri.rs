@@ -61,7 +61,10 @@ pub struct ZarrAnchor {
 /// Build a whole-array anchor URI from its parts.
 pub fn build_array_anchor(store_uri: &str, array_path: &str) -> String {
     let array = array_path.trim_start_matches('/');
-    format!("{store_uri}#array={array}")
+    let fragment = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("array", array)
+        .finish();
+    format!("{store_uri}#{fragment}")
 }
 
 /// Build a chunk anchor URI from its parts.
@@ -94,11 +97,13 @@ pub fn parse_zarr_anchor(uri: &str) -> Result<ZarrAnchor, ArrowError> {
         ))
     })?;
 
-    let mut array_path: Option<&str> = None;
+    let mut array_path: Option<String> = None;
     let mut chunk_str: Option<&str> = None;
     for pair in fragment.split('&') {
-        if let Some(v) = pair.strip_prefix("array=") {
-            array_path = Some(v);
+        if pair.starts_with("array=") {
+            array_path = url::form_urlencoded::parse(pair.as_bytes())
+                .next()
+                .map(|(_, value)| value.into_owned());
         } else if let Some(v) = pair.strip_prefix("chunk=") {
             chunk_str = Some(v);
         }
@@ -106,13 +111,11 @@ pub fn parse_zarr_anchor(uri: &str) -> Result<ZarrAnchor, ArrowError> {
         // future per-anchor extensions (e.g. version pins).
     }
 
-    let array_path = array_path
-        .ok_or_else(|| {
-            ArrowError::InvalidArgumentError(format!(
-                "chunk anchor URI fragment missing `array=` parameter: {uri}"
-            ))
-        })?
-        .to_string();
+    let array_path = array_path.ok_or_else(|| {
+        ArrowError::InvalidArgumentError(format!(
+            "chunk anchor URI fragment missing `array=` parameter: {uri}"
+        ))
+    })?;
     let chunk_indices = chunk_str
         .map(|indices_str| {
             if indices_str.is_empty() {
@@ -290,8 +293,22 @@ mod tests {
         let uri = build_chunk_anchor("s3://bucket/foo.zarr/2024", "subgroup/B01", &[1, 5]);
         assert_eq!(
             uri,
-            "s3://bucket/foo.zarr/2024#array=subgroup/B01&chunk=1,5"
+            "s3://bucket/foo.zarr/2024#array=subgroup%2FB01&chunk=1,5"
         );
+    }
+
+    #[test]
+    fn array_names_with_fragment_delimiters_roundtrip() {
+        for name in ["a&b", "a#b", "a=b", "a+b", "a%20b", "subgroup/a&b"] {
+            let whole = build_array_anchor("file:///foo.zarr", name);
+            let chunk = build_chunk_anchor("file:///foo.zarr", name, &[0, 1]);
+            assert_eq!(parse_zarr_anchor(&whole).unwrap().array_path, name);
+            assert_eq!(parse_zarr_anchor(&chunk).unwrap().array_path, name);
+            assert_eq!(
+                parse_zarr_anchor(&chunk).unwrap().chunk_indices,
+                Some(vec![0, 1])
+            );
+        }
     }
 
     #[test]

@@ -81,10 +81,8 @@ async fn assert_subset_io_budget(sharded: bool) {
         .layer(from_fn(move |req: Request, next: Next| {
             let reads = tracked.clone();
             async move {
-                if !req.uri().path().contains("/c/") {
-                    return next.run(req).await;
-                }
                 if req.method() == Method::GET
+                    && req.uri().path().contains("/c/")
                     && let Some(gets) = reads.crop_gets.lock().unwrap().as_mut()
                 {
                     let range = req
@@ -230,4 +228,61 @@ async fn full_array_and_crop_reads_respect_io_budget() {
 #[tokio::test]
 async fn sharded_full_array_and_crop_reads_respect_io_budget() {
     assert_subset_io_budget(true).await;
+}
+
+#[tokio::test]
+async fn cold_opens_of_different_arrays_share_io_budget() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(FilesystemStore::new(tmp.path()).unwrap());
+    for name in ["a", "b"] {
+        let array = ArrayBuilder::new([1, 1], [1, 1], data_type::uint8(), 0u8)
+            .build(store.clone(), &format!("/{name}"))
+            .unwrap();
+        array.store_metadata().unwrap();
+        array.store_chunk(&[0, 0], vec![1u8]).unwrap();
+    }
+
+    let reads = Arc::new(Reads::default());
+    let tracked = reads.clone();
+    let router = Router::new()
+        .fallback_service(ServeDir::new(tmp.path()))
+        .layer(from_fn(move |req: Request, next: Next| {
+            let reads = tracked.clone();
+            async move {
+                let active = reads.active.fetch_add(1, Ordering::SeqCst) + 1;
+                reads.peak.fetch_max(active, Ordering::SeqCst);
+                let _active = ActiveRead(reads);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let (parts, body) = next.run(req).await.into_parts();
+                let bytes = to_bytes(body, usize::MAX).await.unwrap();
+                Response::from_parts(parts, Body::from(bytes))
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_uri = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let _abort = ServerAbort(server.abort_handle());
+
+    let loader = ZarrLoader::new().with_concurrency(1);
+    let loads = ["a", "b"].map(|name| {
+        let loader = loader.clone();
+        let uri = format!("{base_uri}#array={name}");
+        async move {
+            let view = ViewEntries::identity_for_shape(&[1, 1]);
+            let req = RasterLoadRequest {
+                uri: &uri,
+                dim_names: &["y", "x"],
+                source_shape: &[1, 1],
+                view: &view,
+                data_type: BandDataType::UInt8,
+            };
+            assert_eq!(
+                loader.load(&[&req]).await.unwrap()[0].bytes.as_slice(),
+                &[1]
+            );
+        }
+    });
+    futures::future::join_all(loads).await;
+    assert_eq!(reads.peak.load(Ordering::SeqCst), 1);
+    assert_eq!(reads.active.load(Ordering::SeqCst), 0);
 }
