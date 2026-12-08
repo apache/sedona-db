@@ -498,4 +498,28 @@ mod test {
             Err(TgError::UnsupportedContainmentPredicate)
         ));
     }
+
+    #[test]
+    fn overlapping_lines_do_not_touch() {
+        test_predicate::<Touches>("LINESTRING (0 0, 1 0)", "LINESTRING (0 0, 2 0)", false);
+        test_predicate::<Touches>("LINESTRING (0 0, 2 0)", "LINESTRING (0 0, 1 0)", false);
+        test_predicate::<Touches>("LINESTRING (0 0, 1 0)", "LINESTRING (2 0, 0 0)", false);
+        test_predicate::<Touches>("LINESTRING (0 0, 1 1)", "LINESTRING (1 1, 0.5 0.5)", false);
+        test_predicate::<Touches>("LINESTRING (0 0, 2 0)", "LINESTRING (0 0, 1 0, 2 0)", false);
+        test_predicate::<Touches>(
+            "MULTILINESTRING ((0 0, 1 0))",
+            "LINESTRING (0 0, 2 0)",
+            false,
+        );
+        test_predicate::<Touches>("LINESTRING (0 0, 1 0)", "LINESTRING (0 0, 0 0, 2 0)", false);
+        test_predicate::<Touches>(
+            "LINESTRING (1 0, 2 0)",
+            "LINESTRING (0 0, 2 0, 2 2, 0 0)",
+            false,
+        );
+
+        // Lines that only share an endpoint
+        test_predicate::<Touches>("LINESTRING (0 0, 1 0)", "LINESTRING (1 0, 2 0)", true);
+        test_predicate::<Touches>("LINESTRING (0 0, 0 1)", "LINESTRING (0 0, 0 0, 1 1)", true);
+    }
 }
