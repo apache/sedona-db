@@ -69,7 +69,9 @@ def test_explode_moves_the_geometry_column_last():
         geometry=gpd.GeoSeries.from_wkt(["MULTIPOINT ((0 0), (1 1))"]),
     )[["geometry", "a", "b"]].rename_geometry("pt")
     ours = sgpd.from_geopandas(source).explode()
-    expected = source.explode()
+    # GeoPandas versions differ in whether explode moves the geometry column.
+    # Keep checking our documented order and compare the same named columns.
+    expected = source.explode()[["a", "b", "pt"]]
     assert ours.columns == list(expected.columns) == ["a", "b", "pt"]
     assert ours._geometry_name == expected.geometry.name == "pt"
     assert len(ours.to_geopandas()) == 2
@@ -81,7 +83,7 @@ def test_explode_repeats_other_geometry_columns():
     )
     source["other"] = gpd.GeoSeries.from_wkt(["POINT (5 5)"], crs=4326)
     ours = sgpd.from_geopandas(source).explode().to_geopandas()
-    expected = source.explode()
+    expected = source.explode()[["a", "other", "geometry"]]
     assert list(ours.columns) == list(expected.columns)
     assert _geometries(ours["other"]) == _geometries(expected["other"])
     assert ours["other"].crs == expected["other"].crs

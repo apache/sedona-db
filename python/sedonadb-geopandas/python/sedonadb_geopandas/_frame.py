@@ -2281,7 +2281,8 @@ class GeoDataFrame:
         stays one row, and a row whose geometry has no parts (an empty
         multi-geometry or collection, or a missing geometry) is dropped. The
         other columns repeat for each part, and the exploded column moves to
-        the end, as in GeoPandas.
+        the end. This column order is fixed, independent of the installed
+        GeoPandas version.
 
         Args:
             column: The column to explode: only the active geometry column

@@ -87,7 +87,6 @@ use sedona_query_planner::{
     optimizer::{
         register_ensure_loaded_optimizer, register_sedona_analyzer_rules,
         register_spatial_join_logical_optimizer, register_spatial_order_optimizer,
-        register_vendored_optimizer_rules,
     },
     query_planner::SedonaQueryPlanner,
     raster_materialization::RasterMaterializationRule,
@@ -129,9 +128,6 @@ impl SedonaContext {
         // incorrect which we test!
         let state_builder = SessionStateBuilder::new_with_default_features()
             .with_type_planner(Arc::new(SedonaTypePlanner));
-        // DataFusion #22620 workaround tracked by
-        // https://github.com/apache/sedona-db/issues/1232.
-        let state_builder = register_vendored_optimizer_rules(state_builder).unwrap();
         let state_builder = register_sedona_analyzer_rules(state_builder).unwrap();
         let state_builder = register_spatial_order_optimizer(state_builder).unwrap();
         Self::finish_new(SessionContext::new_with_state(state_builder.build()), false).unwrap()
@@ -292,9 +288,6 @@ impl SedonaContext {
             .with_config(session_config)
             .with_type_planner(Arc::new(SedonaTypePlanner));
 
-        // DataFusion #22620 workaround tracked by
-        // https://github.com/apache/sedona-db/issues/1232.
-        state_builder = register_vendored_optimizer_rules(state_builder)?;
         state_builder = register_sedona_analyzer_rules(state_builder)?;
         state_builder = register_spatial_join_logical_optimizer(state_builder)?;
         state_builder = register_ensure_loaded_optimizer(state_builder)?;
@@ -1238,27 +1231,31 @@ mod tests {
         // Regression for https://github.com/apache/sedona-db/issues/1232.
         use datafusion::{functions::core::expr_fn::get_field, prelude::col};
 
-        let ctx = SedonaContext::new();
-        let df = ctx
-            .sql(
-                r#"
-                SELECT ST_Dump(
-                    ST_GeomFromText('MULTIPOINT (0 0, 1 1)')
-                ) AS dump
-                "#,
-            )
-            .await
-            .unwrap()
-            .unnest_columns(&["dump"])
-            .unwrap()
-            .select(vec![get_field(col("dump"), "geom").alias("geometry")])
-            .unwrap();
+        for ctx in [
+            SedonaContext::new(),
+            SedonaContext::new_local_interactive().await.unwrap(),
+        ] {
+            let df = ctx
+                .sql(
+                    r#"
+                    SELECT ST_Dump(
+                        ST_GeomFromText('MULTIPOINT (0 0, 1 1)')
+                    ) AS dump
+                    "#,
+                )
+                .await
+                .unwrap()
+                .unnest_columns(&["dump"])
+                .unwrap()
+                .select(vec![get_field(col("dump"), "geom").alias("geometry")])
+                .unwrap();
 
-        let batches = df.collect().await.unwrap();
-        assert_eq!(
-            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
-            2
-        );
+            let batches = df.collect().await.unwrap();
+            assert_eq!(
+                batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+                2
+            );
+        }
     }
 
     #[tokio::test]

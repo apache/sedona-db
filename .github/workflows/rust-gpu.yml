@@ -53,8 +53,8 @@ defaults:
 # Expected: ~45-60 minutes first time, ~10-15 minutes cached
 env:
   WORKFLOW_TIMEOUT_MINUTES: 90
-  # At s2geometry updated to 0.13.0
-  VCPKG_REF: 580d480f750618f8affeb77abbb956e6eeaee0ce
+  # Includes boost-locale fix-source-group.patch for CMake 4.5+
+  VCPKG_REF: 82a12286b87933ba253617ab98a0494671317cc3
 
 jobs:
   rust-gpu-build:
@@ -69,7 +69,7 @@ jobs:
         name: [ "clippy", "build" ]
 
     name: "${{ matrix.name }}"
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: 0
@@ -102,6 +102,12 @@ jobs:
         run: |
           cd vcpkg
           ./bootstrap-vcpkg.sh
+          cat <<'EOF' >> triplets/x64-linux.cmake
+          if(PORT STREQUAL "snappy")
+              set(VCPKG_C_FLAGS "${VCPKG_C_FLAGS} -mno-avx")
+              set(VCPKG_CXX_FLAGS "${VCPKG_CXX_FLAGS} -mno-avx")
+          endif()
+          EOF
           cd ..
           echo "VCPKG_ROOT=$VCPKG_ROOT" >> $GITHUB_ENV
           echo "PATH=$VCPKG_ROOT:$PATH" >> $GITHUB_ENV
@@ -161,8 +167,8 @@ jobs:
 
           # Remove conflicting older toolkits and install CUDA toolkit
           sudo apt-get purge cuda-toolkit* -y || true
-          if apt-cache show cuda-toolkit-12-8 >/dev/null 2>&1; then
-            sudo apt-get install -y cuda-toolkit-12-8
+          if apt-cache show cuda-toolkit-13-5 >/dev/null 2>&1; then
+            sudo apt-get install -y cuda-toolkit-13-5
           else
             sudo apt-get install -y cuda-toolkit
           fi
@@ -204,7 +210,7 @@ jobs:
         with:
           path: vcpkg/packages
           # Bump the number at the end of this line to force a new dependency build
-          key: vcpkg-installed-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_REF }}-4
+          key: vcpkg-installed-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_REF }}-5
 
       # Install vcpkg dependencies from vcpkg.json manifest
       - name: Install vcpkg dependencies
@@ -224,7 +230,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: "rust-gpu-cuda"
+          prefix-key: "rust-gpu-cuda-13-5"
 
       # Build WITH GPU feature to compile CUDA code
       # CUDA compilation (nvcc) works without GPU hardware

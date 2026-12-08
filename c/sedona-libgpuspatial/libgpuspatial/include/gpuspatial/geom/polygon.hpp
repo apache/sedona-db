@@ -33,6 +33,7 @@ namespace gpuspatial {
 template <typename POINT_T>
 class LinearRing {
   using point_t = POINT_T;
+  using scalar_t = typename point_t::scalar_t;
   using line_segment_t = LineSegment<point_t>;
 
  public:
@@ -190,6 +191,111 @@ class LinearRing {
       return PointLocation::kOutside;
     }
     return PointLocation::kInside;
+  }
+
+  // Single-pass point-in-ring location fused with minimum squared distance to the ring.
+  DEV_HOST_INLINE PointLocation
+  locate_point_and_distance_sq(const point_t& p, scalar_t& out_min_dist_sq) const {
+    size_t n_segs = num_segments();
+    if (n_segs == 0) {
+      out_min_dist_sq = std::numeric_limits<scalar_t>::infinity();
+      return PointLocation::kOutside;
+    }
+    int wn = 0;
+    scalar_t best_sq = std::numeric_limits<scalar_t>::infinity();
+    scalar_t py = p.y();
+
+    for (size_t i = 0; i < n_segs; ++i) {
+      const auto& p1 = get_point(i);
+      const auto& p2 = get_point(i + 1);
+
+      line_segment_t seg(p1, p2);
+      scalar_t d_sq = seg.distance_sq(p);
+      if (d_sq < best_sq) {
+        best_sq = d_sq;
+      }
+
+      if (p1 == p2) {
+        if (d_sq == scalar_t{0}) {
+          out_min_dist_sq = scalar_t{0};
+          return PointLocation::kBoundary;
+        }
+        continue;
+      }
+
+      scalar_t y1 = p1.y();
+      scalar_t y2 = p2.y();
+      if ((y1 <= py && py <= y2) || (y2 <= py && py <= y1)) {
+        int side = seg.orientation(p);
+        if (side == 0 && seg.point_in_bbox(p)) {
+          out_min_dist_sq = scalar_t{0};
+          return PointLocation::kBoundary;
+        }
+        bool is_rising = (y1 <= py) && (py < y2) && (side == 1);
+        bool is_falling = (y2 <= py) && (py < y1) && (side == -1);
+        wn += static_cast<int>(is_rising) - static_cast<int>(is_falling);
+      }
+    }
+
+    out_min_dist_sq = best_sq;
+    return (wn == 0) ? PointLocation::kOutside : PointLocation::kInside;
+  }
+
+  DEV_HOST_INLINE scalar_t distance_sq(const point_t& p) const {
+    if (p.empty() || empty()) {
+      return std::numeric_limits<scalar_t>::infinity();
+    }
+    scalar_t best = std::numeric_limits<scalar_t>::infinity();
+    for (size_t i = 0; i < num_segments(); ++i) {
+      scalar_t d_sq = get_line_segment(i).distance_sq(p);
+      if (d_sq < best) {
+        best = d_sq;
+        if (best == scalar_t{0}) return scalar_t{0};
+      }
+    }
+    return best;
+  }
+
+  DEV_HOST_INLINE scalar_t distance_sq(const LineString<point_t>& ls) const {
+    if (empty() || ls.empty()) {
+      return std::numeric_limits<scalar_t>::infinity();
+    }
+    scalar_t best = std::numeric_limits<scalar_t>::infinity();
+    for (size_t i = 0; i < num_segments(); ++i) {
+      auto seg1 = get_line_segment(i);
+      for (size_t j = 0; j < ls.num_segments(); ++j) {
+        scalar_t d_sq = seg1.distance_sq(ls.get_line_segment(j));
+        if (d_sq < best) {
+          best = d_sq;
+          if (best == scalar_t{0}) return scalar_t{0};
+        }
+      }
+    }
+    return best;
+  }
+
+  DEV_HOST_INLINE scalar_t distance_sq(const LinearRing& other) const {
+    if (empty() || other.empty()) {
+      return std::numeric_limits<scalar_t>::infinity();
+    }
+    scalar_t best = std::numeric_limits<scalar_t>::infinity();
+    for (size_t i = 0; i < num_segments(); ++i) {
+      auto seg1 = get_line_segment(i);
+      for (size_t j = 0; j < other.num_segments(); ++j) {
+        scalar_t d_sq = seg1.distance_sq(other.get_line_segment(j));
+        if (d_sq < best) {
+          best = d_sq;
+          if (best == scalar_t{0}) return scalar_t{0};
+        }
+      }
+    }
+    return best;
+  }
+
+  template <typename OTHER_T>
+  DEV_HOST_INLINE scalar_t distance(const OTHER_T& other) const {
+    scalar_t d_sq = distance_sq(other);
+    return std::isinf(d_sq) ? d_sq : std::sqrt(d_sq);
   }
 
  private:
@@ -403,6 +509,86 @@ class Polygon {
   }
 
   DEV_HOST_INLINE const box_t& get_mbr() const { return mbr_; }
+
+  DEV_HOST_INLINE scalar_t distance_sq(const point_t& p) const {
+    if (p.empty() || empty()) {
+      return std::numeric_limits<scalar_t>::infinity();
+    }
+    auto ext_ring = get_ring(0);
+    scalar_t ext_dist_sq = std::numeric_limits<scalar_t>::infinity();
+    PointLocation ext_loc = ext_ring.locate_point_and_distance_sq(p, ext_dist_sq);
+    if (ext_loc == PointLocation::kBoundary) return scalar_t{0};
+    if (ext_loc == PointLocation::kOutside) return ext_dist_sq;
+
+    // Point is strictly inside exterior ring: check interior holes.
+    for (size_t r = 1; r < num_rings(); ++r) {
+      auto hole = get_ring(r);
+      if (hole.empty()) continue;
+      scalar_t hole_dist_sq = std::numeric_limits<scalar_t>::infinity();
+      PointLocation hole_loc = hole.locate_point_and_distance_sq(p, hole_dist_sq);
+      if (hole_loc == PointLocation::kBoundary) return scalar_t{0};
+      if (hole_loc == PointLocation::kInside) return hole_dist_sq;
+    }
+    return scalar_t{0};
+  }
+
+  DEV_HOST_INLINE scalar_t distance_sq(const LineString<point_t>& ls) const {
+    if (empty() || ls.empty()) {
+      return std::numeric_limits<scalar_t>::infinity();
+    }
+    if (locate_point(ls.get_point(0)) != PointLocation::kOutside) {
+      return scalar_t{0};
+    }
+    scalar_t best = std::numeric_limits<scalar_t>::infinity();
+    for (size_t r = 0; r < num_rings(); ++r) {
+      auto ring = get_ring(r);
+      if (ring.empty()) continue;
+      scalar_t d_sq = ring.distance_sq(ls);
+      if (d_sq < best) {
+        best = d_sq;
+        if (best == scalar_t{0}) return scalar_t{0};
+      }
+    }
+    return best;
+  }
+
+  DEV_HOST_INLINE scalar_t distance_sq(const Polygon& other) const {
+    if (empty() || other.empty()) {
+      return std::numeric_limits<scalar_t>::infinity();
+    }
+    if (other.locate_point(get_ring(0).get_point(0)) != PointLocation::kOutside) {
+      return scalar_t{0};
+    }
+    if (locate_point(other.get_ring(0).get_point(0)) != PointLocation::kOutside) {
+      return scalar_t{0};
+    }
+    scalar_t best = std::numeric_limits<scalar_t>::infinity();
+    for (size_t r1 = 0; r1 < num_rings(); ++r1) {
+      auto ring1 = get_ring(r1);
+      if (ring1.empty()) continue;
+      for (size_t r2 = 0; r2 < other.num_rings(); ++r2) {
+        auto ring2 = other.get_ring(r2);
+        if (ring2.empty()) continue;
+        scalar_t d_sq = ring1.distance_sq(ring2);
+        if (d_sq < best) {
+          best = d_sq;
+          if (best == scalar_t{0}) return scalar_t{0};
+        }
+      }
+    }
+    return best;
+  }
+
+  template <typename OTHER_T>
+  DEV_HOST_INLINE auto distance_sq(const OTHER_T& other) const {
+    return other.distance_sq(*this);
+  }
+
+  template <typename OTHER_T>
+  DEV_HOST_INLINE auto distance(const OTHER_T& other) const {
+    auto d_sq = distance_sq(other);
+    return std::isinf(d_sq) ? d_sq : std::sqrt(d_sq);
+  }
 
  private:
   ArrayView<INDEX_T> prefix_sum_rings_;

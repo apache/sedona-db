@@ -24,6 +24,7 @@
 #include "gpuspatial/geom/polygon.hpp"
 #include "gpuspatial/utils/array_view.hpp"
 
+#include "rmm/cuda_stream_view.hpp"
 #include "rmm/device_uvector.hpp"
 
 namespace gpuspatial {

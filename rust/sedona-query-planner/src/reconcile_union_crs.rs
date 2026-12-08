@@ -128,9 +128,7 @@ fn reconcile_geometry_field(union_field: &Field, input_fields: &[Field]) -> Resu
         return Ok(None);
     };
 
-    let Some(reconciled_ty) = with_crs(first, reconciled_crs) else {
-        return Ok(None);
-    };
+    let reconciled_ty = first.with_crs(reconciled_crs);
 
     let template = reconciled_ty.to_storage_field(union_field.name(), union_field.is_nullable())?;
     // Storage DataType is already unified by Union; only metadata needs restoring.
@@ -154,15 +152,6 @@ fn reconcile_geometry_field(union_field: &Field, input_fields: &[Field]) -> Resu
 fn reconcile_equivalent_crs(crses: &[&Crs]) -> Option<Crs> {
     // Nothing to restore when every input already lacks a CRS.
     first_if_all_equal(crses.iter().copied()).filter(Option::is_some)
-}
-
-fn with_crs(ty: &SedonaType, crs: Crs) -> Option<SedonaType> {
-    match ty {
-        SedonaType::Wkb(edges, _) => Some(SedonaType::Wkb(*edges, crs)),
-        SedonaType::WkbLarge(edges, _) => Some(SedonaType::WkbLarge(*edges, crs)),
-        SedonaType::WkbView(edges, _) => Some(SedonaType::WkbView(*edges, crs)),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
