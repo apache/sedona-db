@@ -3598,11 +3598,15 @@ static bool segment_touches0(struct tg_segment seg,
     if (!collinear(seg.a.x, seg.a.y, seg.b.x, seg.b.y, b.x, b.y)) {
         return true;
     }
+    // A zero-length segment {a, b} has no direction to overlap with.
+    bool overlaps = !pteq(a, b) && tg_segment_covers_point(seg, b);
     if (pteq(seg.a, a)) {
-        return !tg_segment_covers_point((struct tg_segment){ a, b }, seg.b);
+        return !tg_segment_covers_point((struct tg_segment){ a, b }, seg.b) &&
+               !overlaps;
     }
     if (pteq(seg.b, a)) {
-        return !tg_segment_covers_point((struct tg_segment){ a, b }, seg.a);
+        return !tg_segment_covers_point((struct tg_segment){ a, b }, seg.a) &&
+               !overlaps;
     }
     return false;
 }
