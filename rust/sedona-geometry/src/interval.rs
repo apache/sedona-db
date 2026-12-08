@@ -385,7 +385,18 @@ impl IntervalTrait for WraparoundInterval {
     fn contains_interval(&self, other: &Self) -> bool {
         let (left, right) = self.split();
         let (other_left, other_right) = other.split();
-        left.contains_interval(&other_left) && right.contains_interval(&other_right)
+        match (self.is_wraparound(), other.is_wraparound()) {
+            (false, false) => left.contains_interval(&other_left),
+            (false, true) => {
+                left.contains_interval(&other_left) && left.contains_interval(&other_right)
+            }
+            (true, false) => {
+                left.contains_interval(&other_left) || right.contains_interval(&other_left)
+            }
+            (true, true) => {
+                left.contains_interval(&other_left) && right.contains_interval(&other_right)
+            }
+        }
     }
 
     fn width(&self) -> f64 {
@@ -923,15 +934,12 @@ mod test {
         assert!(wraparound.contains_interval(&WraparoundInterval::new(22.0, 8.0))); // excludes (8,22) which is larger than (10,20)
         assert!(!wraparound.contains_interval(&WraparoundInterval::new(18.0, 12.0))); // excludes (12,18) which is smaller than (10,20)
 
-        // Regular intervals don't work the same way due to the split logic
-        // For a regular interval (a, b), split gives (left=(a,b), right=empty)
-        // For wraparound to contain it, we need both parts to be contained
-        // This means (-inf, 10] must contain (a,b) AND [20, inf) must contain empty
-        // The second is always true, but the first requires b <= 10
-        assert!(wraparound.contains_interval(&WraparoundInterval::new(0.0, 5.0))); // completely within left part
-        assert!(wraparound.contains_interval(&WraparoundInterval::new(-5.0, 10.0))); // fits in left part
-        assert!(!wraparound.contains_interval(&WraparoundInterval::new(25.0, 30.0))); // doesn't fit in left part
-        assert!(!wraparound.contains_interval(&WraparoundInterval::new(20.0, 25.0))); // doesn't fit in left part
+        // Regular intervals can fit in either included part.
+        assert!(wraparound.contains_interval(&WraparoundInterval::new(0.0, 5.0)));
+        assert!(wraparound.contains_interval(&WraparoundInterval::new(-5.0, 10.0)));
+        assert!(wraparound.contains_interval(&WraparoundInterval::new(25.0, 30.0)));
+        assert!(wraparound.contains_interval(&WraparoundInterval::new(20.0, 25.0)));
+        assert!(WraparoundInterval::full().contains_interval(&wraparound));
 
         // Regular intervals that overlap the excluded zone are not contained
         assert!(!wraparound.contains_interval(&WraparoundInterval::new(5.0, 15.0))); // overlaps excluded zone

@@ -30,6 +30,7 @@ use sedona_geometry::{
     bounding_box::BoundingBox,
     bounds::WkbBounder2DFactory,
     interval::{Interval, IntervalTrait},
+    types::Edges,
 };
 use sedona_schema::{datatypes::SedonaType, schema::SedonaSchema};
 
@@ -53,6 +54,8 @@ pub enum SpatialFilter {
     Intersects(Column, BoundingBox),
     /// ST_Covers(\<column\>, \<literal\>) or ST_Covers(\<literal\>, \<column\>)
     Covers(Column, BoundingBox),
+    /// Containment pruning for geography, allowing for outward-rounded spherical bounds
+    CoversGeography(Column, BoundingBox),
     /// ST_HasZ(\<column\>)
     HasZ(Column),
     /// Logical AND
@@ -78,7 +81,8 @@ impl SpatialFilter {
     pub fn filter_bbox(&self, column_name: &str) -> BoundingBox {
         match self {
             SpatialFilter::Intersects(column, bounding_box)
-            | SpatialFilter::Covers(column, bounding_box) => {
+            | SpatialFilter::Covers(column, bounding_box)
+            | SpatialFilter::CoversGeography(column, bounding_box) => {
                 if column.name() == column_name {
                     return bounding_box.clone();
                 }
@@ -120,6 +124,15 @@ impl SpatialFilter {
             )),
             SpatialFilter::Covers(column, bounds) => {
                 Ok(Self::evaluate_covers_bbox(table_stats.get(column)?, bounds))
+            }
+            SpatialFilter::CoversGeography(column, bounds) => {
+                // s2geography pads bounds to contain the original degree coordinates.
+                // File statistics may have been computed with tighter bounds.
+                const BOUNDS_MARGIN_DEGREES: f64 = 1e-12;
+                Ok(table_stats
+                    .get(column)?
+                    .bbox()
+                    .is_none_or(|bbox| bbox.expand_by(BOUNDS_MARGIN_DEGREES).contains(bounds)))
             }
             SpatialFilter::HasZ(column) => Ok(Self::evaluate_has_z(table_stats.get(column)?)),
             SpatialFilter::And(lhs, rhs) => Self::evaluate_and(lhs, rhs, table_stats),
@@ -287,9 +300,11 @@ impl SpatialFilterFactory {
                             return Ok(Some(SpatialFilter::Unknown));
                         }
                         match self.literal_bounds(literal, None) {
-                            Ok(literal_bounds) => {
-                                Ok(Some(SpatialFilter::Covers(column.clone(), literal_bounds)))
-                            }
+                            Ok(literal_bounds) => Ok(Some(Self::containment_filter(
+                                column.clone(),
+                                literal,
+                                literal_bounds,
+                            )?)),
                             Err(e) => Err(DataFusionError::External(Box::new(e))),
                         }
                     }
@@ -322,9 +337,11 @@ impl SpatialFilterFactory {
                             return Ok(Some(SpatialFilter::Unknown));
                         }
                         match self.literal_bounds(literal, None) {
-                            Ok(literal_bounds) => {
-                                Ok(Some(SpatialFilter::Covers(column.clone(), literal_bounds)))
-                            }
+                            Ok(literal_bounds) => Ok(Some(Self::containment_filter(
+                                column.clone(),
+                                literal,
+                                literal_bounds,
+                            )?)),
                             Err(e) => Err(DataFusionError::External(Box::new(e))),
                         }
                     }
@@ -345,9 +362,11 @@ impl SpatialFilterFactory {
                             return Ok(Some(SpatialFilter::Unknown));
                         }
                         match self.literal_bounds(literal, None) {
-                            Ok(literal_bounds) => {
-                                Ok(Some(SpatialFilter::Covers(column.clone(), literal_bounds)))
-                            }
+                            Ok(literal_bounds) => Ok(Some(Self::containment_filter(
+                                column.clone(),
+                                literal,
+                                literal_bounds,
+                            )?)),
                             Err(e) => Err(DataFusionError::External(Box::new(e))),
                         }
                     }
@@ -447,6 +466,23 @@ impl SpatialFilterFactory {
                 self.bounder_factory.bounder_for_edge_type(edges).is_some()
             }
             _ => false,
+        }
+    }
+
+    fn containment_filter(
+        column: Column,
+        literal: &Literal,
+        bounds: BoundingBox,
+    ) -> Result<SpatialFilter> {
+        let field = literal.return_field(&Schema::empty())?;
+        let sedona_type = SedonaType::from_storage_field(&field)?;
+        match sedona_type {
+            SedonaType::Wkb(Edges::Spherical, _)
+            | SedonaType::WkbLarge(Edges::Spherical, _)
+            | SedonaType::WkbView(Edges::Spherical, _) => {
+                Ok(SpatialFilter::CoversGeography(column, bounds))
+            }
+            _ => Ok(SpatialFilter::Covers(column, bounds)),
         }
     }
 
@@ -691,7 +727,9 @@ mod test {
         ScalarUDF, Signature, SimpleScalarUDF, Volatility, expr::ScalarFunction,
     };
     use rstest::rstest;
-    use sedona_geometry::{bounding_box::BoundingBox, interval::Interval};
+    use sedona_geometry::{
+        bounding_box::BoundingBox, bounds::WkbGeometryBounder, interval::Interval,
+    };
     use sedona_schema::datatypes::{WKB_GEOGRAPHY, WKB_GEOMETRY};
     use sedona_testing::create::create_scalar;
 
@@ -813,6 +851,95 @@ mod test {
                 .evaluate(&stats_not_covered)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn predicate_covers_geography_expands_statistics() {
+        let column = Column::new("col0", 0);
+        let literal_bounds =
+            BoundingBox::xy((3.0 - 3e-14, 3.0 + 3e-14), (3.0 - 3e-14, 3.0 + 3e-14));
+        let tight_stats = TableGeoStatistics::from(
+            GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy((3.0, 3.0), (3.0, 3.0)))),
+        );
+        let distant_stats = TableGeoStatistics::from(
+            GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy((4.0, 4.0), (4.0, 4.0)))),
+        );
+
+        assert!(
+            !SpatialFilter::Covers(column.clone(), literal_bounds.clone())
+                .evaluate(&tight_stats)
+                .unwrap()
+        );
+        assert!(
+            SpatialFilter::CoversGeography(column.clone(), literal_bounds.clone())
+                .evaluate(&tight_stats)
+                .unwrap()
+        );
+        assert!(
+            !SpatialFilter::CoversGeography(column.clone(), literal_bounds.clone())
+                .evaluate(&distant_stats)
+                .unwrap()
+        );
+        let wrapped_stats = TableGeoStatistics::from(
+            GeoStatistics::unspecified()
+                .with_bbox(Some(BoundingBox::xy((170.0, -170.0), (3.0, 3.0)))),
+        );
+        let antimeridian_bounds = BoundingBox::xy((179.0 - 3e-14, 179.0 + 3e-14), (3.0, 3.0));
+        assert!(
+            SpatialFilter::CoversGeography(column.clone(), antimeridian_bounds)
+                .evaluate(&wrapped_stats)
+                .unwrap()
+        );
+        assert!(
+            SpatialFilter::CoversGeography(column, literal_bounds)
+                .evaluate(&TableGeoStatistics::from(GeoStatistics::unspecified()))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn geography_containment_predicates_use_expanded_strategy() {
+        // A planar bounder is sufficient here to exercise geography type dispatch.
+        let factory = SpatialFilterFactory::default().with_bounder_factory(
+            WkbBounder2DFactory::default()
+                .with_bounder(Edges::Spherical, Arc::new(WkbGeometryBounder::default())),
+        );
+        let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new("geography", 0));
+        let field = WKB_GEOGRAPHY.to_storage_field("", true).unwrap();
+        let literal: Arc<dyn PhysicalExpr> = Arc::new(Literal::new_with_metadata(
+            create_scalar(Some("POINT (3 3)"), &WKB_GEOGRAPHY),
+            Some(field.metadata().into()),
+        ));
+
+        for (name, reversed) in [
+            ("st_equals", false),
+            ("st_equals", true),
+            ("st_contains", false),
+            ("st_covers", false),
+            ("st_within", true),
+            ("st_covered_by", true),
+            ("st_coveredby", true),
+        ] {
+            let args = if reversed {
+                vec![literal.clone(), column.clone()]
+            } else {
+                vec![column.clone(), literal.clone()]
+            };
+            let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+                name,
+                Arc::new(create_dummy_spatial_function(name, 2)),
+                args,
+                Arc::new(Field::new("", DataType::Boolean, true)),
+                Arc::new(ConfigOptions::default()),
+            ));
+            assert!(
+                matches!(
+                    factory.try_from_expr(&expr).unwrap(),
+                    SpatialFilter::CoversGeography(_, _)
+                ),
+                "{name} with reversed={reversed} should use geography containment pruning"
+            );
+        }
     }
 
     #[test]
