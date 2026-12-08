@@ -152,6 +152,7 @@ pub trait IndexQueryResultRefinerFactory: Send + Sync + std::fmt::Debug {
 }
 
 mod exec_mode_selector;
+pub(crate) use exec_mode_selector::execution_mode_without_build_preparation;
 pub mod geo;
 pub mod geos;
 mod prepared_size;
@@ -237,6 +238,35 @@ pub(crate) mod test_util {
         MEAN_POINTS
             .iter()
             .any(|&build| selects_prepare_build_for(selector, &stats_of_mean_points(build)))
+    }
+
+    /// Asserts that every mode other than `PrepareBuild` that `selector` selects for `predicate`,
+    /// with or without probe statistics, for build geometries of 0 to 1,000 points on average
+    /// and probe geometries of 1 to 1,000, is `execution_mode_without_build_preparation`, if
+    /// `selector` may select `PrepareBuild`.
+    pub(crate) fn assert_mode_without_build_preparation_matches_selection(
+        selector: &dyn SelectOptimalMode,
+        predicate: &SpatialPredicate,
+    ) {
+        if !selector.may_select_prepare_build() {
+            return;
+        }
+        let expected = execution_mode_without_build_preparation(predicate);
+        for build in std::iter::once(0).chain(MEAN_POINTS) {
+            let build_stats = stats_of_mean_points(build);
+            let without_probe_stats = selector.select_without_probe_stats(&build_stats);
+            let with_probe_stats = MEAN_POINTS
+                .iter()
+                .map(|&probe| selector.select(&build_stats, &stats_of_mean_points(probe)));
+            for mode in without_probe_stats.into_iter().chain(with_probe_stats) {
+                if mode != ExecutionMode::PrepareBuild {
+                    assert_eq!(
+                        mode, expected,
+                        "build geometries of {build} points on average"
+                    );
+                }
+            }
+        }
     }
 
     /// Asserts that `selector.may_select_prepare_build_for` holds for build geometries of 0 to

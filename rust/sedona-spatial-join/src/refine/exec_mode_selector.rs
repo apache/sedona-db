@@ -20,6 +20,26 @@ use parking_lot::Mutex;
 use sedona_common::ExecutionMode;
 use sedona_expr::statistics::GeoStatistics;
 
+use crate::spatial_predicate::{RelationPredicate, SpatialPredicate, SpatialRelationType};
+
+/// The execution mode that the tg and GEOS refiners select in Speculative mode when they do not
+/// prepare build geometries for `predicate`, one for which they may prepare them: PrepareProbe
+/// for `Intersects`, and PrepareNone for `Contains` and `Covers`.
+///
+/// The index of a spatial partition whose prepared build geometries do not fit in memory uses
+/// this mode instead of Speculative mode.
+pub(crate) fn execution_mode_without_build_preparation(
+    predicate: &SpatialPredicate,
+) -> ExecutionMode {
+    match predicate {
+        SpatialPredicate::Relation(RelationPredicate {
+            relation_type: SpatialRelationType::Intersects,
+            ..
+        }) => ExecutionMode::PrepareProbe,
+        _ => ExecutionMode::PrepareNone,
+    }
+}
+
 /// Trait for selecting the optimal execution mode based on build and probe statistics.
 /// This allows for plugging in different selection strategies that can consider
 /// various factors such as spatial predicate type, geometry complexity, etc.

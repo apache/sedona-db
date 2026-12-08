@@ -994,6 +994,32 @@ mod tests {
         assert_may_select_prepare_build_for_matches_selection(&selector);
     }
 
+    // The index of a spatial partition whose prepared build geometries do not fit in memory
+    // uses `execution_mode_without_build_preparation` instead of Speculative mode.
+    #[rstest::rstest]
+    fn test_tg_selector_mode_without_build_preparation_matches_selection(
+        #[values(
+            create_relation_predicate(SpatialRelationType::Intersects),
+            create_relation_predicate(SpatialRelationType::Contains),
+            create_relation_predicate(SpatialRelationType::Within),
+            create_relation_predicate(SpatialRelationType::Covers),
+            create_relation_predicate(SpatialRelationType::CoveredBy),
+            create_relation_predicate(SpatialRelationType::Touches),
+            create_relation_predicate(SpatialRelationType::Crosses),
+            create_relation_predicate(SpatialRelationType::Overlaps),
+            create_relation_predicate(SpatialRelationType::Equals),
+            create_distance_predicate()
+        )]
+        predicate: SpatialPredicate,
+    ) {
+        use crate::refine::test_util::assert_mode_without_build_preparation_matches_selection;
+
+        let selector = TgOptimalModeSelector {
+            predicate: predicate.clone(),
+        };
+        assert_mode_without_build_preparation_matches_selection(&selector, &predicate);
+    }
+
     // tg prepares build geometries of more than 32 points on average for `Intersects`, and of
     // at least 32 points for `Contains` and `Covers`.
     #[rstest::rstest]

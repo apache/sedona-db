@@ -1309,6 +1309,36 @@ mod tests {
         assert_may_select_prepare_build_for_matches_selection(&selector);
     }
 
+    // The index of a spatial partition whose prepared build geometries do not fit in memory
+    // uses `execution_mode_without_build_preparation` instead of Speculative mode.
+    #[rstest]
+    fn test_geos_selector_mode_without_build_preparation_matches_selection(
+        #[values(
+            create_relation_predicate(SpatialRelationType::Intersects),
+            create_relation_predicate(SpatialRelationType::Contains),
+            create_relation_predicate(SpatialRelationType::Within),
+            create_relation_predicate(SpatialRelationType::Covers),
+            create_relation_predicate(SpatialRelationType::CoveredBy),
+            create_relation_predicate(SpatialRelationType::Touches),
+            create_relation_predicate(SpatialRelationType::Crosses),
+            create_relation_predicate(SpatialRelationType::Overlaps),
+            create_relation_predicate(SpatialRelationType::Equals),
+            create_distance_predicate()
+        )]
+        predicate: SpatialPredicate,
+    ) {
+        use crate::refine::test_util::assert_mode_without_build_preparation_matches_selection;
+
+        let selector = GeosOptimalModeSelector {
+            predicate: predicate.clone(),
+            min_points_for_build_preparation: SpatialJoinOptions::default()
+                .geos
+                .min_points_for_build_preparation
+                as f64,
+        };
+        assert_mode_without_build_preparation_matches_selection(&selector, &predicate);
+    }
+
     // GEOS prepares build geometries of at least `geos.min_points_for_build_preparation` (50)
     // points on average for `Intersects`, `Contains` and `Covers`: not polygons of 6 points,
     // nor of 31 points, but polygons of 31 and 71 points combined (51 on average).

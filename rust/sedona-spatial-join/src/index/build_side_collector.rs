@@ -81,6 +81,30 @@ pub(crate) struct BuildPartition {
     pub metrics: CollectBuildSideMetrics,
 }
 
+/// Whether [`BuildSideBatchesCollector::collect_all`] counts the memory of the build geometries
+/// that the refiner prepares in the estimates of `partitions`: if the refiner may prepare build
+/// geometries for the statistics of all partitions combined, from which the refiner of an index
+/// holding them all chooses whether to.
+pub(crate) fn counts_prepared_build_memory(
+    join_provider: &dyn SpatialJoinProvider,
+    spatial_predicate: &SpatialPredicate,
+    options: &SpatialJoinOptions,
+    partitions: &[BuildPartition],
+) -> bool {
+    if partitions
+        .iter()
+        .all(|partition| partition.estimated_prepared_build_memory_usage == 0)
+    {
+        return false;
+    }
+
+    let mut build_stats = GeoStatistics::empty();
+    for partition in partitions {
+        build_stats.merge(&partition.geo_statistics);
+    }
+    join_provider.may_prepare_build_geometries(&build_stats, spatial_predicate, options)
+}
+
 /// A collector for evaluating the spatial expression on build side batches and collect
 /// them as asynchronous streams with additional statistics. The asynchronous streams
 /// could then be fed into the spatial index builder to build an in-memory or external
@@ -428,21 +452,11 @@ impl BuildSideBatchesCollector {
     /// for the statistics of all partitions combined, from which the refiner of an index
     /// holding them all chooses whether to.
     fn reserve_prepared_build_memory(&self, partitions: &mut [BuildPartition]) {
-        if partitions
-            .iter()
-            .all(|partition| partition.estimated_prepared_build_memory_usage == 0)
-        {
-            return;
-        }
-
-        let mut build_stats = GeoStatistics::empty();
-        for partition in partitions.iter() {
-            build_stats.merge(&partition.geo_statistics);
-        }
-        if !self.join_provider.may_prepare_build_geometries(
-            &build_stats,
+        if !counts_prepared_build_memory(
+            self.join_provider.as_ref(),
             &self.spatial_predicate,
             &self.spatial_join_options,
+            partitions,
         ) {
             log::debug!(
                 "The refiner does not prepare build geometries for the statistics of the build \
