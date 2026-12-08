@@ -339,12 +339,10 @@ impl WraparoundInterval {
     /// says where the values wrap around. Within the bounds, the width of every interval is
     /// known (`hi - lo` for a non-wraparound interval and `bounds.width() - (lo - hi)` for a
     /// wraparound interval), so the result is the narrowest interval that contains both,
-    /// whether or not it wraps around. When a wraparound and a non-wraparound result are
-    /// equally narrow, the non-wraparound one is chosen. If self and other together cover
-    /// all of the bounds, the result is `bounds`.
-    ///
-    /// The bounds' endpoints are treated as the same point, so a value equal to
-    /// `bounds.hi()` is also adjacent to `bounds.lo()`.
+    /// whether or not it wraps around. The result always contains both intervals, as
+    /// [IntervalTrait::intersects_value] sees them. When two results are equally narrow, the
+    /// one that leaves the larger gap is chosen, and then the non-wraparound one. If self and
+    /// other together cover all of the bounds, the result is `bounds`.
     ///
     /// Widths are compared as computed, so with non-integer bounds, rounding may decide
     /// between two results whose widths are mathematically equal.
@@ -379,27 +377,30 @@ impl WraparoundInterval {
             }
         };
 
-        // Whether the interval from lo to hi is the whole of the bounds
-        let is_bounds = |lo: f64, hi: f64| lo == bounds.lo && hi == bounds.hi;
-        // The bounds' endpoints are the same point
-        let normalize = |value: f64| if value == bounds.hi { bounds.lo } else { value };
-        // Orders values by how far they are, going up, from start (wrapping around)
-        let position = |start: f64, value: f64| (normalize(value) < start, normalize(value));
-        // Whether the interval from lo to hi contains interval. This only compares
-        // endpoints, so rounding can't reject the interval that contains both.
+        // The part of the bounds that the interval from lo to hi leaves out. On a tie in
+        // width, this can still tell a tiny gap from none (e.g., `360.0 - 1e-15` rounds to
+        // `360.0`).
+        let gap = |lo: f64, hi: f64| {
+            if lo <= hi {
+                (lo - bounds.lo) + (bounds.hi - hi)
+            } else {
+                lo - hi
+            }
+        };
+
+        // Whether the interval from lo to hi contains every value of interval that
+        // intersects_value() reports, within the bounds. This only compares endpoints, so
+        // rounding can't reject the interval that contains both.
         let contains = |lo: f64, hi: f64, interval: &Self| {
-            if is_bounds(lo, hi) {
-                return true;
+            let (inner_lo, inner_hi) = (interval.inner.lo, interval.inner.hi);
+            match (lo <= hi, inner_lo <= inner_hi) {
+                (true, true) => lo <= inner_lo && inner_hi <= hi,
+                // A wraparound interval reaches both ends of the bounds
+                (true, false) => lo <= bounds.lo && bounds.hi <= hi,
+                // A non-wraparound interval has to fit in one of the two pieces
+                (false, true) => lo <= inner_lo || inner_hi <= hi,
+                (false, false) => lo <= inner_lo && inner_hi <= hi,
             }
-
-            if is_bounds(interval.inner.lo, interval.inner.hi) {
-                return false;
-            }
-
-            let start = normalize(lo);
-            let inner_lo = position(start, interval.inner.lo);
-            let inner_hi = position(start, interval.inner.hi);
-            inner_lo <= inner_hi && inner_hi <= position(start, hi)
         };
 
         // The smallest interval containing both is one of these, or all of the bounds if
@@ -421,9 +422,12 @@ impl WraparoundInterval {
                 None => Some((lo, hi)),
                 Some((best_lo, best_hi)) => {
                     let (candidate_width, best_width) = (width(lo, hi), width(best_lo, best_hi));
-                    // On a tie, prefer the non-wraparound interval
+                    let (candidate_gap, best_gap) = (gap(lo, hi), gap(best_lo, best_hi));
+                    // On a tie, prefer the larger gap, then the non-wraparound interval
                     if candidate_width < best_width
-                        || (candidate_width == best_width && lo <= hi && best_lo > best_hi)
+                        || (candidate_width == best_width
+                            && (candidate_gap > best_gap
+                                || (candidate_gap == best_gap && lo <= hi && best_lo > best_hi)))
                     {
                         Some((lo, hi))
                     } else {
@@ -1568,10 +1572,17 @@ mod test {
         let wraparound = WraparoundInterval::new(160.0, -160.0);
         assert_eq!(wraparound.merge_interval_within(&east, &bounds), wraparound);
         assert_eq!(east.merge_interval_within(&wraparound, &bounds), wraparound);
+
+        // A value at one end of the bounds isn't treated as the other end, so the result
+        // still contains it
+        let merged = WraparoundInterval::new(-180.0, 10.0)
+            .merge_interval_within(&WraparoundInterval::new(180.0, 180.0), &bounds);
+        assert_eq!(merged, WraparoundInterval::new(180.0, 10.0));
+        assert!(merged.intersects_value(180.0));
+        assert!(merged.intersects_value(-180.0));
         assert_eq!(
-            WraparoundInterval::new(-180.0, 10.0)
-                .merge_interval_within(&WraparoundInterval::new(180.0, 180.0), &bounds),
-            WraparoundInterval::new(-180.0, 10.0)
+            WraparoundInterval::new(-10.0, 180.0).merge_value_within(-180.0, &bounds),
+            WraparoundInterval::new(-10.0, -180.0)
         );
 
         // A wraparound interval and an interval that extends it
@@ -1604,6 +1615,13 @@ mod test {
         assert_eq!(
             WraparoundInterval::new(-180.0, 180.0).merge_interval_within(&wraparound, &bounds),
             WraparoundInterval::new(-180.0, 180.0)
+        );
+
+        // A gap that rounding hides from the widths is kept
+        assert_eq!(
+            WraparoundInterval::new(-180.0, 0.0)
+                .merge_interval_within(&WraparoundInterval::new(1e-15, 180.0), &bounds),
+            WraparoundInterval::new(1e-15, 0.0)
         );
 
         // Ties prefer the non-wraparound interval
@@ -1640,6 +1658,25 @@ mod test {
             east.merge_value(190.0)
         );
 
+        // ...which still contains both and stays finite
+        let wraparound = WraparoundInterval::new(160.0, -160.0);
+        for (a, b) in [
+            (east, WraparoundInterval::new(185.0, 190.0)),
+            (west, WraparoundInterval::new(-190.0, -185.0)),
+            (wraparound, WraparoundInterval::new(185.0, 190.0)),
+            (wraparound, WraparoundInterval::new(-190.0, -185.0)),
+            (wraparound, WraparoundInterval::new(-10.0, 200.0)),
+        ] {
+            let merged = a.merge_interval_within(&b, &bounds);
+            for value in [a.lo(), a.hi(), b.lo(), b.hi()] {
+                assert!(
+                    merged.intersects_value(value),
+                    "{a:?} merged with {b:?} gave {merged:?}, which doesn't contain {value}"
+                );
+            }
+            assert!(!merged.is_full(), "{a:?} merged with {b:?} gave {merged:?}");
+        }
+
         // Bounds that aren't finite with lo < hi merge as merge_interval() does
         for bad_bounds in [
             Interval::empty(),
@@ -1670,18 +1707,15 @@ mod test {
         };
 
         // Which of these values (the grid points and the midpoints between them) an
-        // interval contains, as a bit mask, treating -180 and 180 as the same point.
-        let mut samples = grid[..grid.len() - 1].to_vec();
+        // interval contains, as a bit mask
+        let mut samples = grid.to_vec();
         samples.extend(grid.windows(2).map(|pair| (pair[0] + pair[1]) / 2.0));
         assert!(samples.len() <= 64);
         let covered = |interval: &WraparoundInterval| -> u64 {
             samples
                 .iter()
                 .enumerate()
-                .filter(|(_, value)| {
-                    interval.intersects_value(**value)
-                        || (**value == -180.0 && interval.intersects_value(180.0))
-                })
+                .filter(|(_, value)| interval.intersects_value(**value))
                 .fold(0, |mask, (i, _)| mask | (1 << i))
         };
 
