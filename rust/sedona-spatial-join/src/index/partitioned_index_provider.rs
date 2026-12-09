@@ -69,23 +69,59 @@ pub(crate) struct PartitionedIndexProvider {
     reservations: Vec<Arc<MemoryReservation>>,
 
     /// Whether the index of each spatial partition whose refiner may prepare its build
-    /// geometries grows one of `reservations` by their memory until it is dropped: when the
-    /// build side is split into spatial partitions and the memory plan did not count it.
+    /// geometries grows `reservations` by their memory until it is dropped: when the build
+    /// side is split into spatial partitions and the memory plan did not count it.
     reserves_prepared_build_memory: bool,
 }
 
-/// The memory of the build geometries that the refiner of an index prepares, by which a
-/// reservation of the build side has grown. The reservation shrinks by it again when this is
+/// The memory of the build geometries that the refiner of an index prepares, by which
+/// reservations of the build side have grown. Each shrinks by its part again when this is
 /// dropped.
 struct PreparedBuildMemory {
-    reservation: Arc<MemoryReservation>,
-    size: usize,
+    grown: Vec<(Arc<MemoryReservation>, usize)>,
 }
 
 impl Drop for PreparedBuildMemory {
     fn drop(&mut self) {
-        self.reservation.shrink(self.size);
+        for (reservation, size) in &self.grown {
+            reservation.shrink(*size);
+        }
     }
+}
+
+/// Splits `amount` into the increments of reservations of the given `sizes` that raise those
+/// holding the least to a common level, which makes the largest size after growing as small
+/// as possible. The increments add up to `amount`. `None` if there are no reservations.
+fn leveling_increments(sizes: &[usize], amount: usize) -> Option<Vec<usize>> {
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by_key(|&k| sizes[k]);
+    // Find the reservations that grow, those that hold the least, and their total size after
+    // growing: the next one holds at least as much as the level they reach.
+    let mut num_grown = 0;
+    let mut total = amount;
+    for (position, &k) in order.iter().enumerate() {
+        num_grown = position + 1;
+        total = total.saturating_add(sizes[k]);
+        match order.get(position + 1) {
+            Some(&next) if sizes[next] < total.div_ceil(num_grown) => continue,
+            _ => break,
+        }
+    }
+    if num_grown == 0 {
+        return None;
+    }
+    let level = total / num_grown;
+    let remainder = total % num_grown;
+    let mut increments = vec![0; sizes.len()];
+    for (position, &k) in order[..num_grown].iter().enumerate() {
+        let size = if position < remainder {
+            level + 1
+        } else {
+            level
+        };
+        increments[k] = size.saturating_sub(sizes[k]);
+    }
+    Some(increments)
 }
 
 /// An index whose refiner prepares build geometries, which holds their memory until it is
@@ -183,7 +219,7 @@ impl PartitionedIndexProvider {
     ///
     /// If `plan_counts_prepared_build_memory` is false, because the memory plan did not count
     /// the build geometries that the refiners prepare, the index of each spatial partition
-    /// grows one of `reservations`, those of the build side, by their memory before it is built.
+    /// grows `reservations`, those of the build side, by their memory before it is built.
     #[allow(clippy::too_many_arguments)]
     pub fn new_multi_partition(
         schema: SchemaRef,
@@ -493,9 +529,9 @@ impl PartitionedIndexProvider {
     ///
     /// The refiner of the index chooses from these statistics whether to prepare the build
     /// geometries. If the memory plan did not count their memory and the refiner may prepare
-    /// them, a reservation of the build side grows by the memory that the refiner estimates
-    /// for them. If it cannot grow, the refiner evaluates in the mode it selects when it does
-    /// not prepare build geometries.
+    /// them, the reservations of the build side grow by the memory that the refiner estimates
+    /// for them. If they cannot, the refiner evaluates in the mode it selects when it does not
+    /// prepare build geometries.
     fn reserve_prepared_build_memory(
         &self,
         partition_id: u32,
@@ -522,24 +558,31 @@ impl PartitionedIndexProvider {
             return (options, None);
         }
 
-        // Grow the reservation of the build side that holds the least, which a pool that
-        // limits each consumer that can spill to its share lets grow the most. The reservation
-        // itself holds the memory grown, so that such a pool counts it while the index is loaded.
-        let grown = self
+        // Spread the memory over the reservations of the build side, raising those that hold
+        // the least to a common level: a pool that limits each consumer that can spill to its
+        // share then fits it whenever the shares of the build side do. The reservations hold
+        // the memory grown, so that such a pool counts it while the index is loaded. If one of
+        // them cannot grow, those grown before it shrink again when `grown` is dropped.
+        let sizes: Vec<usize> = self
             .reservations
             .iter()
-            .min_by_key(|reservation| reservation.size())
+            .map(|reservation| reservation.size())
+            .collect();
+        let grown = leveling_increments(&sizes, prepared_build_mem)
             .ok_or_else(|| {
                 DataFusionError::ResourcesExhausted(
                     "The build side holds no memory reservation".to_string(),
                 )
             })
-            .and_then(|reservation| {
-                reservation.try_grow(prepared_build_mem)?;
-                Ok(PreparedBuildMemory {
-                    reservation: Arc::clone(reservation),
-                    size: prepared_build_mem,
-                })
+            .and_then(|increments| {
+                let mut grown = PreparedBuildMemory { grown: Vec::new() };
+                for (reservation, increment) in self.reservations.iter().zip(increments) {
+                    if increment > 0 {
+                        reservation.try_grow(increment)?;
+                        grown.grown.push((Arc::clone(reservation), increment));
+                    }
+                }
+                Ok(grown)
             });
         match grown {
             Ok(prepared_build_memory) => (options, Some(prepared_build_memory)),
@@ -1014,18 +1057,27 @@ mod tests {
 
     // A spatial partition whose prepared build geometries do not fit in the memory pool builds
     // an index whose refiner does not prepare them: tg and GEOS evaluate `Intersects` with
-    // prepared probe geometries instead, and `Contains` without prepared geometries.
+    // prepared probe geometries instead, and `Contains` without prepared geometries. With two
+    // reservations, the first grows by half of their memory before the second fails to, and
+    // shrinks again.
     #[rstest]
     #[tokio::test]
     async fn multi_partition_does_not_prepare_build_geometries_whose_memory_it_cannot_reserve(
         #[values(SpatialLibrary::Tg, SpatialLibrary::Geos)] library: SpatialLibrary,
         #[values(SpatialRelationType::Contains, SpatialRelationType::Intersects)]
         relation_type: SpatialRelationType,
+        #[values(1, 2)] num_reservations: usize,
     ) -> Result<()> {
         let predicate = relation_predicate(relation_type);
         let (_, prepared_build_mem) = polygon_provider(library, &predicate, 71, None)?;
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(prepared_build_mem - 1));
-        let (provider, _) = polygon_provider(library, &predicate, 71, Some(&pool))?;
+        let (provider, _) = polygon_provider_with(
+            library,
+            &predicate,
+            71,
+            1,
+            Some((&pool, &vec![0; num_reservations])),
+        )?;
 
         let index = provider
             .build_or_wait_for_index(0)
@@ -1086,27 +1138,72 @@ mod tests {
         Ok(())
     }
 
+    // The reservations that hold the least grow to a common level, which the next one reaches
+    // or exceeds, and those at the level after the division of the rest grow by one more.
+    #[rstest]
+    #[case(&[], 10, None)]
+    #[case(&[5], 10, Some(vec![10]))]
+    #[case(&[0, 0, 0, 0], 10, Some(vec![3, 3, 2, 2]))]
+    #[case(&[8, 0], 4, Some(vec![0, 4]))]
+    #[case(&[8, 0], 10, Some(vec![1, 9]))]
+    #[case(&[8, 4, 0], 6, Some(vec![0, 1, 5]))]
+    #[case(&[3, 3], usize::MAX, Some(vec![usize::MAX / 2 - 2, usize::MAX / 2 - 3]))]
+    fn leveling_increments_raise_the_reservations_that_hold_the_least(
+        #[case] sizes: &[usize],
+        #[case] amount: usize,
+        #[case] increments: Option<Vec<usize>>,
+    ) {
+        assert_eq!(leveling_increments(sizes, amount), increments);
+    }
+
     // The memory of the prepared build geometries of a spatial partition is charged to the
     // build side, whose reservations the join holds until all spatial partitions are joined,
-    // and not taken from the memory that the pool keeps for other consumers. The reservation
-    // of the build side that holds the least grows: under a pool that limits each consumer
-    // that can spill to its share, here half of the pool, it can grow the most.
+    // and not taken from the memory that the pool keeps for other consumers. It is spread over
+    // the reservations of the build side, raising those that hold the least to a common level,
+    // so that a pool that limits each consumer that can spill to its share fits it whenever
+    // the shares of the build side do. Sizes are in quarters of the prepared build memory.
+    #[rstest]
+    // Four empty reservations, whose shares are each half of it, take a quarter each.
+    #[case(8, &[0, 0, 0, 0], &[1, 1, 1, 1])]
+    // The empty reservation rises to the size of the other.
+    #[case(12, &[4, 0], &[4, 4])]
+    // The two that hold the least rise to a common level below the size of the third.
+    #[case(12, &[4, 2, 0], &[4, 3, 3])]
     #[tokio::test]
-    async fn multi_partition_grows_the_build_side_reservation_that_holds_the_least() -> Result<()> {
+    async fn multi_partition_spreads_prepared_build_memory_over_the_build_side_reservations(
+        #[case] pool_quarters: usize,
+        #[case] initial_quarters: &[usize],
+        #[case] final_quarters: &[usize],
+    ) -> Result<()> {
         let predicate = relation_predicate(SpatialRelationType::Contains);
         let (_, prepared_build_mem) = polygon_provider(SpatialLibrary::Geos, &predicate, 71, None)?;
+        let quarters = |count: usize| count * prepared_build_mem / 4;
         let tracking = Arc::new(TrackConsumersPool::new(
-            FairSpillPool::new(prepared_build_mem * 3),
+            FairSpillPool::new(quarters(pool_quarters)),
             NonZeroUsize::new(5).unwrap(),
         ));
         let pool: Arc<dyn MemoryPool> = Arc::clone(&tracking) as _;
+        let initial: Vec<usize> = initial_quarters.iter().map(|q| quarters(*q)).collect();
         let (provider, _) = polygon_provider_with(
             SpatialLibrary::Geos,
             &predicate,
             71,
             1,
-            Some((&pool, &[prepared_build_mem, 0])),
+            Some((&pool, &initial)),
         )?;
+        let reserved = || -> Vec<usize> {
+            let metrics = tracking.metrics();
+            (0..initial.len())
+                .map(|k| {
+                    let consumer = metrics
+                        .iter()
+                        .find(|consumer| consumer.name == build_side_consumer(k))
+                        .expect("the consumer is registered");
+                    assert!(consumer.can_spill);
+                    consumer.reserved
+                })
+                .collect()
+        };
 
         let index = provider
             .build_or_wait_for_index(0)
@@ -1116,20 +1213,21 @@ mod tests {
             index.get_actual_execution_mode(),
             ExecutionMode::PrepareBuild
         );
-        let mut charged: Vec<(String, bool, usize)> = tracking
-            .metrics()
-            .into_iter()
-            .filter(|consumer| consumer.reserved > 0)
-            .map(|consumer| (consumer.name, consumer.can_spill, consumer.reserved))
-            .collect();
-        charged.sort();
+        let grown = reserved();
         assert_eq!(
-            charged,
-            vec![
-                (build_side_consumer(0), true, prepared_build_mem),
-                (build_side_consumer(1), true, prepared_build_mem),
-            ]
+            grown.iter().sum::<usize>(),
+            initial.iter().sum::<usize>() + prepared_build_mem
         );
+        for (size, q) in zip(&grown, final_quarters) {
+            assert!(
+                size.abs_diff(q * prepared_build_mem / 4) <= 1,
+                "{grown:?} is not {final_quarters:?} quarters of {prepared_build_mem}"
+            );
+        }
+
+        provider.dispose_index(0);
+        drop(index);
+        assert_eq!(reserved(), initial);
         Ok(())
     }
 
