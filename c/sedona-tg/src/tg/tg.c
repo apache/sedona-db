@@ -1198,6 +1198,58 @@ static bool point_on_segment(struct tg_point p, struct tg_segment s) {
     return collinear(s.a.x, s.a.y, s.b.x, s.b.y, p.x, p.y);
 }
 
+// Returns the exact sign of the cross product (b-a) x (c-a): 1 when c is left
+// of the line through a and b, -1 when it is right, and 0 when it is on it.
+// Shewchuk's error bound decides most cases in plain arithmetic. Otherwise the
+// cross product is expanded into products of the input coordinates, each
+// product is split exactly into two doubles with fma, and the parts are summed
+// with Shewchuk's grow-expansion, so nearly collinear points are not rounded
+// onto the line.
+static int orient_exact(struct tg_point a, struct tg_point b,
+    struct tg_point c)
+{
+    double detleft = (a.x - c.x) * (b.y - c.y);
+    double detright = (a.y - c.y) * (b.x - c.x);
+    double det = detleft - detright;
+    double detsum = fabs(detleft) + fabs(detright);
+    if ((detleft > 0) != (detright > 0) || detleft == 0 || detright == 0 ||
+        fabs(det) > (3.0 + 16.0 * 0x1p-53) * 0x1p-53 * detsum)
+    {
+        return (det > 0) - (det < 0);
+    }
+    double factors[6][2] = {
+        { b.x, c.y }, { -b.x, a.y }, { -a.x, c.y },
+        { -b.y, c.x }, { b.y, a.x }, { a.y, c.x },
+    };
+    double sum[12];
+    int n = 0;
+    for (int i = 0; i < 12; i++) {
+        double x = factors[i/2][0];
+        double y = factors[i/2][1];
+        double p = x * y;
+        double q = i%2 == 0 ? p : fma(x, y, -p);
+        for (int j = 0; j < n; j++) {
+            double s = q + sum[j];
+            double sv = s - q;
+            sum[j] = (q - (s - sv)) + (sum[j] - sv);
+            q = s;
+        }
+        sum[n++] = q;
+    }
+    for (int i = n-1; i >= 0; i--) {
+        if (sum[i] != 0) {
+            return sum[i] > 0 ? 1 : -1;
+        }
+    }
+    return 0;
+}
+
+// Like point_on_segment, but p must be exactly on the segment.
+static bool point_on_segment_exact(struct tg_point p, struct tg_segment s) {
+    return tg_rect_covers_point(tg_segment_rect(s), p) &&
+        orient_exact(s.a, s.b, p) == 0;
+}
+
 static enum tg_raycast_result raycast(struct tg_segment seg,
     struct tg_point p)
 {
@@ -3598,8 +3650,10 @@ static bool segment_touches0(struct tg_segment seg,
     if (!collinear(seg.a.x, seg.a.y, seg.b.x, seg.b.y, b.x, b.y)) {
         return true;
     }
-    // A zero-length segment {a, b} has no direction to overlap with.
-    bool overlaps = !pteq(a, b) && tg_segment_covers_point(seg, b);
+    // A zero-length segment {a, b} has no direction to overlap with. The
+    // overlap must be exact, or nearly collinear lines that only share a
+    // point would stop touching.
+    bool overlaps = !pteq(a, b) && point_on_segment_exact(b, seg);
     if (pteq(seg.a, a)) {
         return !tg_segment_covers_point((struct tg_segment){ a, b }, seg.b) &&
                !overlaps;
