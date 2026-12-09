@@ -36,5 +36,9 @@ their pixel data into the raster value itself.
 ## Examples
 
 ```sql
-SELECT RS_BandPath(RS_FromPath('../../../submodules/sedona-testing/data/raster/test4.tiff'));
+SELECT RS_BandPath(
+  RS_FromPath(
+    'https://raw.githubusercontent.com/apache/sedona-testing/e507cd5b594e2f2b8b4fda568b5ece478490c3dd/data/raster/test4.tiff'
+  )
+);
 ```

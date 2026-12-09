@@ -47,7 +47,9 @@ SELECT RS_MetaData(RS_Example());
 SELECT meta."gridWidth", meta."gridHeight"
 FROM (
   SELECT RS_MetaData(
-    RS_FromPath('../../../submodules/sedona-testing/data/raster/test1.tiff')
+    RS_FromPath(
+      'https://raw.githubusercontent.com/apache/sedona-testing/e507cd5b594e2f2b8b4fda568b5ece478490c3dd/data/raster/test1.tiff'
+    )
   ) AS meta
 ) q;
 ```
