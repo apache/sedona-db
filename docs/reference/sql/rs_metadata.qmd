@@ -47,7 +47,7 @@ SELECT RS_MetaData(RS_Example());
 SELECT meta."gridWidth", meta."gridHeight"
 FROM (
   SELECT RS_MetaData(
-    RS_FromPath('https://download.osgeo.org/geotiff/samples/gdal_eg/cea.tif')
+    RS_FromPath('../../../submodules/sedona-testing/data/raster/test1.tiff')
   ) AS meta
 ) q;
 ```
