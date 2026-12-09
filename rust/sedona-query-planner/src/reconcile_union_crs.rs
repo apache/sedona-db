@@ -128,7 +128,7 @@ fn reconcile_geometry_field(union_field: &Field, input_fields: &[Field]) -> Resu
         return Ok(None);
     };
 
-    let reconciled_ty = first.with_crs(reconciled_crs);
+    let reconciled_ty = first.with_crs(reconciled_crs)?;
 
     let template = reconciled_ty.to_storage_field(union_field.name(), union_field.is_nullable())?;
     // Storage DataType is already unified by Union; only metadata needs restoring.
