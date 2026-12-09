@@ -1355,14 +1355,14 @@ mod tests {
             // Test original implementation
             let dist = Euclidean.distance(&p, &poly);
             // 0.41036467732879783 <-- Shapely
-            assert_relative_eq!(dist, 0.41036467732879767);
+            assert_relative_eq!(dist, 0.41036467732879767, epsilon = f64::EPSILON);
 
             // Test generic implementation
             let generic_dist = p.distance_ext(&poly);
-            assert_relative_eq!(generic_dist, 0.41036467732879767);
+            assert_relative_eq!(generic_dist, 0.41036467732879767, epsilon = f64::EPSILON);
 
             // Ensure both implementations agree
-            assert_relative_eq!(dist, generic_dist);
+            assert_relative_eq!(dist, generic_dist, epsilon = f64::EPSILON);
         }
 
         #[test]
