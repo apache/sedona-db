@@ -119,7 +119,9 @@ An error is returned if exactly one of them has a CRS.
 
 ```sql
 WITH r AS (
-  SELECT RS_FromPath('https://download.osgeo.org/geotiff/samples/gdal_eg/cea.tif') AS raster
+  SELECT RS_FromPath(
+    'https://raw.githubusercontent.com/apache/sedona-testing/e507cd5b594e2f2b8b4fda568b5ece478490c3dd/data/raster/test1.tiff'
+  ) AS raster
 )
 SELECT RS_Width(
   RS_AsRaster(

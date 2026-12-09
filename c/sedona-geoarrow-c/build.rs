@@ -20,6 +20,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/geoarrow/fast_float.h");
     println!("cargo:rerun-if-changed=src/geoarrow/geoarrow.c");
     println!("cargo:rerun-if-changed=src/geoarrow/geoarrow.h");
+    println!("cargo:rerun-if-changed=src/geoarrow/ryu/common.h");
     println!("cargo:rerun-if-changed=src/geoarrow/ryu/d2s.c");
     println!("cargo:rerun-if-changed=src/geoarrow/ryu/ryu.h");
     println!("cargo:rerun-if-changed=src/nanoarrow/nanoarrow.c");

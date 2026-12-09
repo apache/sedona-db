@@ -19,7 +19,7 @@ use arrow_array::{
     builder::{BinaryBuilder, NullBufferBuilder, OffsetBufferBuilder},
 };
 use arrow_schema::{DataType, FieldRef};
-use datafusion_common::{Result, config::ConfigOptions};
+use datafusion_common::{Result, ScalarValue, config::ConfigOptions};
 use datafusion_expr::{ColumnarValue, Volatility};
 use geo_traits::{
     GeometryCollectionTrait, GeometryTrait, GeometryType, MultiLineStringTrait, MultiPointTrait,
@@ -194,7 +194,12 @@ impl SedonaScalarKernel for STGeometries {
             Ok(())
         })?;
 
-        executor.finish(Arc::new(builder.finish(&input)?))
+        let lists = Arc::new(builder.finish(&input)?);
+        // Retain the list item field (including its GeoArrow metadata) for scalar inputs.
+        Ok(match &args[0] {
+            ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::List(lists)),
+            ColumnarValue::Array(_) => ColumnarValue::Array(lists),
+        })
     }
 
     fn invoke_batch(
@@ -242,10 +247,10 @@ mod tests {
         let expected_item = output_item_type(&sedona_type)
             .to_storage_field("item", true)
             .unwrap();
-        assert_eq!(
-            tester.return_type().unwrap(),
-            SedonaType::Arrow(DataType::List(expected_item.into()))
-        );
+        let expected = DataType::List(expected_item.into());
+        assert_eq!(tester.return_type().unwrap().storage_type(), &expected);
+        let members = tester.invoke_scalar("MULTIPOINT (1 2, 3 4)").unwrap();
+        assert_eq!(members.data_type(), expected);
     }
 
     #[rstest]

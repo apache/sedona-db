@@ -55,7 +55,8 @@ main() {
   done
 
   sed -i.bak 's/geoarrow_type.h/geoarrow.h/' src/geoarrow/double_parse_fast_float.cc
-  sed -i.bak 's/geoarrow_type.h/geoarrow.h/' src/geoarrow/ryu/common.h
+  # decimalLength9 takes a uint32_t, so its nonnegative assertion is redundant.
+  sed -i.bak -e 's/geoarrow_type.h/geoarrow.h/' -e '/^  assert(v >= 0);$/d' src/geoarrow/ryu/common.h
   rm src/geoarrow/*.bak
   rm src/geoarrow/ryu/*.bak
 }

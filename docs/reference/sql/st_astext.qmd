@@ -32,7 +32,10 @@ kernels:
           Number of digits after the decimal point, from 0 to 16. Rounds coordinates
           and removes trailing zeros. Omitting this argument preserves full precision.
   - returns: string
-    args: [geography, max_decimal_digits]
+    args:
+      - geography
+      - name: max_decimal_digits
+        type: integer
 ---
 
 ## Description
