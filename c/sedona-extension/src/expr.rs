@@ -32,6 +32,8 @@ use datafusion_execution::{
 };
 use datafusion_expr::{AggregateUDF, Expr, HigherOrderUDF, ScalarUDF, WindowUDF};
 use datafusion_physical_expr::PhysicalExpr;
+#[cfg(feature = "protobuf")]
+use sedona_common::DATAFUSION_PROTO_VERSION;
 use sedona_common::{sedona_internal_datafusion_err, sedona_internal_err};
 
 pub use sedona_expr::placeholder_udf::{
@@ -204,13 +206,13 @@ unsafe fn check_expr_property_args(
         }
         let bytes = std::slice::from_raw_parts(args, args_len);
         return match serde_json::from_slice::<ProtobufArgs>(bytes) {
-            Ok(args) if args.version == datafusion::DATAFUSION_VERSION => ERRNO_OK,
+            Ok(args) if args.version == DATAFUSION_PROTO_VERSION => ERRNO_OK,
             Ok(args) => {
                 set_ffi_error!(
                     err,
                     "Requested DataFusion version {}, producer uses {}",
                     args.version,
-                    datafusion::DATAFUSION_VERSION
+                    DATAFUSION_PROTO_VERSION
                 );
                 libc::EPROTONOSUPPORT
             }
@@ -655,7 +657,7 @@ pub fn get_expr_view_bytes_property(expr: &SedonaCExprView, property: &str) -> R
                 "datafusion_expr_protobuf" | "datafusion_physical_expr_protobuf"
             ) {
                 static ARGS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-                    serde_json::json!({ "version": datafusion::DATAFUSION_VERSION }).to_string()
+                    serde_json::json!({ "version": DATAFUSION_PROTO_VERSION }).to_string()
                 });
                 let mut versioned_out = FFI_ArrowArray::empty();
                 let mut versioned_err = SedonaCError::default();

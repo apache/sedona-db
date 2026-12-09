@@ -23,3 +23,7 @@ pub mod error;
 pub mod option;
 
 pub use option::*;
+
+/// DataFusion version used for protobuf expression exchange across the FFI boundary.
+/// Keep this in sync with the workspace's exact `datafusion-proto` dependency.
+pub const DATAFUSION_PROTO_VERSION: &str = "55.2.0";

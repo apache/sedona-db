@@ -99,7 +99,8 @@ datafusion = { version = "55.2.0", default-features = false }
 datafusion-catalog = { version = "55.2.0" }
 datafusion-common = { version = "55.2.0", default-features = false }
 datafusion-common-runtime = { version = "55.2.0", default-features = false }
-datafusion-proto = { version = "55.2.0", default-features = false }
+# Keep this exact version in sync with sedona_common::DATAFUSION_PROTO_VERSION.
+datafusion-proto = { version = "=55.2.0", default-features = false }
 datafusion-datasource = { version = "55.2.0", default-features = false }
 datafusion-datasource-parquet = { version = "55.2.0" }
 datafusion-execution = { version = "55.2.0", default-features = false }
