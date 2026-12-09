@@ -77,7 +77,12 @@ impl ArgMatcher {
             }
         }
 
-        Ok(Some(self.out_type.with_crs(out_crs)))
+        match &self.out_type {
+            SedonaType::Wkb(..) | SedonaType::WkbLarge(..) | SedonaType::WkbView(..) => {
+                Ok(Some(self.out_type.with_crs(out_crs)?))
+            }
+            _ => Ok(Some(self.out_type.clone())),
+        }
     }
 
     /// Check for an input type match
