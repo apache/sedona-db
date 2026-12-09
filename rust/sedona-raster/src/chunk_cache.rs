@@ -62,19 +62,20 @@
 //! lease, so the lease drops exactly when the last clone does. The drop
 //! decrements the entry's lease count; at zero the entry's bytes join the
 //! idle total and idle entries are evicted down to the budget there and
-//! then, on the dropping thread. Going idle also records the entry in an
-//! index of the idle entries, in the order they went idle, and eviction
-//! walks that index rather than the whole map, so a release that must
-//! make room goes straight to an idle entry instead of scanning past
-//! entries still shared with in-flight batches. The index's order is the
-//! entries' least-recently-used order: an entry is only ever touched by
-//! taking a lease on it, which ends its idleness and removes it from the
-//! index, so nothing is ever promoted while it sits there. A lease can drop on any thread, so the
-//! eviction it triggers takes the cache lock from there; evicting drops
-//! the cache's own copy of the bytes, never a lease, so it cannot
-//! re-enter the cache under its own lock. An entry evicted or replaced
-//! while leased stays readable through its leases, whose drops then find
-//! no matching entry and do nothing.
+//! then, on the dropping thread. The idle index holds the key and entry
+//! identity of every idle entry, including entries with zero capacity, in
+//! the same LRU order as the entries map. Taking a first lease removes the
+//! index record. A release moves the entry at its key to the most recently
+//! used end of both lists if the entry is idle afterwards, even when a
+//! stale identity leaves the replacement's lease count unchanged.
+//! Eviction checks each candidate's identity and lease count and walks
+//! only the idle index, regardless of the number of shared entries.
+//!
+//! Stored and incoming buffers can themselves be leases on this cache.
+//! Discarded buffers are dropped only after releasing the cache lock, on
+//! eviction, replacement, clear, and when an existing entry wins an
+//! insert. Their destructors can then safely take the lock to release a
+//! lease. A lease keeps its bytes readable even after its entry is gone.
 //!
 //! This is also why the structure is a plain map and LRU list rather than
 //! an off-the-shelf cache: a weigher fixed at insert time cannot see
@@ -99,9 +100,8 @@
 //! With a [`MemoryPool`], each cached allocation is claimed via
 //! [`Buffer::claim`] so the pool charges it until the allocation is
 //! actually freed — when the last holder drops, not when the cache
-//! evicts. Arrow's pool interface accounts but cannot refuse, so the
-//! cache checks [`MemoryPool::available`] before inserting and skips the
-//! insert when the pool is full; a load never fails because of the cache.
+//! evicts. Before inserting, the cache checks the pool's remaining room
+//! and skips the insert if it would exceed the pool's capacity.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -226,32 +226,11 @@ struct Entry {
     leases: usize,
 }
 
-impl Entry {
-    /// Take a lease out on this entry and return the weight that moves
-    /// from the idle total to the shared total — the entry's weight when
-    /// it was idle, zero when it was already shared.
-    fn take_lease(&mut self) -> usize {
-        let moved = if self.leases == 0 {
-            Inner::weight(&self.chunk)
-        } else {
-            0
-        };
-        self.leases += 1;
-        moved
-    }
-}
-
 struct Inner {
-    /// Most-recently used first; eviction walks from the other end.
+    /// All entries in most-recently-used order.
     entries: LruCache<ChunkKey, Entry>,
-    /// The entries with no lease outstanding, by entry id, in the order
-    /// they went idle. That order is their least-recently-used order: an
-    /// entry is only ever touched by taking a lease on it, and taking a
-    /// lease ends its idleness (and removes it here), so nothing promotes
-    /// an entry while it sits in this index. Eviction walks this index
-    /// and so goes straight to an idle entry, however many entries are
-    /// shared — a batch releasing thousands of buffers over a small
-    /// budget must not rescan the shared ones on every release.
+    /// The idle subset of `entries`, in the same order, mapping keys to
+    /// entry ids. Eviction starts at the least-recently-used end here.
     idle: LruCache<ChunkKey, u64>,
     max_bytes: usize,
     evictions: u64,
@@ -269,53 +248,55 @@ impl Inner {
         chunk.bytes.capacity()
     }
 
-    /// Evict idle entries, least recently used first, until at least
-    /// `needed` bytes have been freed or no idle entry is left, and return
-    /// the bytes freed. Only the idle index is walked: shared entries are
-    /// not in it, since dropping the cache's reference to one frees
-    /// nothing.
-    fn evict_idle(&mut self, needed: usize) -> usize {
-        let mut freed = 0usize;
-        let victims: Vec<ChunkKey> = self
-            .idle
-            .iter()
-            .rev()
-            .take_while(|(key, _)| {
-                let take = freed < needed;
-                if take {
-                    freed += self.entries.peek(key).map_or(0, |e| Self::weight(&e.chunk));
-                }
-                take
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in victims {
-            self.idle.pop(&key);
-            if let Some(entry) = self.entries.pop(&key) {
-                self.idle_bytes -= Self::weight(&entry.chunk);
-                self.evictions += 1;
+    /// Promote the entry and take a lease, updating both byte totals and
+    /// the idle index on the first lease regardless of weight.
+    fn take_lease(&mut self, key: &ChunkKey) -> Option<&Entry> {
+        let entry = self.entries.get_mut(key)?;
+        if entry.leases == 0 {
+            self.idle.pop(key);
+            let weight = Self::weight(&entry.chunk);
+            self.idle_bytes -= weight;
+            self.shared_bytes += weight;
+        }
+        entry.leases += 1;
+        Some(entry)
+    }
+
+    /// Detach idle entries, least recently used first, until at least
+    /// `needed` bytes are removed or the idle index is exhausted. The
+    /// caller keeps their buffers alive until it has unlocked.
+    fn evict_idle(&mut self, mut needed: usize, discarded: &mut Vec<Buffer>) {
+        while needed > 0 {
+            let Some((key, id)) = self.idle.pop_lru() else {
+                break;
+            };
+            if let Some(entry) = self.entries.peek(&key)
+                && entry.id == id
+                && entry.leases == 0
+            {
+                needed = needed.saturating_sub(Self::weight(&entry.chunk));
+                self.remove(&key, discarded);
             }
         }
-        freed
     }
 
     /// Evict idle entries down to the budget.
-    fn trim(&mut self) {
-        if self.idle_bytes > self.max_bytes {
-            let over = self.idle_bytes - self.max_bytes;
-            self.evict_idle(over);
-        }
+    fn trim(&mut self, discarded: &mut Vec<Buffer>) {
+        self.evict_idle(self.idle_bytes.saturating_sub(self.max_bytes), discarded);
     }
 
     /// Record a release: the entry stored under `key` as `id` has one
     /// fewer buffer outstanding. At zero the entry goes idle and the
-    /// budget is enforced straight away. A release whose entry is gone or
-    /// has been replaced does nothing.
-    fn release(&mut self, key: &ChunkKey, id: u64) {
+    /// budget is enforced straight away. Any entry at `key` is promoted,
+    /// even if the release leaves its lease count unchanged.
+    fn release(&mut self, key: &ChunkKey, id: u64, discarded: &mut Vec<Buffer>) {
         let Some(entry) = self.entries.get_mut(key) else {
             return;
         };
         if entry.id != id || entry.leases == 0 {
+            if entry.leases == 0 {
+                self.idle.promote(key);
+            }
             return;
         }
         entry.leases -= 1;
@@ -327,31 +308,45 @@ impl Inner {
         self.shared_bytes -= weight;
         self.idle_bytes += weight;
         self.idle.put(key.clone(), id);
-        self.trim();
+        self.trim(discarded);
     }
 
-    /// Drop the entry for `key`, if any, adjusting the byte totals and
-    /// counting the removal as an eviction.
-    fn remove(&mut self, key: &ChunkKey) -> Option<Entry> {
-        let entry = self.entries.pop(key)?;
+    /// Detach the entry for `key`, if any, adjusting the byte totals and
+    /// deferring the buffer's drop until after unlocking.
+    fn remove(&mut self, key: &ChunkKey, discarded: &mut Vec<Buffer>) {
+        let Some(entry) = self.entries.pop(key) else {
+            return;
+        };
+        let weight = Self::weight(&entry.chunk);
+        discarded.push(entry.chunk.bytes);
         if entry.leases == 0 {
             self.idle.pop(key);
-            self.idle_bytes -= Self::weight(&entry.chunk);
+            self.idle_bytes -= weight;
         } else {
-            self.shared_bytes -= Self::weight(&entry.chunk);
+            self.shared_bytes -= weight;
         }
         self.evictions += 1;
-        Some(entry)
     }
 
-    /// Drop every entry, counting the removals as evictions.
-    fn clear(&mut self) {
-        self.evictions += self.entries.len() as u64;
-        self.entries.clear();
+    /// Reset all bookkeeping and return the entries for drop outside the lock.
+    fn clear(&mut self) -> LruCache<ChunkKey, Entry> {
+        let entries = std::mem::replace(&mut self.entries, LruCache::unbounded());
         self.idle.clear();
         self.idle_bytes = 0;
         self.shared_bytes = 0;
+        self.evictions += entries.len() as u64;
+        entries
     }
+}
+
+/// A Vec also drops the remaining buffers if a destructor panics. The
+/// detached LruCache's destructor would stop at the first panic.
+fn drop_entries(entries: LruCache<ChunkKey, Entry>) {
+    let buffers: Vec<_> = entries
+        .into_iter()
+        .map(|(_, entry)| entry.chunk.bytes)
+        .collect();
+    drop(buffers);
 }
 
 /// The owner of a buffer the cache hands out, built with
@@ -372,7 +367,8 @@ struct Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.upgrade() {
-            lock(&inner).release(&self.key, self.id);
+            let mut discarded = Vec::new();
+            lock(&inner).release(&self.key, self.id, &mut discarded);
         }
     }
 }
@@ -447,30 +443,17 @@ impl RasterChunkCache for InMemoryChunkCache {
         if inner.max_bytes == 0 {
             return None;
         }
-        let mut moved = 0usize;
-        let found = match inner.entries.get_mut(key) {
-            Some(entry) => {
-                moved = entry.take_lease();
-                let bytes = self.leased_buffer(key, entry);
-                Some(CachedChunk {
-                    bytes,
-                    source_shape: entry.chunk.source_shape.clone(),
-                    dim_names: entry.chunk.dim_names.clone(),
-                })
-            }
-            None => None,
-        };
-        if found.is_some() {
+        if let Some(entry) = inner.take_lease(key) {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            if moved > 0 {
-                inner.idle.pop(key);
-            }
-            inner.idle_bytes -= moved;
-            inner.shared_bytes += moved;
+            Some(CachedChunk {
+                source_shape: entry.chunk.source_shape.clone(),
+                dim_names: entry.chunk.dim_names.clone(),
+                bytes: self.leased_buffer(key, entry),
+            })
         } else {
             self.misses.fetch_add(1, Ordering::Relaxed);
+            None
         }
-        found
     }
 
     /// A buffer is shrunk to its length first when nothing else holds it,
@@ -483,95 +466,92 @@ impl RasterChunkCache for InMemoryChunkCache {
     /// An existing entry for the key with the same layout wins over the new
     /// bytes; one with a different layout is stale and is replaced.
     ///
-    /// One lock serves the whole batch; the idle total is a running total
-    /// the leases maintain, not a scan.
+    /// The batch holds the lock across inserts unless it needs to drop
+    /// removed entries to make room in the memory pool. After reacquiring
+    /// the lock, admission rechecks the key, budget, and pool room.
     ///
-    /// An incoming buffer that loses to an existing entry is dropped only
-    /// after the lock has been released: a caller may hand back a buffer
-    /// leased from this very cache (a hit inserted under its own key),
-    /// and dropping it under the lock would run its release, which takes
-    /// the lock again and deadlocks.
+    /// An incoming buffer that loses to an existing entry is also dropped
+    /// after unlocking. If a later item needs pool room, the batch drops
+    /// these buffers along with removed entries before rechecking the pool.
     fn insert_batch(&self, entries: Vec<(ChunkKey, CachedChunk)>) -> Vec<Buffer> {
-        let mut superseded: Vec<Buffer> = Vec::new();
-        let mut inner = lock(&self.inner);
-        if inner.max_bytes == 0 {
-            self.skipped
-                .fetch_add(entries.len() as u64, Ordering::Relaxed);
-            return entries.into_iter().map(|(_, chunk)| chunk.bytes).collect();
-        }
-
-        let budget = inner.max_bytes;
         let mut out = Vec::with_capacity(entries.len());
-        for (key, mut chunk) in entries {
-            let mut moved = 0usize;
-            let mut leased: Option<Buffer> = None;
-            let mut stale = false;
-            if let Some(existing) = inner.entries.get_mut(&key) {
-                if existing.chunk.same_layout(&chunk) {
-                    moved = existing.take_lease();
-                    leased = Some(self.leased_buffer(&key, existing));
-                } else {
-                    stale = true;
+        let mut discarded = Vec::new();
+        let mut entries = entries.into_iter();
+        let mut pending;
+        // Unlock before dropping the current input, unprocessed inputs,
+        // discarded buffers or leased outputs, including during unwind.
+        let mut inner = lock(&self.inner);
+        'next_entry: for input in &mut entries {
+            pending = Some(input);
+            let mut tried_pool_eviction = false;
+            loop {
+                let budget = inner.max_bytes;
+                if budget == 0 {
+                    break;
                 }
-            }
-            if let Some(buffer) = leased {
-                if moved > 0 {
-                    inner.idle.pop(&key);
-                }
-                inner.idle_bytes -= moved;
-                inner.shared_bytes += moved;
-                out.push(buffer);
-                superseded.push(chunk.bytes);
-                continue;
-            }
-            if stale {
-                inner.remove(&key);
-            }
 
-            chunk.bytes.shrink_to_fit();
-            let weight = Inner::weight(&chunk);
-            if weight > budget {
-                self.skipped.fetch_add(1, Ordering::Relaxed);
-                out.push(chunk.bytes);
-                continue;
-            }
-            if inner.idle_bytes + weight > budget {
-                let over = inner.idle_bytes + weight - budget;
-                inner.evict_idle(over);
-            }
-            if let Some(pool) = &self.pool {
-                // Idle entries are the cache's to give back: evicting them
-                // releases their reservations, so make room in the pool the
-                // same way as in the budget before giving up.
-                let room = pool_room(pool.as_ref());
-                if room < weight {
-                    inner.evict_idle(weight - room);
+                let (key, chunk) = pending.as_mut().expect("pending input");
+                let key = &*key;
+                if let Some(existing) = inner.entries.peek(key) {
+                    if existing.chunk.same_layout(chunk) {
+                        let entry = inner.take_lease(key).expect("existing entry");
+                        out.push(self.leased_buffer(key, entry));
+                        discarded.push(pending.take().expect("pending input").1.bytes);
+                        continue 'next_entry;
+                    }
+                    inner.remove(key, &mut discarded);
                 }
-                if pool_room(pool.as_ref()) < weight {
-                    self.skipped.fetch_add(1, Ordering::Relaxed);
-                    out.push(chunk.bytes);
-                    continue;
-                }
-                chunk.bytes.claim(pool.as_ref());
-            }
 
-            let id = inner.next_id;
-            inner.next_id += 1;
-            inner.shared_bytes += weight;
-            inner.entries.put(
-                key.clone(),
-                Entry {
-                    chunk,
-                    id,
-                    leases: 1,
-                },
-            );
-            let entry = inner.entries.get(&key).expect("one entry per key");
-            out.push(self.leased_buffer(&key, entry));
-            self.inserts.fetch_add(1, Ordering::Relaxed);
+                chunk.bytes.shrink_to_fit();
+                let weight = Inner::weight(chunk);
+                if weight > budget {
+                    break;
+                }
+                let over_budget = inner.idle_bytes.saturating_sub(budget - weight);
+                inner.evict_idle(over_budget, &mut discarded);
+                if let Some(pool) = &self.pool {
+                    let room = pool_room(pool.as_ref());
+                    if room < weight {
+                        // Give back previous removals before selecting any
+                        // additional victims. Eviction only frees pool room
+                        // once the corresponding allocations are dropped.
+                        if discarded.is_empty() && !tried_pool_eviction {
+                            inner.evict_idle(weight - room, &mut discarded);
+                            tried_pool_eviction = true;
+                        }
+                        if discarded.is_empty() {
+                            break;
+                        }
+                        drop(inner);
+                        discarded.clear();
+                        inner = lock(&self.inner);
+                        continue;
+                    }
+                    chunk.bytes.claim(pool.as_ref());
+                }
+
+                let id = inner.next_id;
+                inner.next_id += 1;
+                inner.shared_bytes += weight;
+                let (key, chunk) = pending.take().expect("pending input");
+                // The key was absent or its stale entry was detached above.
+                inner.entries.put(
+                    key.clone(),
+                    Entry {
+                        chunk,
+                        id,
+                        leases: 1,
+                    },
+                );
+                let entry = inner.entries.peek(&key).expect("inserted entry");
+                out.push(self.leased_buffer(&key, entry));
+                self.inserts.fetch_add(1, Ordering::Relaxed);
+                continue 'next_entry;
+            }
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+            out.push(pending.take().expect("pending input").1.bytes);
         }
         drop(inner);
-        drop(superseded);
         out
     }
 
@@ -580,28 +560,32 @@ impl RasterChunkCache for InMemoryChunkCache {
     }
 
     fn set_max_bytes(&self, max_bytes: usize) {
+        let mut discarded = Vec::new();
         let mut inner = lock(&self.inner);
         inner.max_bytes = max_bytes;
         if max_bytes == 0 {
-            inner.clear();
-            return;
+            let entries = inner.clear();
+            drop(inner);
+            drop_entries(entries);
+        } else {
+            inner.trim(&mut discarded);
         }
-        inner.trim();
     }
 
     /// Idle entries over the budget go, least recently used first.
     /// Releases already keep the idle total at the budget, so this is a
     /// checkpoint rather than the mechanism.
     fn trim(&self) {
+        let mut discarded = Vec::new();
         let mut inner = lock(&self.inner);
         if inner.max_bytes > 0 {
-            inner.trim();
+            inner.trim(&mut discarded);
         }
     }
 
     fn clear(&self) {
-        let mut inner = lock(&self.inner);
-        inner.clear();
+        let entries = lock(&self.inner).clear();
+        drop_entries(entries);
     }
 
     /// The idle and shared byte counts are the running totals the leases
@@ -671,9 +655,8 @@ fn pool_room(pool: &dyn MemoryPool) -> usize {
     pool.capacity().saturating_sub(pool.used())
 }
 
-/// A poisoned lock means another insert panicked mid-update; the map is
-/// still consistent (every mutation is a single `put`/`pop`), so recover
-/// rather than propagate.
+/// Pool hooks run between cache updates, and unwinding unlocks before
+/// dropping buffers. The bookkeeping is safe to use after such a panic.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -683,7 +666,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
 
     fn key(name: &str) -> ChunkKey {
         ChunkKey {
@@ -698,6 +684,18 @@ mod tests {
             source_shape: vec![len as i64],
             dim_names: vec!["x".to_string()],
         }
+    }
+
+    fn assert_completes(f: impl FnOnce() + Send + 'static) {
+        let (done, completed) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            f();
+            let _ = done.send(());
+        });
+        if let Err(RecvTimeoutError::Timeout) = completed.recv_timeout(Duration::from_secs(5)) {
+            panic!("cache operation timed out");
+        }
+        worker.join().unwrap();
     }
 
     #[test]
@@ -1008,6 +1006,126 @@ mod tests {
     }
 
     #[test]
+    fn a_superseded_input_frees_pool_room_for_a_later_batch_item() {
+        let pool = Arc::new(CappedPool {
+            capacity: 100,
+            used: Arc::new(AtomicUsize::new(0)),
+        });
+        let cache = InMemoryChunkCache::new(1024).with_memory_pool(pool.clone());
+        let existing = cache.insert(key("a"), chunk(40));
+        let duplicate = chunk(40);
+        duplicate.bytes.claim(pool.as_ref());
+        assert_eq!(pool.used(), 80);
+
+        let returned = cache.insert_batch(vec![(key("a"), duplicate), (key("b"), chunk(40))]);
+        assert!(returned[0].ptr_eq(&existing));
+        assert!(cache.get(&key("b")).is_some());
+        let stats = cache.stats();
+        assert_eq!((stats.inserts, stats.skipped, stats.evictions), (2, 0, 0));
+        assert_eq!(pool.used(), 80);
+    }
+
+    #[test]
+    fn a_panicking_pool_hook_unlocks_before_batch_buffers_drop() {
+        #[derive(Debug)]
+        struct PanickingPool(CappedPool);
+
+        impl MemoryPool for PanickingPool {
+            fn reserve(&self, size: usize) -> Box<dyn arrow_buffer::MemoryReservation> {
+                assert_ne!(size, 20, "injected reserve panic");
+                self.0.reserve(size)
+            }
+
+            fn available(&self) -> isize {
+                self.0.available()
+            }
+
+            fn used(&self) -> usize {
+                self.0.used()
+            }
+
+            fn capacity(&self) -> usize {
+                self.0.capacity()
+            }
+        }
+
+        assert_completes(|| {
+            let cache = InMemoryChunkCache::new(1024);
+            drop(cache.insert(key("source"), chunk(20)));
+            let input = cache.get(&key("source")).unwrap();
+            let unprocessed = cache.get(&key("source")).unwrap();
+            let cache = cache.with_memory_pool(Arc::new(PanickingPool(CappedPool {
+                capacity: 1024,
+                used: Arc::new(AtomicUsize::new(0)),
+            })));
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                cache.insert_batch(vec![
+                    (key("first"), chunk(10)),
+                    (key("alias"), input),
+                    (key("unprocessed"), unprocessed),
+                ])
+            }));
+            assert!(result.is_err());
+            let stats = cache.stats();
+            assert_eq!(
+                (stats.entries, stats.idle_bytes, stats.shared_bytes),
+                (2, 30, 0)
+            );
+            drop(cache.insert(key("fresh"), chunk(5)));
+            assert_eq!(cache.stats().idle_bytes, 35);
+        });
+    }
+
+    #[test]
+    fn clear_resets_the_cache_even_if_a_buffer_destructor_panics() {
+        struct PanickingOwner([u8; 10]);
+
+        impl Drop for PanickingOwner {
+            fn drop(&mut self) {
+                panic!("injected buffer destructor panic");
+            }
+        }
+
+        let pool = Arc::new(CappedPool {
+            capacity: 1024,
+            used: Arc::new(AtomicUsize::new(0)),
+        });
+        let cache = InMemoryChunkCache::new(1024).with_memory_pool(pool.clone());
+        let owner = Arc::new(PanickingOwner([7; 10]));
+        let ptr = std::ptr::NonNull::from(&owner.0).cast();
+        // SAFETY: the bytes belong to the owner, which the buffer retains.
+        let bytes = unsafe { Buffer::from_custom_allocation(ptr, 10, owner) };
+        drop(cache.insert(
+            key("panicking"),
+            CachedChunk {
+                bytes,
+                source_shape: vec![10],
+                dim_names: vec!["x".to_string()],
+            },
+        ));
+        let held = cache.insert(key("shared"), chunk(20));
+        drop(cache.insert(key("idle"), chunk(30)));
+
+        assert!(catch_unwind(AssertUnwindSafe(|| cache.clear())).is_err());
+        let stats = cache.stats();
+        assert_eq!(
+            (
+                stats.entries,
+                stats.evictions,
+                stats.idle_bytes,
+                stats.shared_bytes
+            ),
+            (0, 3, 0, 0)
+        );
+        assert!(lock(&cache.inner).idle.is_empty());
+        assert_eq!(pool.used(), 20);
+        drop(held);
+        assert_eq!(pool.used(), 0);
+        drop(cache.insert(key("fresh"), chunk(5)));
+        assert_eq!(cache.stats().idle_bytes, 5);
+    }
+
+    #[test]
     fn a_release_evicts_down_to_the_budget_without_a_trim_or_insert() {
         let cache = InMemoryChunkCache::new(200);
         let held_a = cache.insert(key("a"), chunk(100));
@@ -1078,6 +1196,109 @@ mod tests {
         );
         drop(new);
         assert_eq!(cache.stats().idle_bytes, 12);
+    }
+
+    #[test]
+    fn a_stale_release_promotes_the_idle_replacement() {
+        let cache = InMemoryChunkCache::new(100);
+        let old = cache.insert(key("a"), chunk(5));
+        drop(cache.insert(key("a"), chunk(10)));
+        drop(cache.insert(key("peer"), chunk(10)));
+
+        drop(old);
+        cache.set_max_bytes(10);
+        assert!(cache.get(&key("peer")).is_none());
+        assert_eq!(cache.get(&key("a")).unwrap().bytes.len(), 10);
+        assert_eq!(cache.stats().idle_bytes, 10);
+    }
+
+    #[test]
+    fn removing_an_entry_that_stores_a_lease_does_not_deadlock() {
+        assert_completes(|| {
+            let cache = InMemoryChunkCache::new(25);
+            let store_alias = || {
+                drop(cache.insert(key("a"), chunk(10)));
+                let hit = cache.get(&key("a")).unwrap();
+                drop(cache.insert(key("b"), hit));
+            };
+
+            store_alias();
+            let stats = cache.stats();
+            assert_eq!((stats.idle_bytes, stats.shared_bytes), (10, 10));
+            cache.clear();
+            assert_eq!(cache.stats().entries, 0);
+
+            store_alias();
+            let replacement = cache.insert(key("b"), chunk(12));
+            let stats = cache.stats();
+            assert_eq!((stats.idle_bytes, stats.shared_bytes), (10, 12));
+            drop(replacement);
+            cache.clear();
+
+            let held = cache.insert(key("c"), chunk(16));
+            store_alias();
+            // The release evicts idle b, dropping its lease on a. That
+            // release makes a idle and in turn evicts c.
+            drop(held);
+            let stats = cache.stats();
+            assert_eq!(
+                (stats.entries, stats.idle_bytes, stats.shared_bytes),
+                (1, 10, 0)
+            );
+            assert!(cache.get(&key("a")).is_some());
+        });
+    }
+
+    #[test]
+    fn first_lease_on_an_empty_entry_removes_its_idle_record() {
+        for duplicate in [false, true] {
+            let cache = InMemoryChunkCache::new(100);
+            let a = key("a");
+            drop(cache.insert(a.clone(), chunk(0)));
+            assert!(lock(&cache.inner).idle.contains(&a));
+
+            let empty = if duplicate {
+                cache.insert(a.clone(), chunk(0))
+            } else {
+                cache.get(&a).unwrap().bytes
+            };
+            assert!(!lock(&cache.inner).idle.contains(&a));
+            let replacement = cache.insert(a.clone(), chunk(60));
+            drop(cache.insert(key("peer"), chunk(30)));
+            cache.set_max_bytes(10);
+
+            assert!(cache.get(&key("a")).unwrap().bytes.ptr_eq(&replacement));
+            drop(empty);
+            let stats = cache.stats();
+            assert_eq!(
+                (stats.entries, stats.idle_bytes, stats.shared_bytes),
+                (1, 0, 60)
+            );
+        }
+    }
+
+    #[test]
+    fn eviction_skips_idle_records_with_the_wrong_id_or_an_active_lease() {
+        let cache = InMemoryChunkCache::new(200);
+        let held = cache.insert(key("shared"), chunk(100));
+        drop(cache.insert(key("stale"), chunk(30)));
+        {
+            let mut inner = lock(&cache.inner);
+            let shared_id = inner.entries.peek(&key("shared")).unwrap().id;
+            inner.idle.put(key("stale"), shared_id);
+            inner.idle.put(key("shared"), shared_id);
+        }
+        drop(cache.insert(key("peer"), chunk(40)));
+
+        cache.set_max_bytes(35);
+        let stats = cache.stats();
+        assert_eq!(
+            (stats.entries, stats.idle_bytes, stats.shared_bytes),
+            (2, 30, 100)
+        );
+        assert!(lock(&cache.inner).idle.is_empty());
+        assert!(cache.get(&key("peer")).is_none());
+        drop(held);
     }
 
     #[test]
