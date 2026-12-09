@@ -41,9 +41,15 @@ use zarrs_filesystem::FilesystemStore;
 
 #[derive(Default)]
 struct Reads {
+    all: Concurrency,
+    indexes: Concurrency,
+    crop_gets: Mutex<Option<Vec<ShardGet>>>,
+}
+
+#[derive(Default)]
+struct Concurrency {
     active: AtomicUsize,
     peak: AtomicUsize,
-    crop_gets: Mutex<Option<Vec<ShardGet>>>,
 }
 
 struct ShardGet {
@@ -51,15 +57,31 @@ struct ShardGet {
     range: Option<String>,
 }
 
-struct ActiveRead(Arc<Reads>);
+impl Concurrency {
+    fn enter(&self) -> ActiveRead<'_> {
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(active, Ordering::SeqCst);
+        ActiveRead(self)
+    }
+}
 
-impl Drop for ActiveRead {
+struct ActiveRead<'a>(&'a Concurrency);
+
+impl Drop for ActiveRead<'_> {
     fn drop(&mut self) {
         self.0.active.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-async fn assert_subset_io_budget(sharded: bool) {
+struct HttpArray {
+    root: TempDir,
+    uri: String,
+    pixels: Vec<u8>,
+    reads: Arc<Reads>,
+    _server: ServerAbort,
+}
+
+async fn serve_array(sharded: bool) -> HttpArray {
     let tmp = TempDir::new().unwrap();
     let store = Arc::new(FilesystemStore::new(tmp.path()).unwrap());
     let chunk_shape = if sharded { vec![4, 6] } else { vec![2, 3] };
@@ -74,17 +96,29 @@ async fn assert_subset_io_budget(sharded: bool) {
         .store_array_subset(&array.subset_all(), &pixels)
         .unwrap();
 
+    // Each shard in this fixture stores 24 uncompressed u8 pixels followed by its index.
+    let index_range = sharded.then(|| {
+        let file_size = std::fs::metadata(tmp.path().join("pixels/c/0/0"))
+            .unwrap()
+            .len();
+        header::HeaderValue::from_str(&format!("bytes=24-{}", file_size - 1)).unwrap()
+    });
     let reads = Arc::new(Reads::default());
     let tracked = reads.clone();
     let router = Router::new()
         .fallback_service(ServeDir::new(tmp.path()))
         .layer(from_fn(move |req: Request, next: Next| {
             let reads = tracked.clone();
+            let shard_get =
+                req.method() == Method::GET && req.uri().path().starts_with("/pixels/c/");
+            let range = req.headers().get(header::RANGE);
+            let is_index = shard_get
+                && index_range
+                    .as_ref()
+                    .is_some_and(|index| range == Some(index));
             async move {
-                if req.method() == Method::GET
-                    && req.uri().path().contains("/c/")
-                    && let Some(gets) = reads.crop_gets.lock().unwrap().as_mut()
-                {
+                let _index = is_index.then(|| reads.indexes.enter());
+                if shard_get && let Some(gets) = reads.crop_gets.lock().unwrap().as_mut() {
                     let range = req
                         .headers()
                         .get(header::RANGE)
@@ -94,12 +128,10 @@ async fn assert_subset_io_budget(sharded: bool) {
                         range,
                     });
                 }
-                let active = reads.active.fetch_add(1, Ordering::SeqCst) + 1;
-                reads.peak.fetch_max(active, Ordering::SeqCst);
-                let _active = ActiveRead(reads);
+                let _active = reads.all.enter();
                 // Ensure overlapping requests are observable, and keep them
                 // counted until their response bodies have been read.
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                tokio::time::sleep(Duration::from_millis(if is_index { 15 } else { 2 })).await;
                 let (parts, body) = next.run(req).await.into_parts();
                 let bytes = to_bytes(body, usize::MAX).await.unwrap();
                 Response::from_parts(parts, Body::from(bytes))
@@ -108,9 +140,19 @@ async fn assert_subset_io_budget(sharded: bool) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let uri = format!("http://{}#array=pixels", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    // Also stop the server if an assertion panics.
-    let _abort = ServerAbort(server.abort_handle());
+    HttpArray {
+        root: tmp,
+        uri,
+        pixels,
+        reads,
+        _server: ServerAbort(server.abort_handle()),
+    }
+}
 
+async fn assert_subset_io_budget(sharded: bool) {
+    let fixture = serve_array(sharded).await;
+    let pixels = &fixture.pixels[..];
+    let reads = &fixture.reads;
     let full = ViewEntries::identity_for_shape(&[4, 24]);
     let crop = ViewEntries::new(vec![
         ViewEntry {
@@ -129,7 +171,7 @@ async fn assert_subset_io_budget(sharded: bool) {
     let reqs: Vec<_> = [&full, &crop]
         .into_iter()
         .map(|view| RasterLoadRequest {
-            uri: &uri,
+            uri: &fixture.uri,
             dim_names: &["y", "x"],
             source_shape: &[4, 24],
             view,
@@ -149,13 +191,13 @@ async fn assert_subset_io_budget(sharded: bool) {
         let result = ZarrLoader::new().load(&[&reqs[1]]).await.unwrap();
         assert_eq!(result[0].bytes.as_slice(), cropped);
         let gets = reads.crop_gets.lock().unwrap().take().unwrap();
-        assert_crop_ranges(tmp.path(), gets);
+        assert_crop_ranges(fixture.root.path(), gets);
     }
 
     // Small budgets catch zarrs' default minimum of four. Five and seven
     // also catch rounding when it divides work between shards and codecs.
     for concurrency in [1, 2, 3, 5, 7] {
-        reads.peak.store(0, Ordering::SeqCst);
+        reads.all.peak.store(0, Ordering::SeqCst);
         let loader = ZarrLoader::new().with_concurrency(concurrency);
         for _ in 0..2 {
             // Separate calls on clones share a budget, including when the
@@ -169,8 +211,8 @@ async fn assert_subset_io_budget(sharded: bool) {
                 assert_eq!(results[1].bytes.as_slice(), cropped);
             }
         }
-        assert_eq!(reads.active.load(Ordering::SeqCst), 0);
-        let peak = reads.peak.load(Ordering::SeqCst);
+        assert_eq!(reads.all.active.load(Ordering::SeqCst), 0);
+        let peak = reads.all.peak.load(Ordering::SeqCst);
         assert!(
             peak > 0 && peak <= concurrency,
             "sharded={sharded}, budget={concurrency}, actual HTTP peak={peak}"
@@ -231,6 +273,37 @@ async fn sharded_full_array_and_crop_reads_respect_io_budget() {
 }
 
 #[tokio::test]
+async fn one_full_read_overlaps_cold_shard_indexes_within_budget() {
+    let fixture = serve_array(true).await;
+    let budget = 2;
+    let loader = ZarrLoader::new().with_concurrency(budget);
+    let full = RasterLoadRequest {
+        uri: &fixture.uri,
+        dim_names: &["y", "x"],
+        source_shape: &[4, 24],
+        view: &ViewEntries::identity_for_shape(&[4, 24]),
+        data_type: BandDataType::UInt8,
+    };
+    let result = loader.load(&[&full]).await.unwrap();
+    assert_eq!(result[0].bytes.as_slice(), fixture.pixels);
+    let index_peak = fixture.reads.indexes.peak.swap(0, Ordering::SeqCst);
+    assert_eq!(index_peak, budget, "cold shard-index GET peak");
+    assert!(fixture.reads.all.peak.load(Ordering::SeqCst) <= budget);
+
+    // A chunk in the last shard reuses the index populated by the full read.
+    let uri = format!("{}&chunk=0,6", fixture.uri);
+    let chunk = RasterLoadRequest {
+        uri: &uri,
+        source_shape: &[2, 3],
+        view: &ViewEntries::identity_for_shape(&[2, 3]),
+        ..full
+    };
+    let result = loader.load(&[&chunk]).await.unwrap();
+    assert_eq!(result[0].bytes.as_slice(), [18, 19, 20, 42, 43, 44]);
+    assert_eq!(fixture.reads.indexes.peak.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn cold_opens_of_different_arrays_share_io_budget() {
     let tmp = TempDir::new().unwrap();
     let store = Arc::new(FilesystemStore::new(tmp.path()).unwrap());
@@ -249,9 +322,7 @@ async fn cold_opens_of_different_arrays_share_io_budget() {
         .layer(from_fn(move |req: Request, next: Next| {
             let reads = tracked.clone();
             async move {
-                let active = reads.active.fetch_add(1, Ordering::SeqCst) + 1;
-                reads.peak.fetch_max(active, Ordering::SeqCst);
-                let _active = ActiveRead(reads);
+                let _active = reads.all.enter();
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 let (parts, body) = next.run(req).await.into_parts();
                 let bytes = to_bytes(body, usize::MAX).await.unwrap();
@@ -283,6 +354,6 @@ async fn cold_opens_of_different_arrays_share_io_budget() {
         }
     });
     futures::future::join_all(loads).await;
-    assert_eq!(reads.peak.load(Ordering::SeqCst), 1);
-    assert_eq!(reads.active.load(Ordering::SeqCst), 0);
+    assert_eq!(reads.all.peak.load(Ordering::SeqCst), 1);
+    assert_eq!(reads.all.active.load(Ordering::SeqCst), 0);
 }

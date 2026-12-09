@@ -68,8 +68,8 @@ use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoadRequest, RasterL
 use sedona_raster::view_entries::ViewEntries;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zarrs::array::{
-    Array, ArrayBytes, ArrayShardedExt, ArraySubset, AsyncArrayShardedReadableExt,
-    AsyncArrayShardedReadableExtCache, ChunkGrid, CodecOptions,
+    Array, ArrayBytes, ArrayError, ArrayShardedExt, ArraySubset, AsyncArrayShardedReadableExt,
+    AsyncArrayShardedReadableExtCache, ChunkGrid, CodecOptions, update_array_bytes,
 };
 use zarrs::storage::byte_range::{ByteRange, ByteRangeIterator};
 use zarrs::storage::{
@@ -424,10 +424,14 @@ impl OpenedArray {
             }
             None => Vec::new(),
         };
-        Ok(lock(&self.shards)
+        Ok(self.cache_for_shard(shard))
+    }
+
+    fn cache_for_shard(&self, shard: Vec<u64>) -> Arc<AsyncArrayShardedReadableExtCache> {
+        lock(&self.shards)
             .entry(shard)
             .or_insert_with(|| Arc::new(AsyncArrayShardedReadableExtCache::new(&self.array)))
-            .clone())
+            .clone()
     }
 
     /// Effective inner-chunk shape in array axis order.
@@ -446,32 +450,66 @@ impl OpenedArray {
             })
     }
 
-    /// Cache used for an array subset. For sharded arrays this is keyed by
-    /// the first shard the subset touches, preserving reuse for repeated
-    /// views while avoiding a single cache-wide lock across unrelated reads.
-    fn subset_cache(
+    async fn read_subset(
         &self,
         subset: &ArraySubset,
-    ) -> Result<Arc<AsyncArrayShardedReadableExtCache>, ArrowError> {
-        let shard = if self.subchunk_grid.is_some() {
-            self.array
-                .chunks_in_array_subset(subset)
-                .map_err(|e| {
-                    ArrowError::ExternalError(Box::new(sedona_internal_datafusion_err!(
-                        "failed to find shards for subset {subset} of {}: {e}",
-                        self.array.path()
-                    )))
-                })?
-                .filter(|shards| shards.num_elements() > 0)
-                .map(|shards| shards.start().to_vec())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        Ok(lock(&self.shards)
-            .entry(shard)
-            .or_insert_with(|| Arc::new(AsyncArrayShardedReadableExtCache::new(&self.array)))
-            .clone())
+        options: &CodecOptions,
+    ) -> Result<ArrayBytes<'static>, ArrayError> {
+        if self.subchunk_grid.is_none() {
+            return self
+                .array
+                .async_retrieve_array_subset_opt(subset, options)
+                .await;
+        }
+
+        let shards = self.array.chunks_in_array_subset(subset)?.ok_or_else(|| {
+            ArrayError::InvalidArraySubset(subset.clone(), self.array.shape().to_vec())
+        })?;
+        let num_shards = shards.num_elements_usize();
+        if num_shards <= 1 {
+            let cache = self.cache_for_shard(shards.start().to_vec());
+            return self
+                .array
+                .async_retrieve_array_subset_sharded_opt(&cache, subset, options)
+                .await;
+        }
+
+        // Partition on physical shard boundaries so each read shares its index
+        // with chunk reads of the same shard. BudgetedStorage caps actual I/O
+        // across these reads and every other load using the same loader.
+        let concurrency = options.concurrent_target().min(num_shards);
+        let shard_options = options
+            .clone()
+            .with_concurrent_target(options.concurrent_target() / concurrency);
+        let mut reads = stream::iter(shards.indices())
+            .map(|indices| {
+                let options = &shard_options;
+                async move {
+                    let overlap = self.array.chunk_subset(&indices)?.overlap(subset)?;
+                    let cache = self.cache_for_shard(indices.to_vec());
+                    let bytes = self
+                        .array
+                        .async_retrieve_array_subset_sharded_opt::<ArrayBytes>(
+                            &cache, &overlap, options,
+                        )
+                        .await?;
+                    Ok::<_, ArrayError>((overlap.relative_to(subset.start())?, bytes))
+                }
+            })
+            .buffer_unordered(concurrency);
+
+        // Scatter each completed rectangle into the C-order output, releasing
+        // its temporary buffer before polling for another shard.
+        let dtype = self.array.data_type();
+        let element_size = dtype.fixed_size().ok_or_else(|| {
+            ArrayError::UnsupportedMethod("variable-length Zarr band data".to_owned())
+        })?;
+        let mut output = ArrayBytes::new_flen(vec![0; subset.num_elements_usize() * element_size]);
+        while let Some((destination, bytes)) = reads.try_next().await? {
+            output =
+                update_array_bytes(output, subset.shape(), &destination, &bytes, dtype.size())?;
+        }
+        Ok(output)
     }
 }
 
@@ -1057,15 +1095,10 @@ async fn retrieve_array_subset(
             "invalid Zarr subset start={start:?} shape={shape:?} for {array_path} in {store_uri}: {e}"
         ))
     })?;
-    let cache = opened.subset_cache(&subset)?;
     let options = CodecOptions::default()
         .with_chunk_concurrent_minimum(1)
         .with_concurrent_target(concurrent_target);
-    let bytes = opened
-        .array
-        .async_retrieve_array_subset_sharded_opt::<ArrayBytes<'static>>(
-            &cache, &subset, &options,
-        )
+    let bytes = opened.read_subset(&subset, &options)
         .await
         .map_err(|e| {
             ArrowError::ExternalError(Box::new(sedona_internal_datafusion_err!(
