@@ -42,6 +42,7 @@ use crate::{
         },
         spill::EvaluatedBatchSpillWriter,
     },
+    index::memory_plan::{leveling_increments, try_grow_reservation},
     join_provider::SpatialJoinProvider,
     operand_evaluator::create_operand_evaluator,
     spatial_predicate::SpatialPredicate,
@@ -103,6 +104,104 @@ pub(crate) fn counts_prepared_build_memory(
         build_stats.merge(&partition.geo_statistics);
     }
     join_provider.may_prepare_build_geometries(&build_stats, spatial_predicate, options)
+}
+
+/// Grows the reservation of each of `partitions` by its amount in `amounts`, or not at all if it
+/// cannot. Returns whether each has grown.
+fn grow_each_reservation(
+    partitions: &[BuildPartition],
+    amounts: &[usize],
+    purpose: &str,
+) -> Vec<bool> {
+    partitions
+        .iter()
+        .zip(amounts)
+        .map(|(partition, amount)| {
+            if *amount == 0 {
+                return true;
+            }
+            let result = try_grow_reservation(&partition.reservation, *amount);
+            if let Err(e) = &result {
+                log::debug!(
+                    "Failed to grow reservation by {} bytes to account for {}. Current \
+                    reservation: {} bytes. reason: {:?}",
+                    amount,
+                    purpose,
+                    partition.reservation.size(),
+                    e,
+                );
+            }
+            result.is_ok()
+        })
+        .collect()
+}
+
+/// Grows the reservations of `partitions` by `amount` in total, raising those that hold the least
+/// to a common level, or not at all. Returns whether they have grown, which they have not if
+/// there are no partitions to grow by a positive amount.
+fn grow_reservations_spread(partitions: &[BuildPartition], amount: usize) -> bool {
+    let sizes: Vec<usize> = partitions
+        .iter()
+        .map(|partition| partition.reservation.size())
+        .collect();
+    let Some(increments) = leveling_increments(&sizes, amount) else {
+        return amount == 0;
+    };
+    let mut grown: Vec<(&MemoryReservation, usize)> = Vec::with_capacity(partitions.len());
+    for (partition, increment) in partitions.iter().zip(increments) {
+        if increment == 0 {
+            continue;
+        }
+        if try_grow_reservation(&partition.reservation, increment).is_err() {
+            for (reservation, increment) in grown {
+                reservation.shrink(increment);
+            }
+            return false;
+        }
+        grown.push((&partition.reservation, increment));
+    }
+    true
+}
+
+/// Grows the reservations of `partitions` by the memory of the prepared build geometries of each,
+/// `prepared_build_mem`, and by a fifth more, as `collect` does for the index. Proceeds even when
+/// the growth fails.
+///
+/// The memory and its margins are spread over all the reservations together, raising those that
+/// hold the least to a common level, so that a pool that limits each consumer that can spill to its
+/// share fits them whenever the shares of the build side do, however the build side is distributed
+/// over the partitions; the memory plan counts the memory whichever reservation holds it. If a
+/// reservation cannot grow by its part, those grown before it shrink back, and each partition
+/// reserves its own prepared build geometries and then its own margin, or not at all if it cannot,
+/// so the build side never reserves less than that way. No reservation takes part of an amount,
+/// which would leave other operators no memory in a pool that has room for part of it only.
+fn reserve_prepared_build_memory_of(partitions: &[BuildPartition], prepared_build_mem: &[usize]) {
+    let margins: Vec<usize> = prepared_build_mem
+        .iter()
+        .map(|prepared| prepared / 5)
+        .collect();
+    let total = prepared_build_mem
+        .iter()
+        .chain(&margins)
+        .fold(0usize, |total, amount| total.saturating_add(*amount));
+    if grow_reservations_spread(partitions, total) {
+        return;
+    }
+    // `collect` has reserved the index of every partition already, which may leave no room for
+    // the margins, so the prepared build geometries of every partition are reserved before any
+    // margin, which only those reserved get.
+    let reserved =
+        grow_each_reservation(partitions, prepared_build_mem, "prepared build geometries");
+    let margins: Vec<usize> = margins
+        .into_iter()
+        .zip(reserved)
+        .map(|(margin, reserved)| if reserved { margin } else { 0 })
+        .collect();
+    grow_each_reservation(
+        partitions,
+        &margins,
+        "any underestimation of prepared build geometries",
+    );
 }
 
 /// A collector for evaluating the spatial expression on build side batches and collect
@@ -448,9 +547,9 @@ impl BuildSideBatchesCollector {
     }
 
     /// Counts the memory of the build geometries that the refiner prepares in the estimates
-    /// of `partitions`, and tries to reserve it, if the refiner may prepare build geometries
-    /// for the statistics of all partitions combined, from which the refiner of an index
-    /// holding them all chooses whether to.
+    /// of `partitions`, and tries to reserve it over their reservations, if the refiner may
+    /// prepare build geometries for the statistics of all partitions combined, from which the
+    /// refiner of an index holding them all chooses whether to.
     fn reserve_prepared_build_memory(&self, partitions: &mut [BuildPartition]) {
         if !counts_prepared_build_memory(
             self.join_provider.as_ref(),
@@ -465,41 +564,16 @@ impl BuildSideBatchesCollector {
             return;
         }
 
-        // `collect` has reserved the index of every partition already, which may leave no room
-        // for the margins, so the estimate of every partition is reserved before any margin.
-        // Proceed even when the growth fails.
-        let mut reserved = Vec::with_capacity(partitions.len());
+        let mut prepared_build_mem = Vec::with_capacity(partitions.len());
         for partition in partitions.iter_mut() {
-            let prepared_build_mem = partition.estimated_prepared_build_memory_usage;
-            partition.estimated_spatial_index_memory_usage += prepared_build_mem;
-            let result = partition.reservation.try_grow(prepared_build_mem);
-            reserved.push(result.is_ok());
-            if let Err(e) = result {
-                log::debug!(
-                    "Failed to grow reservation by {} bytes to account for prepared build \
-                    geometries. Current reservation: {} bytes. reason: {:?}",
-                    prepared_build_mem,
-                    partition.reservation.size(),
-                    e,
-                );
-            }
+            let partition_prepared_build_mem = partition.estimated_prepared_build_memory_usage;
+            partition.estimated_spatial_index_memory_usage = partition
+                .estimated_spatial_index_memory_usage
+                .saturating_add(partition_prepared_build_mem);
+            prepared_build_mem.push(partition_prepared_build_mem);
         }
-        // Then reserve a bit more, as in `collect`, for the prepared build geometries reserved
-        for (partition, reserved) in partitions.iter_mut().zip(reserved) {
-            if !reserved {
-                continue;
-            }
-            let margin = partition.estimated_prepared_build_memory_usage / 5;
-            if let Err(e) = partition.reservation.try_grow(margin) {
-                log::debug!(
-                    "Failed to grow reservation by {} bytes to account for any underestimation \
-                    of prepared build geometries. Current reservation: {} bytes. reason: {:?}",
-                    margin,
-                    partition.reservation.size(),
-                    e,
-                );
-            }
-        }
+
+        reserve_prepared_build_memory_of(partitions, &prepared_build_mem);
     }
 
     fn spill_in_mem_batches(
@@ -557,7 +631,7 @@ mod tests {
     use arrow_array::{ArrayRef, BinaryArray, Int32Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
     use datafusion_execution::memory_pool::{
-        GreedyMemoryPool, MemoryConsumer, MemoryPool, UnboundedMemoryPool,
+        FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryPool, UnboundedMemoryPool,
     };
     use datafusion_physical_expr::expressions::Column;
     use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
@@ -862,6 +936,9 @@ mod tests {
 
         let partitions = collect_polygons(&collector, &pool, &partitions, concurrent).await?;
 
+        let mut reserved = 0;
+        let mut counted_prepared = 0;
+        let mut counted_margins = 0;
         for partition in &partitions {
             let (index, prepared) = collector
                 .join_provider
@@ -872,22 +949,22 @@ mod tests {
                 );
             let batches = partition.metrics.total_size_bytes.value();
             let collected = bbox_mem + batches;
-            let (counted_estimate, counted_reservation) = if counted {
-                (prepared, prepared + prepared / 5)
-            } else {
-                (0, 0)
-            };
+            let counted_estimate = if counted { prepared } else { 0 };
             assert_eq!(prepared > 0, partition.num_rows > 0);
             assert_eq!(partition.estimated_prepared_build_memory_usage, prepared);
             assert_eq!(
                 partition.estimated_spatial_index_memory_usage,
                 batches + index + counted_estimate
             );
-            assert_eq!(
-                partition.reservation.size(),
-                collected + index + (index + collected) / 5 + counted_reservation
-            );
+            reserved += collected + index + (index + collected) / 5;
+            counted_prepared += counted_estimate;
+            counted_margins += counted_estimate / 5;
         }
+        // The prepared build geometries of every partition and their margins are reserved
+        assert_eq!(
+            pool.reserved(),
+            reserved + counted_prepared + counted_margins
+        );
         Ok(())
     }
 
@@ -907,14 +984,16 @@ mod tests {
 
         let unbounded: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
         let measured = collect_polygons(&collector, &unbounded, &partitions, concurrent).await?;
-        let prepared: Vec<usize> = measured
+        let prepared: usize = measured
             .iter()
             .map(|p| p.estimated_prepared_build_memory_usage)
-            .collect();
-        let index_reserved: usize = std::iter::zip(&measured, &prepared)
-            .map(|(p, prepared)| p.reservation.size() - (prepared + prepared / 5))
             .sum();
-        let limit = index_reserved + prepared[0] + prepared[1];
+        let margins: usize = measured
+            .iter()
+            .map(|p| p.estimated_prepared_build_memory_usage / 5)
+            .sum();
+        let index_reserved = unbounded.reserved() - (prepared + margins);
+        let limit = index_reserved + prepared;
 
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
         let partitions = collect_polygons(&collector, &pool, &partitions, concurrent).await?;
@@ -938,10 +1017,7 @@ mod tests {
         let measured = collect_polygons(&collector, &unbounded, &partitions, concurrent).await?;
         let prepared = measured[0].estimated_prepared_build_memory_usage;
         assert_eq!(measured[1].estimated_prepared_build_memory_usage, prepared);
-        let index_reserved: usize = measured
-            .iter()
-            .map(|p| p.reservation.size() - (prepared + prepared / 5))
-            .sum();
+        let index_reserved = unbounded.reserved() - (2 * prepared + 2 * (prepared / 5));
         // Room for the prepared build geometries of one partition and both margins
         let limit = index_reserved + prepared + 2 * (prepared / 5);
 
@@ -949,6 +1025,184 @@ mod tests {
         let _partitions = collect_polygons(&collector, &pool, &partitions, concurrent).await?;
         assert_eq!(pool.reserved(), index_reserved + prepared + prepared / 5);
         Ok(())
+    }
+
+    // The build side does not take part of the prepared build geometries of a partition, which
+    // would leave other operators no memory in a pool that has room for part of them only.
+    #[rstest]
+    #[tokio::test]
+    async fn collect_all_reserves_no_part_of_prepared_build_memory_that_does_not_fit(
+        #[values(false, true)] concurrent: bool,
+    ) -> Result<()> {
+        let collector = build_collector_with(SpatialRelationType::Contains, geos_options());
+        let partitions = [(30, 201), (30, 201)];
+
+        let unbounded: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let measured = collect_polygons(&collector, &unbounded, &partitions, concurrent).await?;
+        let prepared = measured[0].estimated_prepared_build_memory_usage;
+        assert_eq!(measured[1].estimated_prepared_build_memory_usage, prepared);
+        let index_reserved = unbounded.reserved() - (2 * prepared + 2 * (prepared / 5));
+
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(index_reserved + prepared / 2));
+        let _partitions = collect_polygons(&collector, &pool, &partitions, concurrent).await?;
+        assert_eq!(pool.reserved(), index_reserved);
+        Ok(())
+    }
+
+    // The prepared build geometries and their margin are spread over the reservations of the
+    // build partitions, raising those that hold the least to a common level, so that a pool
+    // that limits each consumer that can spill to its share fits them whenever the shares of
+    // the build side do, even when one partition holds all the build geometries.
+    #[rstest]
+    #[tokio::test]
+    async fn collect_all_spreads_prepared_build_memory_over_the_build_side_reservations(
+        #[values(false, true)] concurrent: bool,
+    ) -> Result<()> {
+        let options = geos_options();
+        let collector = build_collector_with(SpatialRelationType::Contains, options.clone());
+        let partitions = [(20, 71), (0, 71), (0, 71), (0, 71)];
+        let bbox_mem = BoundingBoxSampler::try_new(
+            options.min_index_side_bbox_samples,
+            options.max_index_side_bbox_samples,
+            options.target_index_side_bbox_sampling_rate,
+            7,
+        )?
+        .estimate_maximum_memory_usage();
+
+        // What `collect` reserves for each partition, and the prepared build geometries
+        let unbounded: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let measured = collect_polygons(&collector, &unbounded, &partitions, concurrent).await?;
+        let collected: Vec<usize> = measured
+            .iter()
+            .map(|partition| {
+                let (index, _) = collector
+                    .join_provider
+                    .estimate_index_and_prepared_build_memory_usage(
+                        &partition.geo_statistics,
+                        &collector.spatial_predicate,
+                        &options,
+                    );
+                let collected = bbox_mem + partition.metrics.total_size_bytes.value();
+                collected + index + (index + collected) / 5
+            })
+            .collect();
+        let prepared: usize = measured
+            .iter()
+            .map(|partition| partition.estimated_prepared_build_memory_usage)
+            .sum();
+        let total = collected.iter().sum::<usize>() + prepared + prepared / 5;
+        assert_eq!(unbounded.reserved(), total);
+
+        // The share of each consumer holds what `collect` reserves for the first partition,
+        // but not with the prepared build geometries, which the shares of all of them hold
+        let share = collected[0].max(total.div_ceil(4));
+        assert!(collected[0] + prepared > share);
+        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(4 * share));
+        let partitions = collect_polygons(&collector, &pool, &partitions, concurrent).await?;
+        let plan = compute_memory_plan(partitions.iter().map(PartitionMemorySummary::from))?;
+        assert_eq!(pool.reserved(), total);
+        assert_eq!(plan.num_partitions, 1);
+        Ok(())
+    }
+
+    // When the shares of the build side cannot hold the prepared build geometries spread over
+    // them, each partition reserves its own and their margin if its share holds them, as when
+    // a partition holds most of the build side and the others fit.
+    #[rstest]
+    #[tokio::test]
+    async fn collect_all_reserves_the_prepared_build_memory_of_each_partition_whose_share_holds_it(
+        #[values(false, true)] concurrent: bool,
+    ) -> Result<()> {
+        let options = geos_options();
+        let collector = build_collector_with(SpatialRelationType::Contains, options.clone());
+        let partitions = [(40, 71), (5, 71), (5, 71), (5, 71)];
+        let bbox_mem = BoundingBoxSampler::try_new(
+            options.min_index_side_bbox_samples,
+            options.max_index_side_bbox_samples,
+            options.target_index_side_bbox_sampling_rate,
+            7,
+        )?
+        .estimate_maximum_memory_usage();
+
+        // What `collect` reserves for each partition, and its prepared build geometries
+        let unbounded: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let measured = collect_polygons(&collector, &unbounded, &partitions, concurrent).await?;
+        let collected: Vec<usize> = measured
+            .iter()
+            .map(|partition| {
+                let (index, _) = collector
+                    .join_provider
+                    .estimate_index_and_prepared_build_memory_usage(
+                        &partition.geo_statistics,
+                        &collector.spatial_predicate,
+                        &options,
+                    );
+                let collected = bbox_mem + partition.metrics.total_size_bytes.value();
+                collected + index + (index + collected) / 5
+            })
+            .collect();
+        let prepared: Vec<usize> = measured
+            .iter()
+            .map(|partition| partition.estimated_prepared_build_memory_usage)
+            .collect();
+        let total = collected.iter().sum::<usize>()
+            + prepared.iter().sum::<usize>()
+            + prepared.iter().map(|prepared| prepared / 5).sum::<usize>();
+
+        // The share of each consumer holds what `collect` reserves for the first partition, and
+        // the reservation of each other partition with its prepared build geometries and their
+        // margin, but not the first one's, nor everything
+        let share = (1..4)
+            .map(|k| collected[k] + prepared[k] + prepared[k] / 5)
+            .fold(collected[0], usize::max);
+        assert!(collected[0] + prepared[0] > share);
+        assert!(total > 4 * share);
+        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(4 * share));
+        let _partitions = collect_polygons(&collector, &pool, &partitions, concurrent).await?;
+        let expected = (1..4)
+            .map(|k| collected[k] + prepared[k] + prepared[k] / 5)
+            .fold(collected[0], |sum, reserved| sum + reserved);
+        assert_eq!(pool.reserved(), expected);
+        Ok(())
+    }
+
+    /// Build partitions without batches whose reservations from `pool` hold `sizes`. Every
+    /// consumer registers before any grows, so a fair pool gives each its final share.
+    fn partitions_reserving(pool: &Arc<dyn MemoryPool>, sizes: &[usize]) -> Vec<BuildPartition> {
+        let metrics_set = ExecutionPlanMetricsSet::new();
+        let partitions: Vec<BuildPartition> = (0..sizes.len())
+            .map(|k| BuildPartition {
+                num_rows: 0,
+                build_side_batch_stream: build_stream(Vec::new()),
+                geo_statistics: GeoStatistics::empty(),
+                bbox_samples: BoundingBoxSamples::empty(),
+                estimated_spatial_index_memory_usage: 0,
+                estimated_prepared_build_memory_usage: 0,
+                reservation: MemoryConsumer::new(format!("build-side-test[{k}]"))
+                    .with_can_spill(true)
+                    .register(pool),
+                metrics: CollectBuildSideMetrics::new(k, &metrics_set),
+            })
+            .collect();
+        for (partition, size) in partitions.iter().zip(sizes) {
+            partition.reservation.try_grow(*size).unwrap();
+        }
+        partitions
+    }
+
+    // When the shares of the build side hold the prepared build geometries but not their
+    // margins, the build side reserves no less than with each partition reserving its own and
+    // then its margin: the prepared build geometries of a partition spread over the share of
+    // another would leave no room there for the other's margin.
+    #[test]
+    fn reserve_prepared_build_memory_of_spreads_margins_with_prepared_build_memory() {
+        // Shares of 1,000 bytes: the first partition has no room for its 50 bytes, the second
+        // has room for its 700 bytes and their margin of 140.
+        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(2_000));
+        let partitions = partitions_reserving(&pool, &[960, 150]);
+        reserve_prepared_build_memory_of(&partitions, &[50, 700]);
+        assert_eq!(pool.reserved(), 960 + 150 + 700 + 140);
     }
 
     /// WKB of a line from (`x` 0) of `points` points.

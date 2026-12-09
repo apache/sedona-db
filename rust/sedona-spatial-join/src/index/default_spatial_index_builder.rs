@@ -141,7 +141,7 @@ impl DefaultSpatialIndexBuilder {
                 options,
                 refiner_factory,
             );
-        index_mem_usage + prepared_build_mem_usage
+        index_mem_usage.saturating_add(prepared_build_mem_usage)
     }
 
     /// Estimate [`Self::estimate_extra_memory_usage`] in two parts: the memory of the index
@@ -326,7 +326,7 @@ impl DefaultSpatialIndexBuilder {
     }
 
     fn record_memory_usage(&mut self, bytes: usize) {
-        self.memory_used += bytes;
+        self.memory_used = self.memory_used.saturating_add(bytes);
         self.metrics.build_mem_used.set_max(self.memory_used);
     }
 
@@ -450,6 +450,7 @@ mod tests {
     use super::*;
     use crate::refine::IndexQueryResultRefiner;
     use crate::spatial_predicate::{RelationPredicate, SpatialRelationType};
+    use sedona_common::{ExecutionMode, SpatialLibrary};
 
     /// A refiner factory that fails to create refiners.
     #[derive(Debug)]
@@ -484,5 +485,33 @@ mod tests {
             &SpatialJoinOptions::default(),
             Arc::new(FailingRefinerFactory),
         ));
+    }
+
+    // An estimate that does not fit saturates
+    #[test]
+    fn estimate_extra_memory_usage_saturates() {
+        let predicate = SpatialPredicate::Relation(RelationPredicate::new(
+            Arc::new(Column::new("build_geom", 0)),
+            Arc::new(Column::new("probe_geom", 0)),
+            SpatialRelationType::Intersects,
+        ));
+        let options = SpatialJoinOptions {
+            spatial_library: SpatialLibrary::Geos,
+            execution_mode: ExecutionMode::PrepareBuild,
+            ..Default::default()
+        };
+        let build_stats = GeoStatistics::unspecified()
+            .with_total_geometries(1)
+            .with_puntal_count(1)
+            .with_total_size_bytes(1 << 61);
+        assert_eq!(
+            DefaultSpatialIndexBuilder::estimate_extra_memory_usage(
+                &build_stats,
+                &predicate,
+                &options,
+                Arc::new(DefaultIndexQueryResultRefinerFactory),
+            ),
+            usize::MAX
+        );
     }
 }

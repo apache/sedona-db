@@ -20,6 +20,7 @@ use crate::evaluated_batch::evaluated_batch_stream::external::ExternalEvaluatedB
 use crate::evaluated_batch::evaluated_batch_stream::{
     EvaluatedBatchStream, SendableEvaluatedBatchStream,
 };
+use crate::index::memory_plan::{leveling_increments, try_grow_reservation};
 use crate::index::spatial_index::{SpatialIndex, SpatialIndexRef};
 use crate::index::spatial_index_builder::SpatialJoinBuildMetrics;
 use crate::index::{BuildPartition, QueryResultMetrics};
@@ -87,41 +88,6 @@ impl Drop for PreparedBuildMemory {
             reservation.shrink(*size);
         }
     }
-}
-
-/// Splits `amount` into the increments of reservations of the given `sizes` that raise those
-/// holding the least to a common level, which makes the largest size after growing as small
-/// as possible. The increments add up to `amount`. `None` if there are no reservations.
-fn leveling_increments(sizes: &[usize], amount: usize) -> Option<Vec<usize>> {
-    let mut order: Vec<usize> = (0..sizes.len()).collect();
-    order.sort_by_key(|&k| sizes[k]);
-    // Find the reservations that grow, those that hold the least, and their total size after
-    // growing: the next one holds at least as much as the level they reach.
-    let mut num_grown = 0;
-    let mut total = amount;
-    for (position, &k) in order.iter().enumerate() {
-        num_grown = position + 1;
-        total = total.saturating_add(sizes[k]);
-        match order.get(position + 1) {
-            Some(&next) if sizes[next] < total.div_ceil(num_grown) => continue,
-            _ => break,
-        }
-    }
-    if num_grown == 0 {
-        return None;
-    }
-    let level = total / num_grown;
-    let remainder = total % num_grown;
-    let mut increments = vec![0; sizes.len()];
-    for (position, &k) in order[..num_grown].iter().enumerate() {
-        let size = if position < remainder {
-            level + 1
-        } else {
-            level
-        };
-        increments[k] = size.saturating_sub(sizes[k]);
-    }
-    Some(increments)
 }
 
 /// An index whose refiner prepares build geometries, which holds their memory until it is
@@ -578,7 +544,7 @@ impl PartitionedIndexProvider {
                 let mut grown = PreparedBuildMemory { grown: Vec::new() };
                 for (reservation, increment) in self.reservations.iter().zip(increments) {
                     if increment > 0 {
-                        reservation.try_grow(increment)?;
+                        try_grow_reservation(reservation, increment)?;
                         grown.grown.push((Arc::clone(reservation), increment));
                     }
                 }
@@ -1136,24 +1102,6 @@ mod tests {
             execution_mode_without_build_preparation(&predicate)
         );
         Ok(())
-    }
-
-    // The reservations that hold the least grow to a common level, which the next one reaches
-    // or exceeds, and those at the level after the division of the rest grow by one more.
-    #[rstest]
-    #[case(&[], 10, None)]
-    #[case(&[5], 10, Some(vec![10]))]
-    #[case(&[0, 0, 0, 0], 10, Some(vec![3, 3, 2, 2]))]
-    #[case(&[8, 0], 4, Some(vec![0, 4]))]
-    #[case(&[8, 0], 10, Some(vec![1, 9]))]
-    #[case(&[8, 4, 0], 6, Some(vec![0, 1, 5]))]
-    #[case(&[3, 3], usize::MAX, Some(vec![usize::MAX / 2 - 2, usize::MAX / 2 - 3]))]
-    fn leveling_increments_raise_the_reservations_that_hold_the_least(
-        #[case] sizes: &[usize],
-        #[case] amount: usize,
-        #[case] increments: Option<Vec<usize>>,
-    ) {
-        assert_eq!(leveling_increments(sizes, amount), increments);
     }
 
     // The memory of the prepared build geometries of a spatial partition is charged to the

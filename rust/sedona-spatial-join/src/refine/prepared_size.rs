@@ -189,7 +189,8 @@ impl PreparedSizeModel {
             | GeometryType::Line(_) => self.lineal,
             _ => self.polygonal,
         };
-        size.bytes_per_geometry + size.of_wkb(wkb.buf().len())
+        size.bytes_per_geometry
+            .saturating_add(size.of_wkb(wkb.buf().len()))
     }
 
     /// The largest coefficients of all classes.

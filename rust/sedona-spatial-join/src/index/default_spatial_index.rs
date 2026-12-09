@@ -1054,6 +1054,54 @@ mod tests {
         );
     }
 
+    // The memory that the builder reports saturates when the estimate of the prepared build
+    // geometries does, instead of overflowing when the batches and the R-tree are added to it.
+    #[tokio::test]
+    async fn test_build_mem_used_saturates_with_the_prepared_build_estimate() {
+        let options = SpatialJoinOptions {
+            spatial_library: SpatialLibrary::Geos,
+            execution_mode: ExecutionMode::PrepareBuild,
+            ..Default::default()
+        };
+        let spatial_predicate = SpatialPredicate::Relation(RelationPredicate::new(
+            Arc::new(Column::new("geom", 0)),
+            Arc::new(Column::new("geom", 1)),
+            SpatialRelationType::Intersects,
+        ));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "geom",
+            DataType::Binary,
+            true,
+        )]));
+        let metrics = SpatialJoinBuildMetrics::default();
+        let mut builder = DefaultSpatialIndexBuilder::new(
+            schema.clone(),
+            spatial_predicate,
+            options,
+            JoinType::Inner,
+            4,
+            metrics.clone(),
+        )
+        .unwrap();
+        let geoms = create_array(
+            &[Some("POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))")],
+            &WKB_GEOMETRY,
+        );
+        let indexed_batch = EvaluatedBatch {
+            batch: RecordBatch::try_new(schema.clone(), vec![geoms.clone()]).unwrap(),
+            geom_array: EvaluatedGeometryArray::try_new(geoms, &WKB_GEOMETRY).unwrap(),
+        };
+        let stream: SendableEvaluatedBatchStream =
+            Box::pin(SingleBatchStream::new(indexed_batch, schema));
+        let build_stats = GeoStatistics::unspecified()
+            .with_total_geometries(1)
+            .with_polygonal_count(1)
+            .with_total_size_bytes(1 << 62);
+        builder.add_stream(stream, build_stats).await.unwrap();
+        builder.finish().unwrap();
+        assert_eq!(metrics.build_mem_used.value(), usize::MAX);
+    }
+
     #[tokio::test]
     async fn test_knn_query_execution_with_sample_data() {
         // Create a spatial index with sample geometry data
