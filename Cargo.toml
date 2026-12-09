@@ -115,7 +115,7 @@ env_logger = "0.11"
 fastrand = "2.4"
 float_next_after = "2"
 futures = "0.3"
-geo = "0.33.1"
+geo = "0.34.0"
 geo-index = { version = "0.4.0" }
 geo-traits = "0.3.0"
 geo-types = "0.7.17"
