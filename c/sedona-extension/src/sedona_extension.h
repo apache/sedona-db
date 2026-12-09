@@ -398,9 +398,8 @@ struct SedonaCScalarKernelV2 {
 /// it references. The SedonaCExprView may be logical or physical...it is not
 /// typically executed but inspected for the purposes of pruning. The primary
 /// mechanism of recreating an expression is DataFusion Protobuf via the
-/// "datafusion_expr_protobuf" property; however, other types of queries may be
-/// supported by other properties in the future (e.g., rendering SQL or
-/// Substrait or extracting a query bounding box directly).
+/// "datafusion_expr_protobuf" (logical) and "datafusion_physical_expr_protobuf"
+/// (physical) properties.
 ///
 /// Lifetime semantics:
 /// - Exporter: The exporter must ensure the underlying expression remains valid
@@ -424,6 +423,13 @@ struct SedonaCExprView {
   /// This is used to implement PlanProperties and other values that can be
   /// easily retrieved and serialized. The data type associated with the out
   /// array may be retrieved with the get_property_schema callback.
+  ///
+  /// For either DataFusion protobuf property, args may contain a UTF-8 JSON
+  /// object with a "version" string (e.g., {"version":"55.2.0"}). A producer
+  /// returns EPROTONOSUPPORT unless this exactly matches its DataFusion version.
+  /// With args_len == 0, the producer returns its current protobuf encoding.
+  /// Requesters send their DataFusion version first. If get_property fails for
+  /// any reason, they retry once with NULL, 0 for backwards compatibility.
   int (*get_property)(const struct SedonaCExprView* self, const char* property,
                       const uint8_t* args, size_t args_len, struct ArrowArray* out,
                       struct SedonaCError* err);

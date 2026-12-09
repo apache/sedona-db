@@ -17,7 +17,7 @@
 
 use std::{
     collections::HashMap,
-    ffi::{c_int, CString},
+    ffi::c_int,
     fmt::{Debug, Display},
     os::raw::{c_char, c_void},
     ptr::null_mut,
@@ -42,7 +42,7 @@ use crate::{
     extension::{SedonaCError, SedonaCExprView},
     set_ffi_error,
     utils::{
-        call_get_property_schema_impl, cstr_from_ptr_or_empty, parse_ffi_array_to_bytes,
+        call_get_property_impl, call_get_property_schema_impl, cstr_from_ptr_or_empty,
         PropertyValue, ERRNO_OK,
     },
 };
@@ -177,6 +177,56 @@ impl<'a> From<&'a Arc<dyn PhysicalExpr>> for ExportedPhysicalExprView<'a> {
     }
 }
 
+#[cfg(feature = "protobuf")]
+#[derive(serde::Deserialize)]
+struct ProtobufArgs {
+    version: String,
+}
+
+unsafe fn check_expr_property_args(
+    property: &str,
+    args: *const u8,
+    args_len: usize,
+    err: *mut SedonaCError,
+) -> c_int {
+    if args_len == 0 {
+        return ERRNO_OK;
+    }
+
+    #[cfg(feature = "protobuf")]
+    if matches!(
+        property,
+        "datafusion_expr_protobuf" | "datafusion_physical_expr_protobuf"
+    ) {
+        if args.is_null() {
+            set_ffi_error!(err, "Missing protobuf arguments");
+            return libc::EINVAL;
+        }
+        let bytes = std::slice::from_raw_parts(args, args_len);
+        return match serde_json::from_slice::<ProtobufArgs>(bytes) {
+            Ok(args) if args.version == datafusion::DATAFUSION_VERSION => ERRNO_OK,
+            Ok(args) => {
+                set_ffi_error!(
+                    err,
+                    "Requested DataFusion version {}, producer uses {}",
+                    args.version,
+                    datafusion::DATAFUSION_VERSION
+                );
+                libc::EPROTONOSUPPORT
+            }
+            Err(e) => {
+                set_ffi_error!(err, "Invalid protobuf arguments: {}", e);
+                libc::EINVAL
+            }
+        };
+    }
+
+    #[cfg(not(feature = "protobuf"))]
+    let _ = args;
+    set_ffi_error!(err, "{} does not accept arguments", property);
+    libc::EINVAL
+}
+
 unsafe extern "C" fn c_physical_expr_get_property_schema(
     _self_: *const SedonaCExprView,
     property: *const c_char,
@@ -212,7 +262,7 @@ unsafe extern "C" fn c_physical_expr_get_property_schema(
 unsafe extern "C" fn c_physical_expr_get_property(
     self_: *const SedonaCExprView,
     property: *const c_char,
-    _args: *const u8,
+    args: *const u8,
     args_len: usize,
     out: *mut FFI_ArrowArray,
     err: *mut SedonaCError,
@@ -226,9 +276,9 @@ unsafe extern "C" fn c_physical_expr_get_property(
     }
     debug_assert!(!self_.is_null(), "self pointer is null");
     debug_assert!(!out.is_null(), "out pointer is null");
-    if args_len > 0 {
-        set_ffi_error!(err, "get_property does not accept arguments");
-        return libc::EINVAL;
+    let code = check_expr_property_args(&property_name, args, args_len, err);
+    if code != ERRNO_OK {
+        return code;
     }
 
     let self_ref = &*self_;
@@ -279,7 +329,7 @@ unsafe extern "C" fn c_expr_get_property_schema(
 unsafe extern "C" fn c_expr_get_property(
     self_: *const SedonaCExprView,
     property: *const c_char,
-    _args: *const u8,
+    args: *const u8,
     args_len: usize,
     out: *mut FFI_ArrowArray,
     err: *mut SedonaCError,
@@ -294,9 +344,9 @@ unsafe extern "C" fn c_expr_get_property(
     debug_assert!(!self_.is_null(), "self pointer is null");
     debug_assert!(!out.is_null(), "out pointer is null");
 
-    if args_len > 0 {
-        set_ffi_error!(err, "get_property does not accept arguments");
-        return libc::EINVAL;
+    let code = check_expr_property_args(&property_name, args, args_len, err);
+    if code != ERRNO_OK {
+        return code;
     }
 
     let self_ref = &*self_;
@@ -584,33 +634,7 @@ fn task_context_from_registry(registry: &dyn FunctionRegistry) -> Result<TaskCon
 
 /// Get a string property from a [SedonaCExprView].
 pub fn get_expr_view_string_property(expr: &SedonaCExprView, property: &str) -> Result<String> {
-    let Some(get_property) = expr.get_property else {
-        return sedona_internal_err!("SedonaCExprView does not have get_property");
-    };
-
-    let property_cstr = CString::new(property)
-        .map_err(|e| sedona_internal_datafusion_err!("Invalid property name: {}", e))?;
-
-    let mut ffi_array = FFI_ArrowArray::empty();
-    let mut err = SedonaCError::default();
-
-    let code = unsafe {
-        get_property(
-            expr,
-            property_cstr.as_ptr(),
-            std::ptr::null(),
-            0,
-            &mut ffi_array,
-            &mut err,
-        )
-    };
-
-    if code != ERRNO_OK {
-        return sedona_internal_err!("SedonaCExprView failed to get '{}': {}", property, err);
-    }
-
-    let data_type = get_expr_view_property_data_type(expr, property)?;
-    let bytes = parse_ffi_array_to_bytes(ffi_array, &data_type)?;
+    let bytes = get_expr_view_bytes_property(expr, property)?;
     String::from_utf8(bytes)
         .map_err(|e| sedona_internal_datafusion_err!("Invalid UTF-8 in '{}': {}", property, e))
 }
@@ -621,29 +645,38 @@ pub fn get_expr_view_bytes_property(expr: &SedonaCExprView, property: &str) -> R
         return sedona_internal_err!("SedonaCExprView does not have get_property");
     };
 
-    let property_cstr = CString::new(property)
-        .map_err(|e| sedona_internal_datafusion_err!("Invalid property name: {}", e))?;
-
-    let mut ffi_array = FFI_ArrowArray::empty();
-    let mut err = SedonaCError::default();
-
-    let code = unsafe {
-        get_property(
-            expr,
-            property_cstr.as_ptr(),
-            std::ptr::null(),
-            0,
-            &mut ffi_array,
-            &mut err,
-        )
-    };
-
-    if code != ERRNO_OK {
-        return sedona_internal_err!("SedonaCExprView failed to get '{}': {}", property, err);
-    }
-
-    let data_type = get_expr_view_property_data_type(expr, property)?;
-    parse_ffi_array_to_bytes(ffi_array, &data_type)
+    call_get_property_impl(
+        property,
+        "SedonaCExprView",
+        |name, out, err| unsafe {
+            #[cfg(feature = "protobuf")]
+            if matches!(
+                property,
+                "datafusion_expr_protobuf" | "datafusion_physical_expr_protobuf"
+            ) {
+                static ARGS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                    serde_json::json!({ "version": datafusion::DATAFUSION_VERSION }).to_string()
+                });
+                let mut versioned_out = FFI_ArrowArray::empty();
+                let mut versioned_err = SedonaCError::default();
+                let code = get_property(
+                    expr,
+                    name,
+                    ARGS.as_ptr(),
+                    ARGS.len(),
+                    &mut versioned_out,
+                    &mut versioned_err,
+                );
+                if code == ERRNO_OK {
+                    *out = versioned_out;
+                    return ERRNO_OK;
+                }
+                // Retry without a version to allow legacy protobuf exchange.
+            }
+            get_property(expr, name, std::ptr::null(), 0, out, err)
+        },
+        || get_expr_view_property_data_type(expr, property),
+    )
 }
 
 /// Get the data type for a property from a [SedonaCExprView].
@@ -794,6 +827,143 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("null private_data"));
+    }
+
+    #[cfg(feature = "protobuf")]
+    #[test]
+    fn protobuf_producers_require_an_exact_version_when_supplied() {
+        use datafusion_physical_expr::expressions::Column;
+
+        let logical = col("x");
+        let physical = Arc::new(Column::new("x", 0)) as Arc<dyn PhysicalExpr>;
+        let logical_view = ExportedExprView::new(&logical);
+        let physical_view = ExportedPhysicalExprView::new(&physical);
+        for (view, property) in [
+            (logical_view.as_ffi_view(), c"datafusion_expr_protobuf"),
+            (
+                physical_view.as_ffi_view(),
+                c"datafusion_physical_expr_protobuf",
+            ),
+        ] {
+            let request = |args: Option<&[u8]>| {
+                let mut array = FFI_ArrowArray::empty();
+                let mut err = SedonaCError::default();
+                let code = unsafe {
+                    view.get_property.unwrap()(
+                        &view,
+                        property.as_ptr(),
+                        args.map_or(std::ptr::null(), |a| a.as_ptr()),
+                        args.map_or(0, |a| a.len()),
+                        &mut array,
+                        &mut err,
+                    )
+                };
+                if code == ERRNO_OK {
+                    Ok(crate::utils::parse_ffi_array_to_bytes(array, &DataType::Binary).unwrap())
+                } else {
+                    Err((code, err.to_string()))
+                }
+            };
+
+            let version = datafusion::DATAFUSION_VERSION;
+            let exact = serde_json::json!({ "version": version }).to_string();
+            assert_eq!(
+                request(Some(exact.as_bytes())).unwrap(),
+                request(None).unwrap()
+            );
+            let other = format!("{version}-other");
+            let mismatch = serde_json::json!({ "version": other }).to_string();
+            let (code, message) = request(Some(mismatch.as_bytes())).unwrap_err();
+            assert_eq!(code, libc::EPROTONOSUPPORT);
+            assert!(message.contains(&other));
+            assert_eq!(
+                request(Some(br#"{"version":42}"#)).unwrap_err().0,
+                libc::EINVAL
+            );
+        }
+    }
+
+    #[cfg(feature = "protobuf")]
+    #[test]
+    fn protobuf_requester_retries_failed_requests_without_a_version() {
+        use datafusion_physical_expr::expressions::Column;
+
+        struct Producer {
+            view: SedonaCExprView,
+            versioned_status: c_int,
+            requests: std::cell::RefCell<Vec<Option<Vec<u8>>>>,
+        }
+
+        unsafe extern "C" fn get_property(
+            view: *const SedonaCExprView,
+            property: *const c_char,
+            args: *const u8,
+            args_len: usize,
+            out: *mut FFI_ArrowArray,
+            err: *mut SedonaCError,
+        ) -> c_int {
+            let producer = &*((*view).private_data as *const Producer);
+            let request =
+                (!args.is_null()).then(|| std::slice::from_raw_parts(args, args_len).to_vec());
+            producer.requests.borrow_mut().push(request);
+            if args_len != 0 && producer.versioned_status != ERRNO_OK {
+                return producer.versioned_status;
+            }
+            producer.view.get_property.unwrap()(&producer.view, property, args, args_len, out, err)
+        }
+
+        let logical = col("x");
+        let physical = Arc::new(Column::new("x", 0)) as Arc<dyn PhysicalExpr>;
+        let logical_view = ExportedExprView::new(&logical);
+        let physical_view = ExportedPhysicalExprView::new(&physical);
+        for is_physical in [false, true] {
+            for status in [ERRNO_OK, libc::EINVAL, libc::EPROTONOSUPPORT] {
+                let producer = Producer {
+                    view: if is_physical {
+                        physical_view.as_ffi_view()
+                    } else {
+                        logical_view.as_ffi_view()
+                    },
+                    versioned_status: status,
+                    requests: Default::default(),
+                };
+                let view = SedonaCExprView {
+                    get_property: Some(get_property),
+                    get_property_schema: producer.view.get_property_schema,
+                    private_data: std::ptr::from_ref(&producer).cast(),
+                    ..Default::default()
+                };
+                let imported = ImportedExprView::try_new(&view).unwrap();
+                let result = if is_physical {
+                    let schema = Schema::new(vec![Field::new("x", DataType::Int32, false)]);
+                    imported
+                        .to_physical_expr(&schema, None)
+                        .map(|expr| expr.to_string())
+                } else {
+                    imported.to_expr(None).map(|expr| expr.to_string())
+                };
+                let requests = producer.requests.into_inner();
+                let args: serde_json::Value =
+                    serde_json::from_slice(requests[0].as_ref().unwrap()).unwrap();
+                assert_eq!(
+                    args,
+                    serde_json::json!({ "version": datafusion::DATAFUSION_VERSION })
+                );
+                if status == ERRNO_OK {
+                    assert_eq!(requests.len(), 1);
+                } else {
+                    assert_eq!(&requests[1..], &[None]);
+                }
+                assert_eq!(
+                    result.unwrap(),
+                    if is_physical {
+                        physical.to_string()
+                    } else {
+                        logical.to_string()
+                    }
+                );
+            }
+        }
     }
 
     #[cfg(feature = "protobuf")]

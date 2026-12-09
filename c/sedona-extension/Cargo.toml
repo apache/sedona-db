@@ -29,12 +29,13 @@ rust-version.workspace = true
 
 [features]
 default = ["protobuf"]
-protobuf = ["datafusion-proto", "prost"]
+protobuf = ["dep:datafusion", "datafusion-proto", "prost"]
 
 [dependencies]
 arrow-array = { workspace = true, features = ["ffi"]}
 arrow-schema = { workspace = true, features = ["ffi"]}
 async-trait = { workspace = true }
+datafusion = { workspace = true, optional = true }
 datafusion-common = { workspace = true }
 datafusion-catalog = { workspace = true }
 datafusion-execution = { workspace = true }
