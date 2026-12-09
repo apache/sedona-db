@@ -261,10 +261,19 @@ impl FileFormat for LasFormat {
 mod test {
     use std::{collections::HashMap, fs::File, sync::Arc};
 
+    use arrow_array::{
+        RecordBatch,
+        cast::AsArray,
+        types::{Float64Type, UInt8Type, UInt16Type},
+    };
     use arrow_schema::DataType;
     use datafusion::{execution::SessionStateBuilder, prelude::SessionContext};
+    use datafusion_common::arrow::compute::concat_batches;
     use datafusion_datasource::file_format::FileFormatFactory;
-    use las::{Builder, Writer, point::Format};
+    use las::{
+        Builder, Point, Transform, Vector, Writer,
+        point::{Classification, Format},
+    };
 
     use crate::las::format::{Extension, LasFormat, LasFormatFactory};
 
@@ -278,6 +287,13 @@ mod test {
         state.register_file_format(file_format, true).unwrap();
 
         SessionContext::new_with_state(state).enable_url_table()
+    }
+
+    async fn collect_batch(ctx: &SessionContext, sql: &str) -> RecordBatch {
+        let df = ctx.sql(sql).await.unwrap();
+        let schema = Arc::clone(df.schema().inner());
+        let batches = df.collect().await.unwrap();
+        concat_batches(&schema, &batches).unwrap()
     }
 
     #[tokio::test]
@@ -301,14 +317,124 @@ mod test {
     async fn projection() {
         let ctx = setup_context();
 
-        let df = ctx
-            .sql("SELECT classification, x, y, z FROM 'tests/data/extra.las'")
-            .await
-            .unwrap();
-        let batches = df.collect().await.unwrap();
+        // Expected values come from `tests/data/generate.py`, which writes a single
+        // format-6 point with x = y = z = 0.5 and zero-initialized standard attributes
+        // (including classification = 0 and gps_time = 0.0).
+        for path in ["tests/data/extra.las", "tests/data/extra.laz"] {
+            let batch = collect_batch(
+                &ctx,
+                &format!("SELECT classification, x, y, z FROM '{path}'"),
+            )
+            .await;
 
-        assert_eq!(batches[0].schema().field(0).data_type(), &DataType::UInt8);
-        assert_eq!(batches[0].num_columns(), 4);
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(batch.num_columns(), 4);
+            assert_eq!(batch.schema().field(0).name(), "classification");
+            assert_eq!(batch.schema().field(0).data_type(), &DataType::UInt8);
+            assert_eq!(batch.column(0).as_primitive::<UInt8Type>().value(0), 0);
+            assert_eq!(batch.column(1).as_primitive::<Float64Type>().value(0), 0.5);
+            assert_eq!(batch.column(2).as_primitive::<Float64Type>().value(0), 0.5);
+            assert_eq!(batch.column(3).as_primitive::<Float64Type>().value(0), 0.5);
+
+            // Regression check for issue 824: `gps_time` (file index 17) shares the
+            // Float64 type with `x` (file index 0) but differs in value (0.0 vs 0.5),
+            // so skipping file-level projection returns the right schema with x's value.
+            let batch = collect_batch(&ctx, &format!("SELECT gps_time FROM '{path}'")).await;
+
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(batch.num_columns(), 1);
+            assert_eq!(batch.schema().field(0).name(), "gps_time");
+            assert_eq!(batch.schema().field(0).data_type(), &DataType::Float64);
+            assert_eq!(batch.column(0).as_primitive::<Float64Type>().value(0), 0.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn projection_distinct_column_values() {
+        // Regression test for issue 824: write a single point with distinct values
+        // across columns of the same Arrow type (UInt8, UInt16, Float64) in both
+        // `.las` and `.laz` so returning the right schema from the wrong file column
+        // (e.g., `return_number` instead of `classification`) fails value assertions.
+        let tmpdir = tempfile::tempdir().unwrap();
+        let point = Point {
+            x: 1.5,
+            y: 2.5,
+            z: 3.5,
+            intensity: 100,
+            return_number: 1,
+            number_of_returns: 2,
+            scanner_channel: 3,
+            classification: Classification::HighVegetation, // 5
+            user_data: 7,
+            point_source_id: 200,
+            gps_time: Some(42.5),
+            ..Default::default()
+        };
+
+        let ctx = setup_context();
+
+        for (ext, is_compressed) in [("las", false), ("laz", true)] {
+            let tmp_path = tmpdir.path().join(format!("distinct.{ext}"));
+            let tmp_file = File::create(&tmp_path).unwrap();
+
+            let mut builder = Builder::from((1, 4));
+            builder.point_format = Format::new(6).unwrap();
+            builder.point_format.is_compressed = is_compressed;
+            builder.transforms = Vector {
+                x: Transform {
+                    scale: 0.5,
+                    offset: 0.0,
+                },
+                y: Transform {
+                    scale: 0.5,
+                    offset: 0.0,
+                },
+                z: Transform {
+                    scale: 0.5,
+                    offset: 0.0,
+                },
+            };
+            let header = builder.into_header().unwrap();
+            let mut writer = Writer::new(tmp_file, header).unwrap();
+            writer.write_point(point.clone()).unwrap();
+            writer.close().unwrap();
+
+            let path = tmp_path.to_str().unwrap();
+
+            // `classification` (file index 13) lands at projected index 4, where the
+            // unprojected schema has `return_number` (also UInt8, value 1 vs 5).
+            let batch = collect_batch(
+                &ctx,
+                &format!("SELECT x, y, z, intensity, classification FROM '{path}'"),
+            )
+            .await;
+
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(batch.num_columns(), 5);
+            assert_eq!(batch.column(0).as_primitive::<Float64Type>().value(0), 1.5);
+            assert_eq!(batch.column(1).as_primitive::<Float64Type>().value(0), 2.5);
+            assert_eq!(batch.column(2).as_primitive::<Float64Type>().value(0), 3.5);
+            assert_eq!(batch.column(3).as_primitive::<UInt16Type>().value(0), 100);
+            assert_eq!(batch.column(4).as_primitive::<UInt8Type>().value(0), 5);
+
+            // Reordered non-contiguous projection across UInt8, UInt16, and Float64 columns.
+            let batch = collect_batch(
+                &ctx,
+                &format!(
+                    "SELECT user_data, classification, point_source_id, gps_time, z, x FROM '{path}'"
+                ),
+            )
+            .await;
+
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(batch.num_columns(), 6);
+            assert_eq!(batch.column(0).as_primitive::<UInt8Type>().value(0), 7);
+            assert_eq!(batch.column(1).as_primitive::<UInt8Type>().value(0), 5);
+            assert_eq!(batch.column(2).as_primitive::<UInt16Type>().value(0), 200);
+            assert_eq!(batch.column(3).as_primitive::<Float64Type>().value(0), 42.5);
+            assert_eq!(batch.column(4).as_primitive::<Float64Type>().value(0), 3.5);
+            assert_eq!(batch.column(5).as_primitive::<Float64Type>().value(0), 1.5);
+        }
     }
 
     #[tokio::test]
