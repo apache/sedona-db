@@ -326,6 +326,11 @@ impl WraparoundInterval {
     /// `(-179, -179)` gives the wraparound interval `(179, -179)` rather than `(-179, 179)`.
     /// See [WraparoundInterval::merge_interval_within] for details.
     pub fn merge_value_within(&self, value: f64, bounds: &Interval) -> Self {
+        // Common when merging many coordinates, and skips the search below
+        if self.intersects_value(value) {
+            return *self;
+        }
+
         let other = Self::new(value, value);
         if !self.is_within(bounds) || !other.is_within(bounds) {
             return self.merge_value(value);
@@ -1780,6 +1785,24 @@ mod test {
                     width(&merged) == smallest || (width(&merged) - smallest).abs() < 1e-9,
                     "{a:?} merged with {b:?} gave {merged:?}, but the smallest width is {smallest}"
                 );
+            }
+
+            // merge_value_within() returns early for a value that a already intersects, which
+            // must agree with the search
+            for value in &samples {
+                if a.intersects_value(*value) {
+                    let single = WraparoundInterval::new(*value, *value);
+                    assert_eq!(
+                        a.merge_interval_within(&single, &bounds),
+                        *a,
+                        "{a:?} with {value}"
+                    );
+                    assert_eq!(
+                        a.merge_value_within(*value, &bounds),
+                        *a,
+                        "{a:?} with {value}"
+                    );
+                }
             }
         }
     }
