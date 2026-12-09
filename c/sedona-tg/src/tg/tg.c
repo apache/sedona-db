@@ -3578,6 +3578,15 @@ bool tg_line_intersects_rect(const struct tg_line *line, struct tg_rect rect) {
     return tg_rect_intersects_line(rect, line);
 }
 
+// Like tg_segment_covers_segment, but both points of b must be exactly on a.
+// Line covers line uses it throughout: a segment that only nearly contains a
+// part of the other line would otherwise cover it.
+static bool segment_covers_segment_exact(struct tg_segment a,
+    struct tg_segment b)
+{
+    return point_on_segment_exact(b.a, a) && point_on_segment_exact(b.b, a);
+}
+
 struct line_covers_segment_iter_ctx {
     struct tg_segment rest; // the part of the segment not yet known covered
     struct tg_point next;   // the furthest point along rest that is covered
@@ -3590,7 +3599,7 @@ static bool line_covers_segment_iter(struct tg_segment seg, int index,
     void *udata)
 {
     struct line_covers_segment_iter_ctx *ctx = udata;
-    if (tg_segment_covers_segment(seg, ctx->rest)) {
+    if (segment_covers_segment_exact(seg, ctx->rest)) {
         ctx->covers = true;
         ctx->index = index;
         return false;
@@ -3665,17 +3674,17 @@ bool tg_line_covers_line(const struct tg_line *a, const struct tg_line *b) {
         struct tg_segment bseg = tg_line_segment_at(b, i);
         // Fast path for b following a, forward or reversed, one segment at a
         // time.
-        if (tg_segment_covers_segment(tg_line_segment_at(a, j), bseg)) {
+        if (segment_covers_segment_exact(tg_line_segment_at(a, j), bseg)) {
             continue;
         }
         if (j+1 < ansegs &&
-            tg_segment_covers_segment(tg_line_segment_at(a, j+1), bseg))
+            segment_covers_segment_exact(tg_line_segment_at(a, j+1), bseg))
         {
             j++;
             continue;
         }
         if (j > 0 &&
-            tg_segment_covers_segment(tg_line_segment_at(a, j-1), bseg))
+            segment_covers_segment_exact(tg_line_segment_at(a, j-1), bseg))
         {
             j--;
             continue;
