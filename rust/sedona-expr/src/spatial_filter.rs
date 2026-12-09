@@ -53,7 +53,7 @@ pub enum SpatialFilter {
     /// ST_Intersects(\<column\>, \<literal\>) or ST_Intersects(\<literal\>, \<column\>)
     Intersects(Column, BoundingBox),
     /// ST_Covers(\<column\>, \<literal\>) or ST_Covers(\<literal\>, \<column\>)
-    Covers(Column, BoundingBox, f64),
+    Covers(Column, BoundingBox, Edges),
     /// ST_HasZ(\<column\>)
     HasZ(Column),
     /// Logical AND
@@ -119,10 +119,10 @@ impl SpatialFilter {
                 table_stats.get(column)?,
                 bounds,
             )),
-            SpatialFilter::Covers(column, bounds, margin) => Ok(Self::evaluate_covers_bbox(
+            SpatialFilter::Covers(column, bounds, edges) => Ok(Self::evaluate_covers_bbox(
                 table_stats.get(column)?,
                 bounds,
-                *margin,
+                *edges,
             )),
             SpatialFilter::HasZ(column) => Ok(Self::evaluate_has_z(table_stats.get(column)?)),
             SpatialFilter::And(lhs, rhs) => Self::evaluate_and(lhs, rhs, table_stats),
@@ -143,13 +143,31 @@ impl SpatialFilter {
     fn evaluate_covers_bbox(
         column_stats: &GeoStatistics,
         bounds: &BoundingBox,
-        margin: f64,
+        edges: Edges,
     ) -> bool {
-        if let Some(bbox) = column_stats.bbox() {
-            bbox.expand_by(margin).contains(bounds)
-        } else {
-            true
+        let Some(bbox) = column_stats.bbox() else {
+            return true;
+        };
+        if edges != Edges::Spherical {
+            return bbox.contains(bounds);
         }
+
+        // s2geography pads literal bounds by two radian epsilons (about 2.5e-14
+        // degrees), while file statistics may retain the original coordinates.
+        const GEOGRAPHY_MARGIN_DEGREES: f64 = 1e-13;
+        let x = if bbox.x().lo() == -180.0 && bbox.x().hi() == 180.0 {
+            // Wrapped intervals split at infinity. All longitudes cover both halves.
+            Interval::full().into()
+        } else {
+            bbox.x().expand_by(GEOGRAPHY_MARGIN_DEGREES)
+        };
+        BoundingBox::xyzm(
+            x,
+            bbox.y().expand_by(GEOGRAPHY_MARGIN_DEGREES),
+            *bbox.z(),
+            *bbox.m(),
+        )
+        .contains(bounds)
     }
 
     fn evaluate_has_z(column_stats: &GeoStatistics) -> bool {
@@ -470,17 +488,17 @@ impl SpatialFilterFactory {
     ) -> Result<SpatialFilter> {
         let field = literal.return_field(&Schema::empty())?;
         let sedona_type = SedonaType::from_storage_field(&field)?;
-        // s2geography expands bounds by two radian epsilons (about 2.5e-14
-        // degrees), while file statistics may retain the original coordinates.
-        // Planar bounds are exact and need no absolute coordinate margin.
-        const GEOGRAPHY_MARGIN_DEGREES: f64 = 1e-13;
-        let margin = match sedona_type {
-            SedonaType::Wkb(Edges::Spherical, _)
-            | SedonaType::WkbLarge(Edges::Spherical, _)
-            | SedonaType::WkbView(Edges::Spherical, _) => GEOGRAPHY_MARGIN_DEGREES,
-            _ => 0.0,
+        let edges = match sedona_type {
+            SedonaType::Wkb(edges, _)
+            | SedonaType::WkbLarge(edges, _)
+            | SedonaType::WkbView(edges, _) => edges,
+            _ => {
+                return sedona_internal_err!(
+                    "Unexpected scalar type in filter expression ({sedona_type:?})"
+                );
+            }
         };
-        Ok(SpatialFilter::Covers(column, bounds, margin))
+        Ok(SpatialFilter::Covers(column, bounds, edges))
     }
 
     /// Compute bounding box for a literal geometry/geography value
@@ -834,17 +852,17 @@ mod test {
 
         // Covers should return true when column bbox is fully contained in literal bounds
         assert!(
-            SpatialFilter::Covers(col0.clone(), bounds.clone(), 0.0)
+            SpatialFilter::Covers(col0.clone(), bounds.clone(), Edges::Planar)
                 .evaluate(&stats_no_info)
                 .unwrap()
         );
         assert!(
-            SpatialFilter::Covers(col0.clone(), bounds.clone(), 0.0)
+            SpatialFilter::Covers(col0.clone(), bounds.clone(), Edges::Planar)
                 .evaluate(&stats_covered)
                 .unwrap()
         );
         assert!(
-            !SpatialFilter::Covers(col0.clone(), bounds.clone(), 0.0)
+            !SpatialFilter::Covers(col0.clone(), bounds.clone(), Edges::Planar)
                 .evaluate(&stats_not_covered)
                 .unwrap()
         );
@@ -856,7 +874,7 @@ mod test {
                 .with_bbox(Some(BoundingBox::xy((3e-15, 3e-15), (3e-15, 3e-15)))),
         );
         assert!(
-            !SpatialFilter::Covers(col0, tiny_bounds, 0.0)
+            !SpatialFilter::Covers(col0, tiny_bounds, Edges::Planar)
                 .evaluate(&tiny_stats)
                 .unwrap()
         );
@@ -875,12 +893,12 @@ mod test {
         );
 
         assert!(
-            SpatialFilter::Covers(column.clone(), literal_bounds.clone(), 1e-13)
+            SpatialFilter::Covers(column.clone(), literal_bounds.clone(), Edges::Spherical)
                 .evaluate(&tight_stats)
                 .unwrap()
         );
         assert!(
-            !SpatialFilter::Covers(column.clone(), literal_bounds.clone(), 1e-13)
+            !SpatialFilter::Covers(column.clone(), literal_bounds.clone(), Edges::Spherical)
                 .evaluate(&distant_stats)
                 .unwrap()
         );
@@ -890,12 +908,12 @@ mod test {
         );
         let antimeridian_bounds = BoundingBox::xy((179.0 - 3e-14, 179.0 + 3e-14), (3.0, 3.0));
         assert!(
-            SpatialFilter::Covers(column.clone(), antimeridian_bounds, 1e-13)
+            SpatialFilter::Covers(column.clone(), antimeridian_bounds, Edges::Spherical)
                 .evaluate(&wrapped_stats)
                 .unwrap()
         );
         assert!(
-            SpatialFilter::Covers(column, literal_bounds, 1e-13)
+            SpatialFilter::Covers(column, literal_bounds, Edges::Spherical)
                 .evaluate(&TableGeoStatistics::from(GeoStatistics::unspecified()))
                 .unwrap()
         );
@@ -939,7 +957,7 @@ mod test {
             assert!(
                 matches!(
                     factory.try_from_expr(&expr).unwrap(),
-                    SpatialFilter::Covers(_, _, margin) if margin == 1e-13
+                    SpatialFilter::Covers(_, _, Edges::Spherical)
                 ),
                 "{name} with reversed={reversed} should use containment pruning"
             );
@@ -1187,7 +1205,7 @@ mod test {
         ));
         let predicate = factory.try_from_expr(&expr).unwrap();
         assert!(
-            matches!(predicate, SpatialFilter::Covers(_, _, margin) if margin == 0.0),
+            matches!(predicate, SpatialFilter::Covers(_, _, Edges::Planar)),
             "Function {func_name} should produce Covers filter"
         );
 
@@ -1201,7 +1219,10 @@ mod test {
         ));
         let predicate_reversed = factory.try_from_expr(&expr_reversed).unwrap();
         assert!(
-            matches!(predicate_reversed, SpatialFilter::Covers(_, _, margin) if margin == 0.0),
+            matches!(
+                predicate_reversed,
+                SpatialFilter::Covers(_, _, Edges::Planar)
+            ),
             "Function {func_name} with reversed args should produce Covers filter"
         );
     }
@@ -1702,7 +1723,8 @@ mod test {
         );
 
         assert_eq!(
-            SpatialFilter::Covers(col_zero.clone(), bbox_02.clone(), 0.0).filter_bbox("foofy"),
+            SpatialFilter::Covers(col_zero.clone(), bbox_02.clone(), Edges::Planar)
+                .filter_bbox("foofy"),
             bbox_02
         );
 
