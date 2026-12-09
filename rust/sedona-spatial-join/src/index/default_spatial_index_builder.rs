@@ -165,13 +165,13 @@ impl DefaultSpatialIndexBuilder {
             return (0, 0);
         };
 
-        let refiner_mem_usage = refiner.estimate_max_memory_usage(geo_stats);
-
-        let knn_components_mem_usage =
+        // The index finds the nearest neighbors with its KNN components, without the refiner,
+        // which prepares no build geometries for them
+        let (knn_components_mem_usage, refiner_mem_usage) =
             if matches!(spatial_predicate, SpatialPredicate::KNearestNeighbors(_)) {
-                KnnComponents::estimate_max_memory_usage(geo_stats)
+                (KnnComponents::estimate_max_memory_usage(geo_stats), 0)
             } else {
-                0
+                (0, refiner.estimate_max_memory_usage(geo_stats))
             };
 
         // Estimate the amount of memory needed for the R-tree
@@ -191,6 +191,10 @@ impl DefaultSpatialIndexBuilder {
         options: &SpatialJoinOptions,
         refiner_factory: Arc<dyn IndexQueryResultRefinerFactory>,
     ) -> bool {
+        // The index finds the nearest neighbors without the refiner
+        if matches!(spatial_predicate, SpatialPredicate::KNearestNeighbors(_)) {
+            return false;
+        }
         // The answer depends only on the statistics, so the refiner is created for no build
         // geometries and allocates nothing for them. A refiner that fails to construct does
         // not answer, so the build geometries may be prepared.
@@ -389,8 +393,13 @@ impl SpatialIndexBuilder for DefaultSpatialIndexBuilder {
             self.stats.clone(),
         )?;
 
-        // The build geometries that the refiner prepares need memory only if it may prepare them
-        if refiner.may_prepare_build_geometries() {
+        // The build geometries that the refiner prepares need memory only if it may prepare them,
+        // which it does not for the nearest neighbors, found without the refiner
+        if !matches!(
+            self.spatial_predicate,
+            SpatialPredicate::KNearestNeighbors(_)
+        ) && refiner.may_prepare_build_geometries()
+        {
             self.record_memory_usage(refiner.estimate_max_memory_usage(&self.stats));
         }
 

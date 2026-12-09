@@ -1054,6 +1054,97 @@ mod tests {
         );
     }
 
+    // The index finds the nearest neighbors without its refiner, so GEOS prepares no build
+    // geometries for them even when told to, and their memory is not estimated.
+    #[tokio::test]
+    async fn test_knn_does_not_prepare_build_geometries() {
+        let options = SpatialJoinOptions {
+            spatial_library: SpatialLibrary::Geos,
+            execution_mode: ExecutionMode::PrepareBuild,
+            ..Default::default()
+        };
+        let spatial_predicate = SpatialPredicate::KNearestNeighbors(KNNPredicate::new(
+            Arc::new(Column::new("geom", 0)),
+            Arc::new(Column::new("geom", 1)),
+            2,
+            false,
+            JoinSide::Left,
+        ));
+        let wkts = [
+            Some("POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))"),
+            Some("POLYGON ((3 0, 4 0, 4 1, 3 1, 3 0))"),
+            Some("POLYGON ((6 0, 7 0, 7 1, 6 1, 6 0))"),
+        ];
+        let build_stats = GeoStatistics::unspecified()
+            .with_total_geometries(3)
+            .with_polygonal_count(3)
+            .with_total_size_bytes(3 * 93);
+        let refiner_factory = Arc::new(DefaultIndexQueryResultRefinerFactory);
+        let (_, prepared) =
+            DefaultSpatialIndexBuilder::estimate_index_and_prepared_build_memory_usage(
+                &build_stats,
+                &spatial_predicate,
+                &options,
+                refiner_factory.clone(),
+            );
+        assert_eq!(prepared, 0);
+        assert!(!DefaultSpatialIndexBuilder::may_prepare_build_geometries(
+            &build_stats,
+            &spatial_predicate,
+            &options,
+            refiner_factory,
+        ));
+
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "geom",
+            DataType::Binary,
+            true,
+        )]));
+        // The index and the memory that its builder reports, in an execution mode
+        let build = |execution_mode: ExecutionMode| {
+            let metrics = SpatialJoinBuildMetrics::default();
+            let builder = DefaultSpatialIndexBuilder::new(
+                schema.clone(),
+                spatial_predicate.clone(),
+                SpatialJoinOptions {
+                    execution_mode,
+                    ..options.clone()
+                },
+                JoinType::Inner,
+                4,
+                metrics.clone(),
+            )
+            .unwrap();
+            let geoms = create_array(&wkts, &WKB_GEOMETRY);
+            let indexed_batch = EvaluatedBatch {
+                batch: RecordBatch::try_new(schema.clone(), vec![geoms.clone()]).unwrap(),
+                geom_array: EvaluatedGeometryArray::try_new(geoms, &WKB_GEOMETRY).unwrap(),
+            };
+            let stream: SendableEvaluatedBatchStream =
+                Box::pin(SingleBatchStream::new(indexed_batch, schema.clone()));
+            let build_stats = build_stats.clone();
+            async move {
+                let mut builder = builder;
+                builder.add_stream(stream, build_stats).await.unwrap();
+                (builder.finish().unwrap(), metrics.build_mem_used.value())
+            }
+        };
+        let (index, build_mem_used) = build(ExecutionMode::PrepareBuild).await;
+        let (_, build_mem_used_unprepared) = build(ExecutionMode::PrepareNone).await;
+        assert_eq!(build_mem_used, build_mem_used_unprepared);
+        let mem_usage = index.get_refiner_mem_usage();
+
+        let query_geom = create_array(&[Some("POINT (2 0.5)")], &WKB_GEOMETRY);
+        let query_array = EvaluatedGeometryArray::try_new(query_geom, &WKB_GEOMETRY).unwrap();
+        let query_wkb = &query_array.wkbs()[0].as_ref().unwrap();
+        let mut build_positions = Vec::new();
+        let result = index
+            .query_knn(query_wkb, 2, false, false, &mut build_positions, None)
+            .unwrap();
+        assert_eq!(result.count, 2);
+        assert_eq!(index.get_refiner_mem_usage(), mem_usage);
+    }
+
     // The memory that the builder reports saturates when the estimate of the prepared build
     // geometries does, instead of overflowing when the batches and the R-tree are added to it.
     #[tokio::test]
