@@ -1198,6 +1198,58 @@ static bool point_on_segment(struct tg_point p, struct tg_segment s) {
     return collinear(s.a.x, s.a.y, s.b.x, s.b.y, p.x, p.y);
 }
 
+// Returns the exact sign of the cross product (b-a) x (c-a): 1 when c is left
+// of the line through a and b, -1 when it is right, and 0 when it is on it.
+// Shewchuk's error bound decides most cases in plain arithmetic. Otherwise the
+// cross product is expanded into products of the input coordinates, each
+// product is split exactly into two doubles with fma, and the parts are summed
+// with Shewchuk's grow-expansion, so nearly collinear points are not rounded
+// onto the line.
+static int orient_exact(struct tg_point a, struct tg_point b,
+    struct tg_point c)
+{
+    double detleft = (a.x - c.x) * (b.y - c.y);
+    double detright = (a.y - c.y) * (b.x - c.x);
+    double det = detleft - detright;
+    double detsum = fabs(detleft) + fabs(detright);
+    if ((detleft > 0) != (detright > 0) || detleft == 0 || detright == 0 ||
+        fabs(det) > (3.0 + 16.0 * 0x1p-53) * 0x1p-53 * detsum)
+    {
+        return (det > 0) - (det < 0);
+    }
+    double factors[6][2] = {
+        { b.x, c.y }, { -b.x, a.y }, { -a.x, c.y },
+        { -b.y, c.x }, { b.y, a.x }, { a.y, c.x },
+    };
+    double sum[12];
+    int n = 0;
+    for (int i = 0; i < 12; i++) {
+        double x = factors[i/2][0];
+        double y = factors[i/2][1];
+        double p = x * y;
+        double q = i%2 == 0 ? p : fma(x, y, -p);
+        for (int j = 0; j < n; j++) {
+            double s = q + sum[j];
+            double sv = s - q;
+            sum[j] = (q - (s - sv)) + (sum[j] - sv);
+            q = s;
+        }
+        sum[n++] = q;
+    }
+    for (int i = n-1; i >= 0; i--) {
+        if (sum[i] != 0) {
+            return sum[i] > 0 ? 1 : -1;
+        }
+    }
+    return 0;
+}
+
+// Like point_on_segment, but p must be exactly on the segment.
+static bool point_on_segment_exact(struct tg_point p, struct tg_segment s) {
+    return tg_rect_covers_point(tg_segment_rect(s), p) &&
+        orient_exact(s.a, s.b, p) == 0;
+}
+
 static enum tg_raycast_result raycast(struct tg_segment seg,
     struct tg_point p)
 {
@@ -3529,6 +3581,7 @@ bool tg_line_intersects_rect(const struct tg_line *line, struct tg_rect rect) {
 struct line_covers_segment_iter_ctx {
     struct tg_segment rest; // the part of the segment not yet known covered
     struct tg_point next;   // the furthest point along rest that is covered
+    int next_index;         // the line segment that reaches next
     bool covers;
     int index;              // the line segment that covered the rest
 };
@@ -3542,18 +3595,21 @@ static bool line_covers_segment_iter(struct tg_segment seg, int index,
         ctx->index = index;
         return false;
     }
-    if (!tg_segment_covers_point(seg, ctx->rest.a)) {
+    if (!point_on_segment_exact(ctx->rest.a, seg)) {
         return true;
     }
     // The segment starts the rest but ends before rest.b. Keep the endpoint
-    // that reaches the furthest along rest.
+    // that reaches the furthest along rest. Both points must be exactly on
+    // the segments: once the walk moves through a vertex that is only nearly
+    // on them, the following segments can cover the rest by construction.
     struct tg_point pts[2] = { seg.a, seg.b };
     for (int i = 0; i < 2; i++) {
-        if (tg_segment_covers_point(ctx->rest, pts[i]) &&
+        if (point_on_segment_exact(pts[i], ctx->rest) &&
             tg_segment_covers_point((struct tg_segment){ ctx->rest.a, pts[i] },
                 ctx->next))
         {
             ctx->next = pts[i];
+            ctx->next_index = index;
         }
     }
     return true;
@@ -3565,11 +3621,23 @@ static bool line_covers_segment_iter(struct tg_segment seg, int index,
 static bool line_covers_segment(const struct tg_line *line,
     struct tg_segment seg, int *index)
 {
-    struct line_covers_segment_iter_ctx ctx = { .rest = seg };
+    int nsegs = tg_line_num_segments(line);
+    struct line_covers_segment_iter_ctx ctx = { .rest = seg, .next_index = -1 };
     while (1) {
         ctx.next = ctx.rest.a;
-        tg_line_search(line, (struct tg_rect){ ctx.rest.a, ctx.rest.a },
-            line_covers_segment_iter, &ctx);
+        // Follow the segments next to the last one before searching, so that
+        // a run of segments along seg does not search the whole line at each
+        // vertex.
+        int last = ctx.next_index;
+        for (int k = last-1; last >= 0 && k <= last+1 && !ctx.covers; k += 2) {
+            if (k >= 0 && k < nsegs) {
+                line_covers_segment_iter(tg_line_segment_at(line, k), k, &ctx);
+            }
+        }
+        if (!ctx.covers && pteq(ctx.next, ctx.rest.a)) {
+            tg_line_search(line, (struct tg_rect){ ctx.rest.a, ctx.rest.a },
+                line_covers_segment_iter, &ctx);
+        }
         if (ctx.covers) {
             *index = ctx.index;
             return true;
