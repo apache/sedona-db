@@ -457,6 +457,12 @@ mod test {
             false,
         );
 
+        // a bends at a vertex that is off b by less than double precision
+        let bent = "LINESTRING (0 0, 100000000 99999999, 200000001 199999999)";
+        let straight = "LINESTRING (0 0, 200000001 199999999)";
+        test_predicate::<Covers>(bent, straight, false);
+        test_predicate::<Equals>(bent, straight, false);
+
         // b retraces a, is a reversed a, spans several segments of a, starts
         // a closed a at another vertex, or follows a self-crossing a
         test_predicate::<Covers>(
