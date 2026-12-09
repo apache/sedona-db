@@ -326,11 +326,21 @@ impl WraparoundInterval {
     /// `(-179, -179)` gives the wraparound interval `(179, -179)` rather than `(-179, 179)`.
     /// See [WraparoundInterval::merge_interval_within] for details.
     pub fn merge_value_within(&self, value: f64, bounds: &Interval) -> Self {
-        if value.is_nan() {
-            return *self;
+        let other = Self::new(value, value);
+        if !self.is_within(bounds) || !other.is_within(bounds) {
+            return self.merge_value(value);
         }
 
-        self.merge_interval_within(&Self::new(value, value), bounds)
+        self.merge_interval_within(&other, bounds)
+    }
+
+    /// Whether bounds has a finite, positive width and both endpoints of self are within it
+    fn is_within(&self, bounds: &Interval) -> bool {
+        let domain = bounds.width();
+        domain.is_finite()
+            && domain > 0.0
+            && bounds.intersects_value(self.inner.lo)
+            && bounds.intersects_value(self.inner.hi)
     }
 
     /// Compute the smallest interval that is the union of self and other within finite bounds
@@ -342,7 +352,9 @@ impl WraparoundInterval {
     /// whether or not it wraps around. The result always contains both intervals, as
     /// [IntervalTrait::intersects_value] sees them. When two results are equally narrow, the
     /// one that leaves the larger gap is chosen, and then the non-wraparound one. If self and
-    /// other together cover all of the bounds, the result is `bounds`.
+    /// other together cover all of the bounds, the result is `bounds`, or the full interval if
+    /// either of them wraps around, because a wraparound interval also contains every value
+    /// outside the bounds.
     ///
     /// Widths are compared as computed, so with non-integer bounds, rounding may decide
     /// between two results whose widths are mathematically equal.
@@ -359,13 +371,11 @@ impl WraparoundInterval {
             return *self;
         }
 
-        let domain = bounds.width();
-        let within = |interval: &Self| {
-            bounds.intersects_value(interval.inner.lo) && bounds.intersects_value(interval.inner.hi)
-        };
-        if !(domain.is_finite() && domain > 0.0) || !within(self) || !within(other) {
+        if !self.is_within(bounds) || !other.is_within(bounds) {
             return self.merge_interval(other);
         }
+
+        let domain = bounds.width();
 
         // The width of the interval from lo to hi, going up from lo and wrapping around
         // from bounds.hi() to bounds.lo() if hi < lo.
@@ -395,8 +405,8 @@ impl WraparoundInterval {
             let (inner_lo, inner_hi) = (interval.inner.lo, interval.inner.hi);
             match (lo <= hi, inner_lo <= inner_hi) {
                 (true, true) => lo <= inner_lo && inner_hi <= hi,
-                // A wraparound interval reaches both ends of the bounds
-                (true, false) => lo <= bounds.lo && bounds.hi <= hi,
+                // A wraparound interval also contains the values outside the bounds
+                (true, false) => false,
                 // A non-wraparound interval has to fit in one of the two pieces
                 (false, true) => lo <= inner_lo || inner_hi <= hi,
                 (false, false) => lo <= inner_lo && inner_hi <= hi,
@@ -437,9 +447,12 @@ impl WraparoundInterval {
             };
         }
 
+        // If no candidate contains both, one of them wraps around (two intervals that don't
+        // are both contained by the one from the lower lo to the higher hi), so together
+        // they also cover every value outside the bounds
         match best {
             Some((lo, hi)) => Self::new(lo, hi),
-            None => Self::new(bounds.lo, bounds.hi),
+            None => Self::full(),
         }
     }
 }
@@ -1603,19 +1616,30 @@ mod test {
 
         // Intervals that together cover the bounds
         assert_eq!(
-            WraparoundInterval::new(0.0, 10.0)
-                .merge_interval_within(&WraparoundInterval::new(10.0, 0.0), &bounds),
-            WraparoundInterval::new(-180.0, 180.0)
-        );
-        assert_eq!(
             WraparoundInterval::new(-180.0, 0.0)
                 .merge_interval_within(&WraparoundInterval::new(0.0, 180.0), &bounds),
             WraparoundInterval::new(-180.0, 180.0)
         );
+        // ...where one wraps around, so it also covers the values outside the bounds
+        assert_eq!(
+            WraparoundInterval::new(0.0, 10.0)
+                .merge_interval_within(&WraparoundInterval::new(10.0, 0.0), &bounds),
+            WraparoundInterval::full()
+        );
         assert_eq!(
             WraparoundInterval::new(-180.0, 180.0).merge_interval_within(&wraparound, &bounds),
-            WraparoundInterval::new(-180.0, 180.0)
+            WraparoundInterval::full()
         );
+
+        // A value outside the bounds that a wraparound interval already contains is kept
+        // through later merges
+        let merged = WraparoundInterval::empty()
+            .merge_value_within(170.0, &bounds)
+            .merge_value_within(-170.0, &bounds)
+            .merge_value_within(181.0, &bounds);
+        assert_eq!(merged, WraparoundInterval::new(170.0, -170.0));
+        let merged = merged.merge_interval_within(&WraparoundInterval::new(-170.0, 170.0), &bounds);
+        assert!(merged.intersects_value(181.0), "{merged:?}");
 
         // A gap that rounding hides from the widths is kept
         assert_eq!(
@@ -1657,6 +1681,12 @@ mod test {
             east.merge_value_within(190.0, &bounds),
             east.merge_value(190.0)
         );
+
+        // A value outside the bounds merges as merge_value() does, so a wraparound interval
+        // that already contains it doesn't change
+        let narrow_gap = WraparoundInterval::new(1e-15, -1e-15);
+        assert_eq!(narrow_gap.merge_value_within(-181.0, &bounds), narrow_gap);
+        assert_eq!(narrow_gap.merge_value(-181.0), narrow_gap);
 
         // ...which still contains both and stays finite
         let wraparound = WraparoundInterval::new(160.0, -160.0);
@@ -1706,10 +1736,11 @@ mod test {
             }
         };
 
-        // Which of these values (the grid points and the midpoints between them) an
-        // interval contains, as a bit mask
+        // Which of these values (the grid points, the midpoints between them and values
+        // outside the bounds) an interval contains, as a bit mask
         let mut samples = grid.to_vec();
         samples.extend(grid.windows(2).map(|pair| (pair[0] + pair[1]) / 2.0));
+        samples.extend([-190.0, 190.0]);
         assert!(samples.len() <= 64);
         let covered = |interval: &WraparoundInterval| -> u64 {
             samples
@@ -1726,9 +1757,12 @@ mod test {
                 intervals.push((interval, covered(&interval), width(&interval)));
             }
         }
+        let inputs = intervals.clone();
+        let full = WraparoundInterval::full();
+        intervals.push((full, covered(&full), f64::INFINITY));
 
-        for (a, a_covered, _) in &intervals {
-            for (b, b_covered, _) in &intervals {
+        for (a, a_covered, _) in &inputs {
+            for (b, b_covered, _) in &inputs {
                 let needed = a_covered | b_covered;
                 let merged = a.merge_interval_within(b, &bounds);
                 assert_eq!(
@@ -1743,7 +1777,7 @@ mod test {
                     .map(|(_, _, candidate_width)| *candidate_width)
                     .fold(f64::INFINITY, f64::min);
                 assert!(
-                    (width(&merged) - smallest).abs() < 1e-9,
+                    width(&merged) == smallest || (width(&merged) - smallest).abs() < 1e-9,
                     "{a:?} merged with {b:?} gave {merged:?}, but the smallest width is {smallest}"
                 );
             }
