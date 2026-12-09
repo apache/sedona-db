@@ -17,11 +17,9 @@
 
 //! Zarr backend implementing [`sedona_raster::raster_loader::AsyncRasterLoader`].
 //!
-//! Resolves a band's OutDb URI back into a Zarr array or chunk read. The URI
-//! is an anchor of the form
-//! `<store_uri>#array=<array_path>[&chunk=<i0>,<i1>,...]`. Whole-array
-//! anchors may materialize several chunks, and ordinary unit-stride views are
-//! pushed into Zarr subset reads. For an array stored with
+//! Resolves a band's OutDb URI back into a Zarr array or chunk read.
+//! Whole-array anchors may materialize several chunks, and ordinary
+//! unit-stride views are pushed into Zarr subset reads. For an array stored with
 //! the `sharding_indexed` codec the indices address an inner chunk, and
 //! the read fetches just that chunk's byte range out of its shard (plus
 //! the shard's index, once per shard and opened array) rather than
@@ -433,12 +431,12 @@ impl OpenedArray {
     }
 
     /// Effective inner-chunk shape in array axis order.
-    fn chunk_shape(&self) -> Result<Vec<u64>, ArrowError> {
+    fn chunk_shape(&self, indices: &[u64]) -> Result<Vec<u64>, ArrowError> {
         if let Some(shape) = self.array.effective_subchunk_shape() {
             return Ok(shape.iter().map(|n| n.get()).collect());
         }
         self.array
-            .chunk_shape(&vec![0; self.array.dimensionality()])
+            .chunk_shape(indices)
             .map(|shape| shape.iter().map(|n| n.get()).collect())
             .map_err(|e| {
                 ArrowError::ExternalError(Box::new(sedona_internal_datafusion_err!(
@@ -784,7 +782,7 @@ impl AsyncRasterLoader for ZarrLoader {
             })?;
 
             let array_shape = array.array.shape();
-            let chunk_shape = array.chunk_shape()?;
+            let chunk_shape;
             let expected_shape = match &anchor.chunk_indices {
                 Some(indices) => {
                     if indices.len() != array_shape.len() {
@@ -795,7 +793,8 @@ impl AsyncRasterLoader for ZarrLoader {
                             req.uri
                         )));
                     }
-                    &chunk_shape
+                    chunk_shape = array.chunk_shape(indices)?;
+                    chunk_shape.as_slice()
                 }
                 None => array_shape,
             };
@@ -868,7 +867,7 @@ impl AsyncRasterLoader for ZarrLoader {
             // Check the physical read after view pushdown and before any pixel I/O.
             let read_shape = match &region {
                 ReadRegion::ArraySubset { shape, .. } => shape,
-                ReadRegion::Chunk(_) => &chunk_shape,
+                ReadRegion::Chunk(_) => expected_shape,
             };
             let bytes = read_shape
                 .iter()
@@ -1365,11 +1364,20 @@ mod tests {
             .store_array_subset(&array.subset_all(), &[0u8, 1, 2, 3, 4, 5, 6])
             .unwrap();
 
-        let uri = build_chunk_anchor(
-            &format!("file://{}", tmp.path().display()),
-            "pixels",
-            &[0, 2],
-        );
+        let store_uri = format!("file://{}", tmp.path().display());
+        let loader = ZarrLoader::new();
+        let middle_chunk = build_chunk_anchor(&store_uri, "pixels", &[0, 1]);
+        let req = RasterLoadRequest {
+            uri: &middle_chunk,
+            dim_names: &["y", "x"],
+            source_shape: &[1, 3],
+            view: &ViewEntries::identity_for_shape(&[1, 3]),
+            data_type: BandDataType::UInt8,
+        };
+        let result = loader.load(&[&req]).await.unwrap();
+        assert_eq!(result[0].bytes.as_slice(), &[2, 3, 4]);
+
+        let uri = build_chunk_anchor(&store_uri, "pixels", &[0, 2]);
         let view = ViewEntries::new(vec![
             ViewEntry {
                 source_axis: 0,
@@ -1391,7 +1399,7 @@ mod tests {
             view: &view,
             data_type: BandDataType::UInt8,
         };
-        let result = ZarrLoader::new().load(&[&req]).await.unwrap();
+        let result = loader.load(&[&req]).await.unwrap();
         assert_eq!(result[0].bytes.as_slice(), &[5]);
     }
 
@@ -1399,7 +1407,7 @@ mod tests {
     async fn escaped_array_anchor_selects_the_requested_array() {
         let tmp = TempDir::new().unwrap();
         let store = Arc::new(FilesystemStore::new(tmp.path()).unwrap());
-        for (name, pixel) in [("a", 10u8), ("a&b", 20u8)] {
+        for (name, pixel) in [("a", 10u8), ("a&b", 20), ("a+b", 19), ("a b", 8)] {
             let array = ArrayBuilder::new([1, 1], [1, 1], zarr_dtype::uint8(), 0u8)
                 .build(store.clone(), &format!("/{name}"))
                 .unwrap();
@@ -1408,9 +1416,11 @@ mod tests {
         }
         let store_uri = format!("file://{}", tmp.path().display());
         let loader = ZarrLoader::new();
-        for uri in [
-            build_array_anchor(&store_uri, "a&b"),
-            build_chunk_anchor(&store_uri, "a&b", &[0, 0]),
+        for (uri, pixel) in [
+            (build_array_anchor(&store_uri, "a&b"), 20),
+            (build_chunk_anchor(&store_uri, "a&b", &[0, 0]), 20),
+            (format!("{store_uri}#array=a+b&chunk=0,0"), 19),
+            (build_chunk_anchor(&store_uri, "a b", &[0, 0]), 8),
         ] {
             let view = ViewEntries::identity_for_shape(&[1, 1]);
             let req = RasterLoadRequest {
@@ -1422,7 +1432,7 @@ mod tests {
             };
             assert_eq!(
                 loader.load(&[&req]).await.unwrap()[0].bytes.as_slice(),
-                &[20]
+                &[pixel]
             );
         }
     }

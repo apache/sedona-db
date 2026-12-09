@@ -26,7 +26,9 @@
 //!    unsupported until their backends are wired in.
 //! 2. **Array anchor URI** (written into a band's `outdb_uri`). Addresses
 //!    either a whole array or one chunk within it:
-//!    `<store-uri>#array=<array-path>[&chunk=<i0>,<i1>,...]`. The store URI
+//!    `<store-uri>#array=<array-path>[&chunk=<i0>,<i1>,...]`. The `array`
+//!    parameter carries a literal path. The `array_encoded` parameter carries
+//!    a form-encoded path when the writer needs to escape characters. The store URI
 //!    is the original group URI verbatim (whatever scheme that uses);
 //!    array path and chunk indices both live in the fragment so the
 //!    store URI is unambiguous even when both contain `/` (e.g.
@@ -61,19 +63,17 @@ pub struct ZarrAnchor {
 /// Build a whole-array anchor URI from its parts.
 pub fn build_array_anchor(store_uri: &str, array_path: &str) -> String {
     let array = array_path.trim_start_matches('/');
-    let fragment = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("array", array)
-        .finish();
-    format!("{store_uri}#{fragment}")
+    let encoded: String = url::form_urlencoded::byte_serialize(array.as_bytes()).collect();
+    if encoded == array {
+        format!("{store_uri}#array={array}")
+    } else {
+        format!("{store_uri}#array_encoded={encoded}")
+    }
 }
 
 /// Build a chunk anchor URI from its parts.
 ///
-/// Format: `<store_uri>#array=<array_path>&chunk=<i0>,<i1>,...`. The
-/// store URI is the original group URI verbatim; array path and chunk
-/// indices live in the fragment so the store URI is unambiguous even
-/// when path components themselves contain `/`. "This is zarr" lives
-/// in the band's `outdb_format` field rather than in a URI scheme.
+/// Appends `&chunk=<i0>,<i1>,...` to the whole-array anchor.
 pub fn build_chunk_anchor(store_uri: &str, array_path: &str, chunk_indices: &[u64]) -> String {
     let indices = chunk_indices
         .iter()
@@ -88,19 +88,18 @@ pub fn build_chunk_anchor(store_uri: &str, array_path: &str, chunk_indices: &[u6
 
 /// Parse a whole-array or chunk-anchor URI back into its parts.
 ///
-/// Strict: rejects URIs that don't carry `array=` or whose optional `chunk=`
-/// parameter is empty or malformed.
+/// Requires an array path and a nonempty list of indices when `chunk=` is present.
 pub fn parse_zarr_anchor(uri: &str) -> Result<ZarrAnchor, ArrowError> {
     let (store_uri, fragment) = uri.split_once('#').ok_or_else(|| {
-        ArrowError::InvalidArgumentError(format!(
-            "Zarr anchor URI missing `#array=...` fragment: {uri}"
-        ))
+        ArrowError::InvalidArgumentError(format!("Zarr anchor URI missing fragment: {uri}"))
     })?;
 
     let mut array_path: Option<String> = None;
     let mut chunk_str: Option<&str> = None;
     for pair in fragment.split('&') {
-        if pair.starts_with("array=") {
+        if let Some(path) = pair.strip_prefix("array=") {
+            array_path = Some(path.to_owned());
+        } else if pair.starts_with("array_encoded=") {
             array_path = url::form_urlencoded::parse(pair.as_bytes())
                 .next()
                 .map(|(_, value)| value.into_owned());
@@ -113,7 +112,7 @@ pub fn parse_zarr_anchor(uri: &str) -> Result<ZarrAnchor, ArrowError> {
 
     let array_path = array_path.ok_or_else(|| {
         ArrowError::InvalidArgumentError(format!(
-            "chunk anchor URI fragment missing `array=` parameter: {uri}"
+            "Zarr anchor URI fragment missing `array=` or `array_encoded=` parameter: {uri}"
         ))
     })?;
     let chunk_indices = chunk_str
@@ -293,13 +292,13 @@ mod tests {
         let uri = build_chunk_anchor("s3://bucket/foo.zarr/2024", "subgroup/B01", &[1, 5]);
         assert_eq!(
             uri,
-            "s3://bucket/foo.zarr/2024#array=subgroup%2FB01&chunk=1,5"
+            "s3://bucket/foo.zarr/2024#array_encoded=subgroup%2FB01&chunk=1,5"
         );
     }
 
     #[test]
     fn array_names_with_fragment_delimiters_roundtrip() {
-        for name in ["a&b", "a#b", "a=b", "a+b", "a%20b", "subgroup/a&b"] {
+        for name in ["a&b", "a#b", "a=b", "a+b", "a b", "a%20b", "subgroup/a&b"] {
             let whole = build_array_anchor("file:///foo.zarr", name);
             let chunk = build_chunk_anchor("file:///foo.zarr", name, &[0, 1]);
             assert_eq!(parse_zarr_anchor(&whole).unwrap().array_path, name);
@@ -308,6 +307,14 @@ mod tests {
                 parse_zarr_anchor(&chunk).unwrap().chunk_indices,
                 Some(vec![0, 1])
             );
+        }
+    }
+
+    #[test]
+    fn legacy_array_names_are_literal() {
+        for name in ["a+b", "a%20b", "subgroup/B01"] {
+            let uri = format!("file:///foo.zarr#array={name}&chunk=0,0");
+            assert_eq!(parse_zarr_anchor(&uri).unwrap().array_path, name);
         }
     }
 
