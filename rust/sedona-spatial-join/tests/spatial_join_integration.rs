@@ -3084,6 +3084,125 @@ async fn test_range_join_yields_while_refining() -> Result<()> {
     Ok(())
 }
 
+/// One probe row with many candidates, none of them matching, must yield while its
+/// candidates are refined, not only before and after the row.
+#[tokio::test]
+async fn test_range_join_yields_within_a_probe_row() -> Result<()> {
+    let options = SpatialJoinOptions {
+        repartition_probe_side: false,
+        spatial_join_reordering: false,
+        ..yield_at_every_check()
+    };
+    let ctx = setup_context(Some(options), 8192)?;
+    // L stays the build side, so the one point of R is one probe row with 4,096
+    // candidates, fewer than the 16,384 that are refined in parallel. It touches none.
+    let circle = circle_wkt(50.0, 50.0, 45.0, 64);
+    ctx.register_table("L", wkt_table((0..4096).collect(), &vec![circle; 4096])?)?;
+    ctx.register_table("R", wkt_table(vec![1], &grid_points(1))?)?;
+    let stream = single_partition_stream(
+        &ctx,
+        "SELECT L.id, R.id FROM L JOIN R ON ST_Touches(L.geometry, R.geometry)",
+    )
+    .await?;
+    let counts = count_pending_polls(stream).await?;
+    counts.assert_yields_are_deferred();
+    assert_eq!(counts.rows, 0);
+    // With the interval at 0, the join yields before every piece of 64 candidates.
+    assert!(counts.pending >= 4096 / 64, "{counts:?}");
+    Ok(())
+}
+
+/// Probe rows with many candidates are refined in pieces, and, with the interval at 0,
+/// pause between them. Every library and execution mode must still find all the matches.
+#[rstest]
+#[tokio::test]
+async fn test_range_join_with_many_candidates_per_row(
+    #[values(SpatialLibrary::Geo, SpatialLibrary::Geos, SpatialLibrary::Tg)]
+    spatial_library: SpatialLibrary,
+    #[values(
+        ExecutionMode::PrepareNone,
+        ExecutionMode::PrepareBuild,
+        ExecutionMode::PrepareProbe,
+        ExecutionMode::Speculative(20)
+    )]
+    execution_mode: ExecutionMode,
+    #[values(None, Some(0))] yield_interval_ms: Option<u64>,
+) -> Result<()> {
+    let options = SpatialJoinOptions {
+        spatial_library,
+        execution_mode,
+        spatial_join_reordering: false,
+        debug: SpatialJoinDebugOptions {
+            yield_interval_ms,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ctx = setup_context(Some(options), 64)?;
+    // 400 squares of side 10 whose lower-left corners are 0.5 apart, and 256 points 1
+    // apart: most points are in more than 64 squares.
+    let squares: Vec<(f64, f64)> = (0..400)
+        .map(|i| ((i % 20) as f64 * 0.5, (i / 20) as f64 * 0.5))
+        .collect();
+    let points: Vec<(f64, f64)> = (0..256)
+        .map(|i| (0.25 + (i % 16) as f64, 0.25 + (i / 16) as f64))
+        .collect();
+    let square_wkts: Vec<String> = squares
+        .iter()
+        .map(|(x, y)| {
+            let (x2, y2) = (x + 10.0, y + 10.0);
+            format!("POLYGON (({x} {y}, {x} {y2}, {x2} {y2}, {x2} {y}, {x} {y}))")
+        })
+        .collect();
+    let point_wkts: Vec<String> = points
+        .iter()
+        .map(|(x, y)| format!("POINT ({x} {y})"))
+        .collect();
+    ctx.register_table("L", wkt_table((0..400).collect(), &square_wkts)?)?;
+    ctx.register_table(
+        "R",
+        wkt_table_in_batches((0..256).collect(), &point_wkts, 64)?,
+    )?;
+
+    let batches = ctx
+        .sql("SELECT L.id, R.id FROM L JOIN R ON ST_Intersects(L.geometry, R.geometry)")
+        .await?
+        .collect()
+        .await?;
+    let mut actual = Vec::new();
+    for batch in &batches {
+        let left = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        let right = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        actual.extend(
+            left.values()
+                .iter()
+                .copied()
+                .zip(right.values().iter().copied()),
+        );
+    }
+    actual.sort();
+
+    let mut expected = Vec::new();
+    for (l, (x, y)) in squares.iter().enumerate() {
+        for (r, (px, py)) in points.iter().enumerate() {
+            if x <= px && *px <= x + 10.0 && y <= py && *py <= y + 10.0 {
+                expected.push((l as i32, r as i32));
+            }
+        }
+    }
+    assert_eq!(expected.len(), 33_856);
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
 /// A KNN join whose join filter rejects every neighbor produces no output; it must still
 /// yield while it probes.
 #[tokio::test]

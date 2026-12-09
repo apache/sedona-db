@@ -65,7 +65,7 @@ lto = true
 version = "0.6.0"
 authors = ["Apache Sedona <dev@sedona.apache.org>"]
 license = "Apache-2.0"
-homepage = "https://github.com/apache/sedona-db"
+homepage = "https://sedona.apache.org/sedonadb/"
 repository = "https://github.com/apache/sedona-db"
 description = "Apache SedonaDB Rust API"
 readme = "README.md"
@@ -115,7 +115,7 @@ env_logger = "0.11"
 fastrand = "2.4"
 float_next_after = "2"
 futures = "0.3"
-geo = "0.33.1"
+geo = "0.34.0"
 geo-index = { version = "0.4.0" }
 geo-traits = "0.3.0"
 geo-types = "0.7.17"

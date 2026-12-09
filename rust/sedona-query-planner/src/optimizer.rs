@@ -19,7 +19,6 @@ use std::sync::Arc;
 use crate::ensure_loaded::EnsureLoadedOptimizerRule;
 use crate::global_order::PreserveGlobalOrder;
 use crate::logical_plan_node::SpatialJoinPlanNode;
-use crate::push_down_leaf_projections::PushDownLeafProjections;
 use crate::reconcile_union_crs::ReconcileUnionCrs;
 use crate::spatial_expr_utils::{
     KNNJoinQuerySide, collect_spatial_predicate_names, find_knn_query_side,
@@ -78,30 +77,12 @@ pub fn register_sedona_analyzer_rules(
         .with_analyzer_rule(Arc::new(ReconcileUnionCrs)))
 }
 
-/// Register compatibility fixes for DataFusion optimizer rules.
+/// Register the rule preserving global order above computed projections.
 ///
-/// The leaf projection rule includes the `Unnest` barrier from DataFusion PR
-/// #22620, tracked by <https://github.com/apache/sedona-db/issues/1232>.
-/// The output requirement rule preserves global order above projections,
-/// tracked by <https://github.com/apache/sedona-db/issues/1532>.
-pub fn register_vendored_optimizer_rules(
+/// Tracked by <https://github.com/apache/sedona-db/issues/1532>.
+pub fn register_global_order_optimizer(
     mut session_state_builder: SessionStateBuilder,
 ) -> Result<SessionStateBuilder> {
-    let optimizer = session_state_builder
-        .optimizer()
-        .get_or_insert_with(Optimizer::new);
-    let rule_pos = optimizer
-        .rules
-        .iter()
-        .position(|rule| rule.name() == "push_down_leaf_projections")
-        .ok_or_else(|| {
-            sedona_internal_datafusion_err!(
-                "PushDownLeafProjections rule not found in default optimizer rules"
-            )
-        })?;
-
-    optimizer.rules[rule_pos] = Arc::new(PushDownLeafProjections::new());
-
     let physical_optimizer = session_state_builder
         .physical_optimizers()
         .get_or_insert_with(PhysicalOptimizer::new);
@@ -641,30 +622,32 @@ impl OptimizerRule for KnnQuerySideFilterPushdown {
 #[cfg(test)]
 mod test {
     use datafusion::{
+        assert_batches_eq,
         execution::SessionStateBuilder,
         functions::core::expr_fn::get_field,
         prelude::{SessionContext, col},
     };
 
-    use super::*;
-
     #[tokio::test]
-    async fn replaces_leaf_projection_rule_and_keeps_unnest_as_barrier() {
-        // Regression for https://github.com/apache/sedona-db/issues/1232.
-        let mut builder =
-            register_vendored_optimizer_rules(SessionStateBuilder::new_with_default_features())
-                .unwrap();
-        let matching_rules = builder
-            .optimizer()
-            .as_ref()
-            .unwrap()
-            .rules
+    async fn push_down_leaf_projections_keeps_unnest_as_barrier() {
+        // Regression for https://github.com/apache/sedona-db/issues/1232:
+        // verify DataFusion's upstream `push_down_leaf_projections` rule
+        // (apache/datafusion#22620) treats `Unnest` as a barrier.
+        let state = SessionStateBuilder::new_with_default_features().build();
+        assert!(
+            state
+                .config_options()
+                .optimizer
+                .enable_leaf_expression_pushdown
+        );
+        let matching_rules = state
+            .optimizers()
             .iter()
             .filter(|rule| rule.name() == "push_down_leaf_projections")
             .count();
         assert_eq!(matching_rules, 1);
 
-        let ctx = SessionContext::new_with_state(builder.build());
+        let ctx = SessionContext::new_with_state(state);
         let batches = ctx
             .sql(
                 "SELECT [named_struct('path', [1], 'geom', 'a'), \
@@ -680,9 +663,16 @@ mod test {
             .await
             .unwrap();
 
-        assert_eq!(
-            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
-            2
+        assert_batches_eq!(
+            [
+                "+----------+",
+                "| geometry |",
+                "+----------+",
+                "| a        |",
+                "| b        |",
+                "+----------+",
+            ],
+            &batches
         );
     }
 }

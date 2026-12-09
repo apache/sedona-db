@@ -25,6 +25,7 @@ template <typename POINT_T>
 class MultiPoint {
  public:
   using point_t = POINT_T;
+  using scalar_t = typename point_t::scalar_t;
   using box_t = Box<Point<float, point_t::n_dim>>;
 
   MultiPoint() = default;
@@ -47,6 +48,51 @@ class MultiPoint {
 
   DEV_HOST_INLINE const box_t& get_mbr() const { return mbr_; }
 
+  DEV_HOST_INLINE scalar_t distance_sq(const MultiPoint& other) const {
+    if (empty() || other.empty()) {
+      return std::numeric_limits<scalar_t>::infinity();
+    }
+    scalar_t best = std::numeric_limits<scalar_t>::infinity();
+    for (size_t i = 0; i < num_points(); ++i) {
+      const auto& p1 = get_point(i);
+      if (p1.empty()) continue;
+      for (size_t j = 0; j < other.num_points(); ++j) {
+        const auto& p2 = other.get_point(j);
+        if (p2.empty()) continue;
+        scalar_t d_sq = p1.distance_sq(p2);
+        if (d_sq < best) {
+          best = d_sq;
+          if (best == scalar_t{0}) return scalar_t{0};
+        }
+      }
+    }
+    return best;
+  }
+
+  template <typename OTHER_T>
+  DEV_HOST_INLINE scalar_t distance_sq(const OTHER_T& other) const {
+    if (empty() || other.empty()) {
+      return std::numeric_limits<scalar_t>::infinity();
+    }
+    scalar_t best = std::numeric_limits<scalar_t>::infinity();
+    for (size_t i = 0; i < num_points(); ++i) {
+      const auto& pt = get_point(i);
+      if (pt.empty()) continue;
+      scalar_t d_sq = pt.distance_sq(other);
+      if (d_sq < best) {
+        best = d_sq;
+        if (best == scalar_t{0}) return scalar_t{0};
+      }
+    }
+    return best;
+  }
+
+  template <typename OTHER_T>
+  DEV_HOST_INLINE scalar_t distance(const OTHER_T& other) const {
+    scalar_t d_sq = distance_sq(other);
+    return std::isinf(d_sq) ? d_sq : std::sqrt(d_sq);
+  }
+
  private:
   ArrayView<POINT_T> points_;
   box_t mbr_;
@@ -56,6 +102,7 @@ template <typename POINT_T, typename INDEX_T>
 class MultiPointArrayView {
  public:
   using point_t = POINT_T;
+  using scalar_t = typename point_t::scalar_t;
   using box_t = Box<Point<float, point_t::n_dim>>;
   using geometry_t = MultiPoint<POINT_T>;
 

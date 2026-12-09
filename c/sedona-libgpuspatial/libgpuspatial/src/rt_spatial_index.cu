@@ -282,7 +282,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Clear() {
   rects_.shrink_to_fit(stream);
   points_.resize(0, stream);
   points_.shrink_to_fit(stream);
-  stream.synchronize();
+  stream.sync();
 }
 
 template <typename SCALAR_T, int N_DIM>
@@ -298,9 +298,9 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::PushBuild(const box_t* rects, uint32_t n_r
 #endif
   rects_.resize(rects_.size() + n_rects, stream);
   CUDA_CHECK(cudaMemcpyAsync(rects_.data() + prev_size, rects, sizeof(box_t) * n_rects,
-                             cudaMemcpyHostToDevice, stream));
+                             cudaMemcpyHostToDevice, stream.get()));
 #ifdef GPUSPATIAL_PROFILING
-  stream.synchronize();
+  stream.sync();
   push_build_ms_ += sw.stop();
 #endif
 }
@@ -334,10 +334,10 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::FinishBuilding() {
     aabbs = std::move(detail::ComputeAABBs(stream, ArrayView<box_t>(rects_)));
   }
 
-  handle_ = config_.rt_engine->BuildAccelCustom(stream, ArrayView<OptixAabb>(aabbs),
+  handle_ = config_.rt_engine->BuildAccelCustom(stream.get(), ArrayView<OptixAabb>(aabbs),
                                                 bvh_buffer_, config_.prefer_fast_build,
                                                 config_.compact);
-  stream.synchronize();
+  stream.sync();
   GPUSPATIAL_LOG_INFO(
       "RTSpatialIndex %p (Free %zu MB), FinishBuilding Index on %s, Total geoms: %zu",
       this, rmm::available_device_memory().first / 1024 / 1024,
@@ -369,7 +369,7 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
   rmm::device_uvector<point_t> d_points{0, stream};
 
   CUDA_CHECK(cudaMemcpyAsync(d_rects.data(), rects, sizeof(box_t) * n_rects,
-                             cudaMemcpyHostToDevice, stream));
+                             cudaMemcpyHostToDevice, stream.get()));
 
   bool probe_points =
       thrust::all_of(rmm::exec_policy_nosync(stream), d_rects.begin(), d_rects.end(),
@@ -395,14 +395,15 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
         rmm::exec_policy_nosync(stream), d_rects.begin(), d_rects.end(), aabbs.begin(),
         [] __device__(const box_t& mbr) -> OptixAabb { return mbr.ToOptixAabb(); });
     ctx.handle = config_.rt_engine->BuildAccelCustom(
-        stream, ArrayView<OptixAabb>(aabbs), ctx.bvh_buffer, config_.prefer_fast_build,
-        config_.compact);
+        stream.get(), ArrayView<OptixAabb>(aabbs), ctx.bvh_buffer,
+        config_.prefer_fast_build, config_.compact);
   }
 #ifdef GPUSPATIAL_PROFILING
   ctx.stream.synchronize();
   ctx.prepare_ms = sw.stop();
 #endif
-  ctx.counter = std::make_unique<rmm::device_scalar<uint32_t>>(0, stream);
+  ctx.counter = std::make_unique<rmm::device_scalar<uint32_t>>(stream);
+  ctx.counter->set_value_to_zero_async(stream);
 
   bool swap_ids = false;
 
@@ -451,13 +452,13 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
   build_indices->resize(result_size);
   CUDA_CHECK(cudaMemcpyAsync(build_indices->data(), v_build_indices.data(),
                              sizeof(index_t) * result_size, cudaMemcpyDeviceToHost,
-                             stream));
+                             stream.get()));
 
   probe_indices->resize(result_size);
   CUDA_CHECK(cudaMemcpyAsync(probe_indices->data(), v_probe_indices.data(),
                              sizeof(index_t) * result_size, cudaMemcpyDeviceToHost,
-                             stream));
-  stream.synchronize();
+                             stream.get()));
+  stream.sync();
 
   GPUSPATIAL_LOG_INFO(
       "RTSpatialIndex %p (Free %zu MB), Probe %s, Size: %zu, Results: %zu", this,

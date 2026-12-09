@@ -42,6 +42,7 @@ datafusion-expr = { workspace = true }
 datafusion-physical-expr = { workspace = true }
 datafusion-physical-plan = { workspace = true }
 datafusion-proto = { workspace = true, optional = true }
+datafusion-session = { workspace = true }
 prost = { workspace = true, optional = true }
 futures = { workspace = true }
 libc = "0.2.178"
@@ -57,3 +58,4 @@ tokio-stream = { workspace = true }
 [dev-dependencies]
 datafusion = { workspace = true, features = ["sql"] }
 sedona-testing = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
