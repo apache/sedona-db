@@ -62,6 +62,10 @@ pub struct GeoStatistics {
     empty_polygonal_count: Option<i64>, // Count of empty polygon-type geometries
     empty_collection_count: Option<i64>, // Count of empty geometry collections
 
+    // Multipoints among the non-empty point-type geometries
+    non_empty_multipoint_count: Option<i64>, // Count of non-empty multipoints
+    non_empty_multipoint_size_bytes: Option<i64>, // Total size of non-empty multipoints
+
     // Envelope dimensions statistics
     total_envelope_width: Option<f64>, // Sum of all envelope widths (for calculating mean width)
     total_envelope_height: Option<f64>, // Sum of all envelope heights (for calculating mean height)
@@ -87,6 +91,8 @@ impl GeoStatistics {
         empty_lineal_count: None,
         empty_polygonal_count: None,
         empty_collection_count: None,
+        non_empty_multipoint_count: None,
+        non_empty_multipoint_size_bytes: None,
         total_envelope_width: None,
         total_envelope_height: None,
     };
@@ -116,6 +122,8 @@ impl GeoStatistics {
             empty_lineal_count: Some(0),          // Zero empty line geometries
             empty_polygonal_count: Some(0),       // Zero empty polygon geometries
             empty_collection_count: Some(0),      // Zero empty collection geometries
+            non_empty_multipoint_count: Some(0),  // Zero non-empty multipoints
+            non_empty_multipoint_size_bytes: Some(0), // Zero bytes of non-empty multipoints
             total_envelope_width: Some(0.0),      // Zero width
             total_envelope_height: Some(0.0),     // Zero height
         }
@@ -217,6 +225,16 @@ impl GeoStatistics {
     /// Get the count of empty geometry collections if available
     pub fn empty_collection_count(&self) -> Option<i64> {
         self.empty_collection_count
+    }
+
+    /// Get the count of non-empty multipoints, which the puntal geometries include, if available
+    pub fn non_empty_multipoint_count(&self) -> Option<i64> {
+        self.non_empty_multipoint_count
+    }
+
+    /// Get the total size of non-empty multipoints in bytes if available
+    pub fn non_empty_multipoint_size_bytes(&self) -> Option<i64> {
+        self.non_empty_multipoint_size_bytes
     }
 
     /// Get the total envelope width if available
@@ -389,6 +407,22 @@ impl GeoStatistics {
         }
     }
 
+    /// Update the non-empty multipoints count and return self
+    pub fn with_non_empty_multipoint_count(self, count: i64) -> Self {
+        Self {
+            non_empty_multipoint_count: Some(count),
+            ..self
+        }
+    }
+
+    /// Update the total size of non-empty multipoints in bytes and return self
+    pub fn with_non_empty_multipoint_size_bytes(self, bytes: i64) -> Self {
+        Self {
+            non_empty_multipoint_size_bytes: Some(bytes),
+            ..self
+        }
+    }
+
     /// Update the total envelope width and return self
     pub fn with_total_envelope_width(self, width: f64) -> Self {
         Self {
@@ -464,6 +498,14 @@ impl GeoStatistics {
             Self::merge_option_add(self.empty_polygonal_count, other.empty_polygonal_count);
         self.empty_collection_count =
             Self::merge_option_add(self.empty_collection_count, other.empty_collection_count);
+        self.non_empty_multipoint_count = Self::merge_option_add(
+            self.non_empty_multipoint_count,
+            other.non_empty_multipoint_count,
+        );
+        self.non_empty_multipoint_size_bytes = Self::merge_option_add(
+            self.non_empty_multipoint_size_bytes,
+            other.non_empty_multipoint_size_bytes,
+        );
 
         // Merge envelope dimensions
         self.total_envelope_width =
@@ -825,7 +867,7 @@ mod test {
         assert_eq!(deserialized, merged);
     }
 
-    fn class_sizes(stats: &GeoStatistics) -> [Option<i64>; 8] {
+    fn class_sizes(stats: &GeoStatistics) -> [Option<i64>; 10] {
         [
             stats.non_empty_puntal_size_bytes(),
             stats.non_empty_lineal_size_bytes(),
@@ -835,13 +877,15 @@ mod test {
             stats.empty_lineal_count(),
             stats.empty_polygonal_count(),
             stats.empty_collection_count(),
+            stats.non_empty_multipoint_count(),
+            stats.non_empty_multipoint_size_bytes(),
         ]
     }
 
     #[test]
     fn class_sizes_and_empty_counts() {
-        assert_eq!(class_sizes(&GeoStatistics::unspecified()), [None; 8]);
-        assert_eq!(class_sizes(&GeoStatistics::empty()), [Some(0); 8]);
+        assert_eq!(class_sizes(&GeoStatistics::unspecified()), [None; 10]);
+        assert_eq!(class_sizes(&GeoStatistics::empty()), [Some(0); 10]);
 
         let stats = GeoStatistics::empty()
             .with_non_empty_puntal_size_bytes(1)
@@ -851,12 +895,20 @@ mod test {
             .with_empty_puntal_count(5)
             .with_empty_lineal_count(6)
             .with_empty_polygonal_count(7)
-            .with_empty_collection_count(8);
-        assert_eq!(class_sizes(&stats), [1, 2, 3, 4, 5, 6, 7, 8].map(Some));
+            .with_empty_collection_count(8)
+            .with_non_empty_multipoint_count(9)
+            .with_non_empty_multipoint_size_bytes(10);
+        assert_eq!(
+            class_sizes(&stats),
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(Some)
+        );
 
         let mut merged = stats.clone();
         merged.merge(&stats);
-        assert_eq!(class_sizes(&merged), [2, 4, 6, 8, 10, 12, 14, 16].map(Some));
+        assert_eq!(
+            class_sizes(&merged),
+            [2, 4, 6, 8, 10, 12, 14, 16, 18, 20].map(Some)
+        );
         let column_stats = merged.to_column_statistics().unwrap();
         let deserialized = GeoStatistics::try_from_column_statistics(&column_stats)
             .unwrap()
@@ -864,7 +916,7 @@ mod test {
         assert_eq!(deserialized, merged);
 
         merged.merge(&GeoStatistics::unspecified());
-        assert_eq!(class_sizes(&merged), [None; 8]);
+        assert_eq!(class_sizes(&merged), [None; 10]);
     }
 
     // Statistics serialized before they had sizes and empty counts per class leave them
@@ -881,8 +933,10 @@ mod test {
             );
             assert!(fields.remove(&format!("empty_{class}_count")).is_some());
         }
+        assert!(fields.remove("non_empty_multipoint_count").is_some());
+        assert!(fields.remove("non_empty_multipoint_size_bytes").is_some());
         let deserialized: GeoStatistics = serde_json::from_value(serialized).unwrap();
-        assert_eq!(class_sizes(&deserialized), [None; 8]);
+        assert_eq!(class_sizes(&deserialized), [None; 10]);
         assert_eq!(deserialized.total_size_bytes(), Some(0));
     }
 }

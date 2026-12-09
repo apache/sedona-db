@@ -42,13 +42,19 @@ use crate::{
 };
 
 /// Memory of tg geometries parsed with the YStripes index. Points take 3.1-3.3 times their
-/// WKB size, lines 1.1-1.2 times plus a fixed part. Polygons take 1.5 times on real data but
-/// 2.8 times for regular polygons such as buffers: their size depends on shape more than
-/// on type, so they keep twice their WKB size.
+/// WKB size. Multipoints of 2 to 500 points take up to 11% less than 160 bytes plus 2.16
+/// times their WKB size if XY, and up to 22% less if XYZ. Lines take 1.1-1.2 times their WKB
+/// size plus a fixed part. Polygons take 1.5 times on real data but 2.8 times for regular
+/// polygons such as buffers: their size depends on shape more than on type, so they keep
+/// twice their WKB size.
 const TG_YSTRIPES_SIZES: PreparedSizeModel = PreparedSizeModel {
-    puntal: PreparedSize {
+    point: PreparedSize {
         bytes_per_geometry: 0,
         wkb_percent: 340,
+    },
+    multipoint: PreparedSize {
+        bytes_per_geometry: 160,
+        wkb_percent: 216,
     },
     lineal: PreparedSize {
         bytes_per_geometry: 120,
@@ -541,6 +547,9 @@ mod tests {
     use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::expressions::{Column, Literal};
     use sedona_common::DEFAULT_SPECULATIVE_THRESHOLD;
+    use sedona_geometry::types::{
+        GeometryTypeAndDimensions, GeometryTypeAndDimensionsSet, GeometryTypeId,
+    };
     use std::sync::Arc;
 
     /// Helper function to create a dummy PhysicalExpr for testing
@@ -1177,17 +1186,20 @@ mod tests {
     }
 
     /// The estimate follows the class of the build geometries and tg's index type: points
-    /// 3.4x their WKB size, lines 120 bytes plus 1.2x, polygons 2x with YStripes and
-    /// 120 bytes plus 1.15x with Natural.
+    /// 3.4x their WKB size, multipoints 160 bytes plus 2.16x, lines 120 bytes plus 1.2x,
+    /// polygons 2x with YStripes and 120 bytes plus 1.15x with Natural.
     #[rstest::rstest]
-    #[case(TgIndexType::YStripes, [100, 0, 0], 10_000, 34_000)]
-    #[case(TgIndexType::Natural, [100, 0, 0], 10_000, 34_000)]
-    #[case(TgIndexType::YStripes, [0, 100, 0], 100_000, 12_000 + 120_000)]
-    #[case(TgIndexType::Natural, [0, 100, 0], 100_000, 12_000 + 120_000)]
-    #[case(TgIndexType::YStripes, [0, 0, 100], 100_000, 200_000)]
-    #[case(TgIndexType::Natural, [0, 0, 100], 100_000, 12_000 + 115_000)]
+    #[case(TgIndexType::YStripes, GeometryTypeId::Point, [100, 0, 0], 2_100, 7_140)]
+    #[case(TgIndexType::Natural, GeometryTypeId::Point, [100, 0, 0], 2_100, 7_140)]
+    #[case(TgIndexType::YStripes, GeometryTypeId::MultiPoint, [100, 0, 0], 21_900, 16_000 + 47_304)]
+    #[case(TgIndexType::Natural, GeometryTypeId::MultiPoint, [100, 0, 0], 21_900, 16_000 + 47_304)]
+    #[case(TgIndexType::YStripes, GeometryTypeId::LineString, [0, 100, 0], 100_000, 132_000)]
+    #[case(TgIndexType::Natural, GeometryTypeId::LineString, [0, 100, 0], 100_000, 132_000)]
+    #[case(TgIndexType::YStripes, GeometryTypeId::Polygon, [0, 0, 100], 100_000, 200_000)]
+    #[case(TgIndexType::Natural, GeometryTypeId::Polygon, [0, 0, 100], 100_000, 12_000 + 115_000)]
     fn test_tg_refiner_estimate_follows_geometry_class(
         #[case] index_type: TgIndexType,
+        #[case] geometry_type: GeometryTypeId,
         #[case] counts: [i64; 3],
         #[case] wkb_bytes: i64,
         #[case] expected: usize,
@@ -1198,12 +1210,18 @@ mod tests {
             tg: sedona_common::TgOptions { index_type },
             ..Default::default()
         };
+        let mut types = GeometryTypeAndDimensionsSet::new();
+        types.insert_or_ignore(&GeometryTypeAndDimensions::new(
+            geometry_type,
+            geo_traits::Dimensions::Xy,
+        ));
         let build_stats = GeoStatistics::empty()
             .with_total_geometries(puntal + lineal + polygonal)
             .with_puntal_count(puntal)
             .with_lineal_count(lineal)
             .with_polygonal_count(polygonal)
-            .with_total_size_bytes(wkb_bytes);
+            .with_total_size_bytes(wkb_bytes)
+            .with_geometry_types(Some(types));
         let refiner = TgRefiner::try_new(
             &create_relation_predicate(SpatialRelationType::Intersects),
             options,

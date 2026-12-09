@@ -512,7 +512,7 @@ mod tests {
         let build_stats = GeoStatistics::unspecified()
             .with_total_geometries(1)
             .with_puntal_count(1)
-            .with_total_size_bytes(1 << 61);
+            .with_total_size_bytes(1 << 62);
         assert_eq!(
             DefaultSpatialIndexBuilder::estimate_extra_memory_usage(
                 &build_stats,

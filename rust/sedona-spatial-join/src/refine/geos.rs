@@ -41,14 +41,19 @@ use crate::{
 };
 
 /// Memory of GEOS prepared geometries once their segment indexes are built, which line and
-/// polygon probes do. Points take about 270 bytes each, 13 times the 21 WKB bytes of an XY
-/// point, counted as a multiple of the WKB size so that multipoints grow with their size;
-/// lines 2.1 times their WKB size plus a fixed part on real data; polygons 4.2 times plus a
-/// fixed part.
+/// polygon probes do. Points take about 270 bytes each, with or without Z. Multipoints take
+/// about 400 bytes plus 160 per point: up to 4% less than 160 bytes plus 7.8 times their WKB
+/// size for XY multipoints of 2 to 500 points, and up to 30% less for XYZ ones, whose WKB is
+/// larger. Lines take 2.1 times their WKB size plus a fixed part on real data; polygons 4.2
+/// times plus a fixed part.
 const GEOS_SIZES: PreparedSizeModel = PreparedSizeModel {
-    puntal: PreparedSize {
-        bytes_per_geometry: 0,
-        wkb_percent: 1_300,
+    point: PreparedSize {
+        bytes_per_geometry: 280,
+        wkb_percent: 0,
+    },
+    multipoint: PreparedSize {
+        bytes_per_geometry: 160,
+        wkb_percent: 780,
     },
     lineal: PreparedSize {
         bytes_per_geometry: 1_000,
@@ -776,6 +781,9 @@ mod tests {
     use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::expressions::{Column, Literal};
     use sedona_common::DEFAULT_SPECULATIVE_THRESHOLD;
+    use sedona_geometry::types::{
+        GeometryTypeAndDimensions, GeometryTypeAndDimensionsSet, GeometryTypeId,
+    };
     use std::sync::Arc;
 
     /// Helper function to create a dummy PhysicalExpr for testing
@@ -1527,13 +1535,16 @@ mod tests {
         }
     }
 
-    /// The estimate follows the class of the build geometries: points 13x their WKB size,
-    /// lines 1,000 bytes plus 2.2x, polygons 1,600 bytes plus 4.3x.
+    /// The estimate follows the class of the build geometries: points 280 bytes each,
+    /// multipoints 160 bytes plus 7.8x their WKB size, lines 1,000 bytes plus 2.2x, polygons
+    /// 1,600 bytes plus 4.3x.
     #[rstest]
-    #[case([100, 0, 0], 2_100, 27_300)]
-    #[case([0, 100, 0], 100_000, 100_000 + 220_000)]
-    #[case([0, 0, 100], 100_000, 160_000 + 430_000)]
+    #[case(GeometryTypeId::Point, [100, 0, 0], 2_100, 28_000)]
+    #[case(GeometryTypeId::MultiPoint, [100, 0, 0], 21_900, 16_000 + 170_820)]
+    #[case(GeometryTypeId::LineString, [0, 100, 0], 100_000, 100_000 + 220_000)]
+    #[case(GeometryTypeId::Polygon, [0, 0, 100], 100_000, 160_000 + 430_000)]
     fn test_geos_refiner_estimate_follows_geometry_class(
+        #[case] geometry_type: GeometryTypeId,
         #[case] counts: [i64; 3],
         #[case] wkb_bytes: i64,
         #[case] expected: usize,
@@ -1543,12 +1554,18 @@ mod tests {
             execution_mode: ExecutionMode::PrepareBuild,
             ..Default::default()
         };
+        let mut types = GeometryTypeAndDimensionsSet::new();
+        types.insert_or_ignore(&GeometryTypeAndDimensions::new(
+            geometry_type,
+            geo_traits::Dimensions::Xy,
+        ));
         let build_stats = GeoStatistics::empty()
             .with_total_geometries(puntal + lineal + polygonal)
             .with_puntal_count(puntal)
             .with_lineal_count(lineal)
             .with_polygonal_count(polygonal)
-            .with_total_size_bytes(wkb_bytes);
+            .with_total_size_bytes(wkb_bytes)
+            .with_geometry_types(Some(types));
         let refiner = GeosRefiner::new(
             &create_relation_predicate(SpatialRelationType::Intersects),
             options,

@@ -39,7 +39,9 @@ use sedona_geometry::analyze::{GeometrySummary, analyze_wkb};
 use sedona_geometry::bounding_box::BoundingBox;
 use sedona_geometry::bounds::{WkbBounder2D, WkbGeometryBounder};
 use sedona_geometry::interval::IntervalTrait;
-use sedona_geometry::types::{GeometryTypeAndDimensions, GeometryTypeAndDimensionsSet};
+use sedona_geometry::types::{
+    GeometryTypeAndDimensions, GeometryTypeAndDimensionsSet, GeometryTypeId,
+};
 use sedona_schema::{datatypes::SedonaType, matchers::ArgMatcher};
 use wkb::reader::Wkb;
 
@@ -357,8 +359,9 @@ impl<T: WkbBounder2D + Default + std::fmt::Debug> AnalyzeAccumulator<T> {
     }
 
     // Update the count of empty geometries, or the size of those that are not, of the type
-    // of the geometry, which is empty if its bounding box is. A type whose count or size is
-    // unknown, as after merging statistics computed without them, stays unknown.
+    // of the geometry, which is empty if its bounding box is, and the count and size of the
+    // multipoints that are not empty. A type whose count or size is unknown, as after merging
+    // statistics computed without them, stays unknown.
     fn update_geometry_type_sizes(
         &self,
         stats: GeoStatistics,
@@ -373,7 +376,7 @@ impl<T: WkbBounder2D + Default + std::fmt::Debug> AnalyzeAccumulator<T> {
         let add =
             |size: Option<i64>, count: Option<i64>| Some((size? + size_bytes, count? + empty));
         if analysis.puntal_count > 0 {
-            match add(
+            let stats = match add(
                 stats.non_empty_puntal_size_bytes(),
                 stats.empty_puntal_count(),
             ) {
@@ -381,6 +384,18 @@ impl<T: WkbBounder2D + Default + std::fmt::Debug> AnalyzeAccumulator<T> {
                     .with_non_empty_puntal_size_bytes(size)
                     .with_empty_puntal_count(count),
                 None => stats,
+            };
+            if empty > 0 || analysis.geometry_type.geometry_type() != GeometryTypeId::MultiPoint {
+                return stats;
+            }
+            match (
+                stats.non_empty_multipoint_count(),
+                stats.non_empty_multipoint_size_bytes(),
+            ) {
+                (Some(count), Some(size)) => stats
+                    .with_non_empty_multipoint_count(count + 1)
+                    .with_non_empty_multipoint_size_bytes(size + size_bytes),
+                _ => stats,
             }
         } else if analysis.lineal_count > 0 {
             match add(
@@ -870,6 +885,11 @@ mod test {
         assert_eq!(stats.empty_lineal_count(), Some(1));
         assert_eq!(stats.empty_polygonal_count(), Some(2));
         assert_eq!(stats.empty_collection_count(), Some(1));
+        assert_eq!(stats.non_empty_multipoint_count(), Some(1));
+        assert_eq!(
+            stats.non_empty_multipoint_size_bytes(),
+            Some(size(&puntal[2..3]))
+        );
     }
 
     // A state serialized without the sizes and the empty geometries of each class leaves them
@@ -886,6 +906,8 @@ mod test {
             );
             assert!(fields.remove(&format!("empty_{class}_count")).is_some());
         }
+        assert!(fields.remove("non_empty_multipoint_count").is_some());
+        assert!(fields.remove("non_empty_multipoint_size_bytes").is_some());
         let state = serde_json::to_vec(&state).unwrap();
         let states: ArrayRef =
             Arc::new(arrow_array::BinaryArray::from(vec![Some(state.as_slice())]));
@@ -894,13 +916,19 @@ mod test {
         accumulator.merge_batch(&[states]).unwrap();
         accumulator
             .update_batch(&[create_array(
-                &[Some("POINT (0 0)"), Some("POINT EMPTY")],
+                &[
+                    Some("POINT (0 0)"),
+                    Some("POINT EMPTY"),
+                    Some("MULTIPOINT ((0 0), (1 1))"),
+                ],
                 &WKB_GEOMETRY,
             )])
             .unwrap();
         let stats = accumulator.finish();
-        assert_eq!(stats.puntal_count(), Some(2));
+        assert_eq!(stats.puntal_count(), Some(3));
         assert_eq!(stats.non_empty_puntal_size_bytes(), None);
         assert_eq!(stats.empty_puntal_count(), None);
+        assert_eq!(stats.non_empty_multipoint_count(), None);
+        assert_eq!(stats.non_empty_multipoint_size_bytes(), None);
     }
 }
