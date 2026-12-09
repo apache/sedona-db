@@ -118,7 +118,7 @@ mod tests {
     use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties, collect};
 
     use super::*;
-    use crate::optimizer::register_global_order_optimizer;
+    use crate::optimizer::{register_global_order_optimizer, register_spatial_order_optimizer};
 
     fn context() -> SessionContext {
         let config = SessionConfig::new()
@@ -127,8 +127,8 @@ mod tests {
         let state = register_global_order_optimizer(
             SessionStateBuilder::new_with_default_features().with_config(config),
         )
-        .unwrap()
-        .build();
+        .unwrap();
+        let state = register_spatial_order_optimizer(state).unwrap().build();
         SessionContext::new_with_state(state)
     }
 

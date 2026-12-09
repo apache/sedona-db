@@ -898,7 +898,7 @@ mod test {
             line_string![coord],
             line_string![coord],
         ]);
-        assert_relative_eq!(mls.centroid().unwrap(), Point::from(coord));
+        assert_relative_eq!(mls.centroid().unwrap().x_y(), coord.x_y());
     }
     #[test]
     fn multilinestring_one_line_test() {
@@ -911,7 +911,7 @@ mod test {
             (x: 11., y: 1.)
         ];
         let mls: MultiLineString = MultiLineString::new(vec![linestring]);
-        assert_relative_eq!(mls.centroid().unwrap(), point! { x: 6., y: 1. });
+        assert_relative_eq!(mls.centroid().unwrap().x_y(), (6., 1.));
     }
     #[test]
     fn multilinestring_test() {
@@ -923,8 +923,8 @@ mod test {
             )
         };
         assert_relative_eq!(
-            mls.centroid().unwrap(),
-            point![x: -1.9097834383655845, y: -37.683866439745714]
+            mls.centroid().unwrap().x_y(),
+            (-1.9097834383655845, -37.683866439745714)
         );
     }
     // Tests: Centroid of Polygon
@@ -937,7 +937,7 @@ mod test {
     fn polygon_one_point_test() {
         let p = point![ x: 2., y: 1. ];
         let poly = polygon![p.0];
-        assert_relative_eq!(poly.centroid().unwrap(), p);
+        assert_relative_eq!(poly.centroid().unwrap().x_y(), p.x_y());
     }
 
     #[test]
@@ -972,8 +972,18 @@ mod test {
         let new_centroid = polygon.centroid().unwrap().map_coords(|c| c - shift);
         debug!("centroid {:?}", centroid.0);
         debug!("new_centroid {:?}", new_centroid.0);
-        assert_relative_eq!(centroid.0.x, new_centroid.0.x, max_relative = 0.0001);
-        assert_relative_eq!(centroid.0.y, new_centroid.0.y, max_relative = 0.0001);
+        assert_relative_eq!(
+            centroid.0.x,
+            new_centroid.0.x,
+            epsilon = f64::EPSILON,
+            max_relative = 0.0001
+        );
+        assert_relative_eq!(
+            centroid.0.y,
+            new_centroid.0.y,
+            epsilon = f64::EPSILON,
+            max_relative = 0.0001
+        );
     }
 
     #[test]
@@ -985,7 +995,7 @@ mod test {
             (x: 0., y: 2.),
             (x: 0., y: 0.)
         ];
-        assert_relative_eq!(poly.centroid().unwrap(), point![x:1., y:1.]);
+        assert_relative_eq!(poly.centroid().unwrap().x_y(), (1., 1.));
     }
     #[test]
     fn polygon_hole_test() {
@@ -996,7 +1006,7 @@ mod test {
             (5.0 2.3,5.5 3.0,6.0 2.3,5.0 2.3)
         ) };
         let centroid = p1.centroid().unwrap();
-        assert_relative_eq!(centroid, point!(x: 5.5, y: 2.5518518518518523));
+        assert_relative_eq!(centroid.x_y(), (5.5, 2.5518518518518523));
     }
     #[test]
     fn flat_polygon_test() {
@@ -1098,10 +1108,7 @@ mod test {
             LineString::from(vec![p(7., 1.), p(8., 1.), p(8., 2.), p(7., 2.), p(7., 1.)]);
         let poly2 = Polygon::new(linestring, Vec::new());
         let centroid = MultiPolygon::new(vec![poly1, poly2]).centroid().unwrap();
-        assert_relative_eq!(
-            centroid,
-            point![x: 4.071428571428571, y: 1.9285714285714286]
-        );
+        assert_relative_eq!(centroid.x_y(), (4.071428571428571, 1.9285714285714286));
     }
     #[test]
     fn multipolygon_two_polygons_of_opposite_clockwise_test() {
@@ -1110,8 +1117,11 @@ mod test {
         let linestring = LineString::from(vec![(0., 0.), (-2., 0.), (-2., 2.), (0., 2.), (0., 0.)]);
         let poly2 = Polygon::new(linestring, Vec::new());
         assert_relative_eq!(
-            MultiPolygon::new(vec![poly1, poly2]).centroid().unwrap(),
-            point![x: 0., y: 1.]
+            MultiPolygon::new(vec![poly1, poly2])
+                .centroid()
+                .unwrap()
+                .x_y(),
+            (0., 1.)
         );
     }
     #[test]

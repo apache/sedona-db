@@ -24,6 +24,8 @@ pub mod query_planner;
 pub mod raster_materialization;
 pub mod raster_source_spread;
 mod reconcile_union_crs;
+mod reject_geometry_comparisons;
 mod spatial_expr_utils;
 pub mod spatial_join_physical_planner;
+mod spatial_order;
 pub mod spatial_predicate;
