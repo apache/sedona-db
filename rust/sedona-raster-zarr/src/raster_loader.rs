@@ -478,9 +478,8 @@ impl OpenedArray {
         // with chunk reads of the same shard. BudgetedStorage caps actual I/O
         // across these reads and every other load using the same loader.
         let concurrency = options.concurrent_target().min(num_shards);
-        let shard_options = options
-            .clone()
-            .with_concurrent_target(options.concurrent_target() / concurrency);
+        let shard_options =
+            options.with_concurrent_target(options.concurrent_target() / concurrency);
         let mut reads = stream::iter(shards.indices())
             .map(|indices| {
                 let options = &shard_options;
