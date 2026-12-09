@@ -74,11 +74,8 @@ MemoryManager::~MemoryManager() { Shutdown(); }
 void MemoryManager::Shutdown() {
   GPUSPATIAL_LOG_INFO("Shutdown MemoryManager and releasing all resources.");
   if (is_initialized_) {
-    rmm::mr::set_current_device_resource(nullptr);
-    active_resource_.reset();
-    pool_mr_.reset();
-    cuda_mr_.reset();
-    raw_tracker_ptr_ = nullptr;
+    rmm::mr::reset_current_device_resource();
+    tracker_.reset();
     is_initialized_ = false;
   }
 }
@@ -93,7 +90,7 @@ void MemoryManager::Init(bool use_pool, int init_pool_precent) {
     return;
   }
   GPUSPATIAL_LOG_INFO("Init Memory Manager");
-  cuda_mr_ = std::make_unique<CudaMR>();
+  CudaMR cuda_mr{};
   use_pool_ = use_pool;
 
   if (use_pool_) {
@@ -103,27 +100,24 @@ void MemoryManager::Init(bool use_pool, int init_pool_precent) {
     GPUSPATIAL_LOG_INFO("Creating RMM pool memory resource with size %zu MB",
                         pool_bytes / 1024 / 1024);
 
-    pool_mr_ = std::make_unique<PoolMR>(cuda_mr_.get(), pool_bytes);
-    active_resource_ = std::make_unique<PoolTracker>(pool_mr_.get());
+    PoolMR pool_mr{cuda_mr, pool_bytes};
+    tracker_.emplace(pool_mr);
   } else {
-    active_resource_ = std::make_unique<CudaTracker>(cuda_mr_.get());
+    tracker_.emplace(cuda_mr);
   }
 
-  raw_tracker_ptr_ = active_resource_.get();
-
-  rmm::mr::set_current_device_resource(active_resource_.get());
+  rmm::mr::set_current_device_resource(*tracker_);
   is_initialized_ = true;
 }
 
 size_t MemoryManager::get_available_device_memory() const {
   auto avail_bytes = rmm::available_device_memory().first;
-  if (!is_initialized_ || !use_pool_) {
+  if (!is_initialized_ || !use_pool_ || !tracker_.has_value()) {
     return avail_bytes;
   }
 
   // --- POOL STRATEGY ---
-  auto* tracker = static_cast<PoolTracker*>(raw_tracker_ptr_);
-  size_t used = tracker->get_allocated_bytes();
+  size_t used = tracker_->get_allocated_bytes();
 
   // Safety Buffer: 5% of TOTAL capacity (not just pool capacity)
   size_t safe_limit = static_cast<size_t>(avail_bytes * 0.95);

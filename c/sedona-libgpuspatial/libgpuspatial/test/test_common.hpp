@@ -334,7 +334,7 @@ inline void ParseWKTPoint(const char* wkt, POINT_T& point) {
   loader.Parse(cuda_stream, array_view.get(), 0, array->length);
   auto device_geometries = loader.Finish(cuda_stream);
   auto h_vec = TestUtils::ToVector(cuda_stream, device_geometries.get_points());
-  cuda_stream.synchronize();
+  cuda_stream.sync();
   point = h_vec[0];
 }
 
@@ -368,7 +368,7 @@ inline void ParseWKTMultiPoint(Context<POINT_T, INDEX_T>& ctx, const char* wkt,
       cuda_stream, device_geometries.get_offsets().multi_point_offsets.ps_num_points);
   ctx.points = TestUtils::ToVector(cuda_stream, device_geometries.get_points());
   ctx.mbrs = TestUtils::ToVector(cuda_stream, device_geometries.get_mbrs());
-  cuda_stream.synchronize();
+  cuda_stream.sync();
   MultiPointArrayView<POINT_T, INDEX_T> multi_point_array_view(
       ArrayView<INDEX_T>(ctx.prefix_sum1.data(), ctx.prefix_sum1.size()),
       ArrayView<POINT_T>(ctx.points.data(), ctx.points.size()),
@@ -406,7 +406,7 @@ inline void ParseWKTLineString(Context<POINT_T, INDEX_T>& ctx, const char* wkt,
       cuda_stream, device_geometries.get_offsets().line_string_offsets.ps_num_points);
   ctx.points = TestUtils::ToVector(cuda_stream, device_geometries.get_points());
   ctx.mbrs = TestUtils::ToVector(cuda_stream, device_geometries.get_mbrs());
-  cuda_stream.synchronize();
+  cuda_stream.sync();
   LineStringArrayView<POINT_T, INDEX_T> ls_array_view(
       ArrayView<INDEX_T>(ctx.prefix_sum1.data(), ctx.prefix_sum1.size()),
       ArrayView<POINT_T>(ctx.points.data(), ctx.points.size()),
@@ -447,7 +447,7 @@ inline void ParseWKTMultiLineString(Context<POINT_T, INDEX_T>& ctx, const char* 
       device_geometries.get_offsets().multi_line_string_offsets.ps_num_points);
   ctx.points = TestUtils::ToVector(cuda_stream, device_geometries.get_points());
   ctx.mbrs = TestUtils::ToVector(cuda_stream, device_geometries.get_mbrs());
-  cuda_stream.synchronize();
+  cuda_stream.sync();
   MultiLineStringArrayView<POINT_T, INDEX_T> m_ls_array_view(
       ArrayView<INDEX_T>(ctx.prefix_sum1.data(), ctx.prefix_sum1.size()),
       ArrayView<INDEX_T>(ctx.prefix_sum2.data(), ctx.prefix_sum2.size()),
@@ -488,7 +488,7 @@ inline void ParseWKTPolygon(Context<POINT_T, INDEX_T>& ctx, const char* wkt,
       cuda_stream, device_geometries.get_offsets().polygon_offsets.ps_num_points);
   ctx.points = TestUtils::ToVector(cuda_stream, device_geometries.get_points());
   ctx.mbrs = TestUtils::ToVector(cuda_stream, device_geometries.get_mbrs());
-  cuda_stream.synchronize();
+  cuda_stream.sync();
   PolygonArrayView<POINT_T, INDEX_T> poly_array_view(
       ArrayView<INDEX_T>(ctx.prefix_sum1.data(), ctx.prefix_sum1.size()),
       ArrayView<INDEX_T>(ctx.prefix_sum2.data(), ctx.prefix_sum2.size()),
@@ -530,7 +530,7 @@ inline void ParseWKTMultiPolygon(Context<POINT_T, INDEX_T>& ctx, const char* wkt
       cuda_stream, device_geometries.get_offsets().multi_polygon_offsets.ps_num_points);
   ctx.points = TestUtils::ToVector(cuda_stream, device_geometries.get_points());
   ctx.mbrs = TestUtils::ToVector(cuda_stream, device_geometries.get_mbrs());
-  cuda_stream.synchronize();
+  cuda_stream.sync();
   MultiPolygonArrayView<POINT_T, INDEX_T> poly_array_view(
       ArrayView<INDEX_T>(ctx.prefix_sum1.data(), ctx.prefix_sum1.size()),
       ArrayView<INDEX_T>(ctx.prefix_sum2.data(), ctx.prefix_sum2.size()),

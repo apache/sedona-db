@@ -20,24 +20,11 @@ return {
     -- Get the file pattern from arguments (default to "st_*.qmd")
     local file_pattern = args[1] or "st_*.qmd"
 
-  -- Execute _render_listing.py with the file pattern
-  local cmd = string.format("python3 _render_listing.py '%s'", file_pattern)
-  local handle = io.popen(cmd, "r")
+    local result = pandoc.pipe("python3", {"_render_listing.py", tostring(file_pattern)}, "")
+    if result ~= "" then
+      return pandoc.read(result, "markdown").blocks
+    end
 
-  if not handle then
-    return pandoc.Para{pandoc.Str("Error: Could not execute _render_listing.py")}
-  end
-
-  local result = handle:read("*all")
-  handle:close()
-
-  -- Parse the markdown result and return as pandoc blocks
-  if result and result ~= "" then
-    local doc_result = pandoc.read(result, "markdown")
-    return doc_result.blocks
-  end
-
-  -- Fallback if no result
-  return pandoc.Para{pandoc.Str("No functions found matching pattern: " .. file_pattern)}
+    return pandoc.Para{pandoc.Str("No functions found matching pattern: " .. file_pattern)}
   end
 }

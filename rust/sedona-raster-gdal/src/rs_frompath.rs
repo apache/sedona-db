@@ -432,6 +432,30 @@ mod tests {
         }
     }
 
+    /// A local file named by a `file:` URI opens like its plain path: `file:/path`, as Hadoop and
+    /// Spark spell it, and `file:///path`.
+    #[cfg(not(windows))]
+    #[test]
+    fn test_invoke_rs_from_path_file_uris() {
+        let path = test_raster("test4.tiff").expect("test4.tiff should exist");
+        let path = std::fs::canonicalize(path).unwrap();
+        let path = path.to_str().unwrap();
+        let uris = vec![format!("file:{path}"), format!("file://{path}")];
+
+        let input = ColumnarValue::Array(Arc::new(StringArray::from(uris)));
+        let result = RsFromPath::default()
+            .invoke_batch_from_args(&[], &[input], &SedonaType::Arrow(DataType::Null), 0, None)
+            .expect("file: URIs of a local file should open");
+
+        let ColumnarValue::Array(arr) = result else {
+            panic!("Expected array result, got {result:?}");
+        };
+        let raster_array = RasterStructArray::try_new(as_struct_array(&arr).unwrap()).unwrap();
+        for i in 0..2 {
+            assert_eq!(raster_array.get(i).unwrap().width().unwrap(), 10);
+        }
+    }
+
     #[test]
     fn test_invoke_rs_from_path_invalid_path_errors() {
         let missing_path = "/definitely/missing/rs_from_path_test.tif";

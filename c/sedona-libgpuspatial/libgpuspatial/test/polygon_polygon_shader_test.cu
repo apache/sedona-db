@@ -74,7 +74,7 @@ DeviceGeometries<point_t, index_t> LoadDeviceGeoms(const std::vector<std::string
   loader.Init();
   loader.Parse(cuda_stream, array_view.get(), 0, array->length);
   auto dev_geoms = loader.Finish(cuda_stream);
-  cuda_stream.synchronize();
+  cuda_stream.sync();
   return dev_geoms;
 }
 
@@ -105,7 +105,7 @@ void RunPolygonPass(const rmm::cuda_stream_view& cuda_stream,
                       bvh_buffer, aabb_poly_ids, aabb_ring_ids, aabb_vertex_offsets);
 
   CUDA_CHECK(cudaMemsetAsync(d_finished_count.data(), 0, query_size * sizeof(uint32_t),
-                             cuda_stream.value()));
+                             cuda_stream.get()));
 
   detail::LaunchParamsPolygonPolygonQuery<point_t, index_t> params;
   if (probe_geoms.get_geometry_type() == GeometryType::kPolygon) {
@@ -131,13 +131,13 @@ void RunPolygonPass(const rmm::cuda_stream_view& cuda_stream,
 
   rmm::device_buffer params_buffer(sizeof(params), cuda_stream);
   CUDA_CHECK(cudaMemcpyAsync(params_buffer.data(), &params, sizeof(params),
-                             cudaMemcpyHostToDevice, cuda_stream.value()));
+                             cudaMemcpyHostToDevice, cuda_stream.get()));
 
   dim3 launch_dim(query_size, threads_per_pair, 1);
   rt_engine->Render(cuda_stream, GetPolygonPolygonQueryShaderId<point_t>(), launch_dim,
                     ArrayView<char>(reinterpret_cast<char*>(params_buffer.data()),
                                     params_buffer.size()));
-  cuda_stream.synchronize();
+  cuda_stream.sync();
 }
 
 void RunMultiPolygonPass(const rmm::cuda_stream_view& cuda_stream,
@@ -170,7 +170,7 @@ void RunMultiPolygonPass(const rmm::cuda_stream_view& cuda_stream,
                       aabb_vertex_offsets, uniq_part_begins);
 
   CUDA_CHECK(cudaMemsetAsync(d_finished_count.data(), 0, query_size * sizeof(uint32_t),
-                             cuda_stream.value()));
+                             cuda_stream.get()));
 
   detail::LaunchParamsMultiPolygonPolygonQuery<point_t, index_t> params;
   if (probe_geoms.get_geometry_type() == GeometryType::kPolygon) {
@@ -198,14 +198,14 @@ void RunMultiPolygonPass(const rmm::cuda_stream_view& cuda_stream,
 
   rmm::device_buffer params_buffer(sizeof(params), cuda_stream);
   CUDA_CHECK(cudaMemcpyAsync(params_buffer.data(), &params, sizeof(params),
-                             cudaMemcpyHostToDevice, cuda_stream.value()));
+                             cudaMemcpyHostToDevice, cuda_stream.get()));
 
   dim3 launch_dim(query_size, threads_per_pair, 1);
   rt_engine->Render(cuda_stream, GetMultiPolygonPolygonQueryShaderId<point_t>(),
                     launch_dim,
                     ArrayView<char>(reinterpret_cast<char*>(params_buffer.data()),
                                     params_buffer.size()));
-  cuda_stream.synchronize();
+  cuda_stream.sync();
 }
 
 void TestPolygonPolygonShader(const std::string& probe_wkt, const std::string& bvh_wkt,
@@ -463,7 +463,7 @@ TEST(PolygonPolygonShaderTest, BatchMultiPairEvaluation) {
   rmm::device_uvector<int> d_ims(query_size, cuda_stream);
   rmm::device_uvector<uint32_t> d_finished_count(query_size, cuda_stream);
   CUDA_CHECK(
-      cudaMemsetAsync(d_ims.data(), 0, query_size * sizeof(int), cuda_stream.value()));
+      cudaMemsetAsync(d_ims.data(), 0, query_size * sizeof(int), cuda_stream.get()));
 
   // Pass 1: probe = probe_geoms, BVH = bvh_geoms, transpose = false
   RunPolygonPass(cuda_stream, probe_geoms, bvh_geoms, d_probe_ids, d_bvh_ids, d_ims,

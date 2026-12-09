@@ -96,10 +96,7 @@ impl SedonaScalarKernel for RsPolygonize {
         with_gdal(|gdal| {
             configure_thread_local_options(gdal, config_options)?;
             let provider = thread_local_provider(gdal).context("Failed to init GDAL provider")?;
-            // Note: We deliberately use "Memory" instead of "MEM" to be compatible with older GDAL versions.
-            let mem_driver = gdal
-                .get_driver_by_name("Memory")
-                .context("Failed to get Memory driver")?;
+            let mem_driver = vector_memory_driver(gdal)?;
 
             executor.execute_raster_void(|_, raster_opt| {
                 let band_opt = band_iter.next().expect("band iteration should match rows");
@@ -217,6 +214,18 @@ fn assemble_polygon_values_list(
         Arc::new(element_struct),
         valid_list_items.finish(),
     )
+}
+
+fn vector_memory_driver(gdal: &Gdal) -> Result<Driver> {
+    // GDAL 3.11 merged the vector Memory driver into MEM.
+    let name = if gdal.version_num() >= 3_110_000 {
+        "MEM"
+    } else {
+        "Memory"
+    };
+    Ok(gdal
+        .get_driver_by_name(name)
+        .context("Failed to get vector memory driver")?)
 }
 
 /// Perform GDAL polygonize on the given raster dataset and band, executing a callback closure for each polygonized output.
@@ -360,7 +369,7 @@ mod tests {
         let mut results = Vec::new();
         with_gdal(|gdal| {
             let provider = thread_local_provider(gdal).unwrap();
-            let mem_driver = gdal.get_driver_by_name("Memory").unwrap();
+            let mem_driver = vector_memory_driver(gdal)?;
             let raster_array = build_polygonize_test_raster();
             let raster_struct = RasterStructArray::try_new(&raster_array).unwrap();
             let raster = raster_struct.get(0).unwrap();

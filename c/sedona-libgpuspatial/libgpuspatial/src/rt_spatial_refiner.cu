@@ -106,7 +106,7 @@ void RTSpatialRefiner::PushBuild(const ArrowArrayView* build_array) {
 #endif
   wkb_loader_->Parse(stream, build_array, 0, build_array->length);
 #ifdef GPUSPATIAL_PROFILING
-  stream.synchronize();
+  stream.sync();
   push_build_ms_ += sw.stop();
 #endif
 }
@@ -117,7 +117,7 @@ void RTSpatialRefiner::FinishBuilding() {
   Stopwatch sw(true);
 #endif
   build_geometries_ = std::move(wkb_loader_->Finish(stream));
-  stream.synchronize();
+  stream.sync();
 #ifdef GPUSPATIAL_PROFILING
   finish_building_ms_ = sw.stop();
   GPUSPATIAL_LOG_INFO(
@@ -252,10 +252,10 @@ uint32_t RTSpatialRefiner::RefinePipelined(const ArrowArrayView* probe_array,
 
   CUDA_CHECK(cudaMemcpyAsync(d_build_indices.data(), build_indices,
                              sizeof(uint32_t) * len, cudaMemcpyHostToDevice,
-                             main_stream));
+                             main_stream.get()));
   CUDA_CHECK(cudaMemcpyAsync(d_probe_indices.data(), probe_indices,
                              sizeof(uint32_t) * len, cudaMemcpyHostToDevice,
-                             main_stream));
+                             main_stream.get()));
 
   thrust::sort_by_key(rmm::exec_policy_nosync(main_stream), d_probe_indices.begin(),
                       d_probe_indices.end(), d_build_indices.begin());
@@ -329,7 +329,7 @@ uint32_t RTSpatialRefiner::RefinePipelined(const ArrowArrayView* probe_array,
     return slot->loader->Finish(slot->stream);
   };
 
-  main_stream.synchronize();  // Ensure allocation is done before main loop
+  main_stream.sync();  // Ensure allocation is done before main loop
 
   // --- PIPELINE PRIMING ---
   // Start processing Batch 0 immediately in background
@@ -425,13 +425,13 @@ uint32_t RTSpatialRefiner::RefinePipelined(const ArrowArrayView* probe_array,
   // Final Copy to Host
   CUDA_CHECK(cudaMemcpyAsync(build_indices, d_final_build_indices.data(),
                              sizeof(uint32_t) * tail_offset, cudaMemcpyDeviceToHost,
-                             main_stream));
+                             main_stream.get()));
 
   CUDA_CHECK(cudaMemcpyAsync(probe_indices, d_final_probe_indices.data(),
                              sizeof(uint32_t) * tail_offset, cudaMemcpyDeviceToHost,
-                             main_stream));
+                             main_stream.get()));
 
-  main_stream.synchronize();
+  main_stream.sync();
   return tail_offset;
 }
 

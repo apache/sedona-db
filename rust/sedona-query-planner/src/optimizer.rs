@@ -18,11 +18,12 @@ use std::sync::Arc;
 
 use crate::ensure_loaded::EnsureLoadedOptimizerRule;
 use crate::logical_plan_node::SpatialJoinPlanNode;
-use crate::push_down_leaf_projections::PushDownLeafProjections;
 use crate::reconcile_union_crs::ReconcileUnionCrs;
+use crate::reject_geometry_comparisons::RejectGeometryComparisons;
 use crate::spatial_expr_utils::{
     KNNJoinQuerySide, collect_spatial_predicate_names, find_knn_query_side,
 };
+use crate::spatial_order::SpatialOrderOptimizerRule;
 use crate::widen_numeric_args::WidenNumericArgs;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion_common::config::ConfigOptions;
@@ -32,7 +33,9 @@ use datafusion_expr::logical_plan::Extension;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{BinaryExpr, Expr, Operator};
 use datafusion_expr::{Filter, Join, JoinType, LogicalPlan};
-use datafusion_optimizer::{AnalyzerRule, ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule};
+use datafusion_optimizer::{
+    Analyzer, AnalyzerRule, ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule,
+};
 use sedona_common::option::SedonaOptions;
 use sedona_common::{sedona_internal_datafusion_err, sedona_internal_err};
 use sedona_expr::aggregate_udf::SedonaAggregateUDF;
@@ -72,35 +75,20 @@ fn reject_ordered_aggregate(expr: Expr) -> Result<Transformed<Expr>> {
 /// reconciliation and the numeric argument widening described in
 /// [`crate::widen_numeric_args`].
 pub fn register_sedona_analyzer_rules(
-    session_state_builder: SessionStateBuilder,
+    mut session_state_builder: SessionStateBuilder,
 ) -> Result<SessionStateBuilder> {
+    // Type coercion inserts casts that erase extension metadata. Validate the
+    // original operands first, including comparisons of different WKB storage
+    // types, before they can become ordinary binary comparisons.
+    session_state_builder
+        .analyzer()
+        .get_or_insert_with(Analyzer::new)
+        .rules
+        .insert(0, Arc::new(RejectGeometryComparisons));
     Ok(session_state_builder
         .with_analyzer_rule(Arc::new(RejectOrderedAggregates))
         .with_analyzer_rule(Arc::new(ReconcileUnionCrs))
         .with_analyzer_rule(Arc::new(WidenNumericArgs)))
-}
-
-/// Replace DataFusion 54.1's leaf projection pushdown rule with the version
-/// containing the `Unnest` barrier added by DataFusion PR #22620.
-/// Tracked by <https://github.com/apache/sedona-db/issues/1232>.
-pub fn register_vendored_optimizer_rules(
-    mut session_state_builder: SessionStateBuilder,
-) -> Result<SessionStateBuilder> {
-    let optimizer = session_state_builder
-        .optimizer()
-        .get_or_insert_with(Optimizer::new);
-    let rule_pos = optimizer
-        .rules
-        .iter()
-        .position(|rule| rule.name() == "push_down_leaf_projections")
-        .ok_or_else(|| {
-            sedona_internal_datafusion_err!(
-                "PushDownLeafProjections rule not found in default optimizer rules"
-            )
-        })?;
-
-    optimizer.rules[rule_pos] = Arc::new(PushDownLeafProjections::new());
-    Ok(session_state_builder)
 }
 
 /// Register the logical spatial join optimizer rules.
@@ -189,6 +177,26 @@ pub fn register_ensure_loaded_optimizer(
         None => optimizer.rules.push(ensure_loaded_rule),
     }
 
+    Ok(session_state_builder)
+}
+
+/// Register spatial sort rewriting after DISTINCT ON has been lowered to
+/// aggregates and sorts, but before CSE can share the generated ordering keys.
+pub fn register_spatial_order_optimizer(
+    mut session_state_builder: SessionStateBuilder,
+) -> Result<SessionStateBuilder> {
+    let optimizer = session_state_builder
+        .optimizer()
+        .get_or_insert_with(Optimizer::new);
+    let rule = Arc::new(SpatialOrderOptimizerRule);
+    match optimizer
+        .rules
+        .iter()
+        .position(|rule| rule.name() == "common_sub_expression_eliminate")
+    {
+        Some(pos) => optimizer.rules.insert(pos, rule),
+        None => optimizer.rules.push(rule),
+    }
     Ok(session_state_builder)
 }
 
@@ -621,30 +629,32 @@ impl OptimizerRule for KnnQuerySideFilterPushdown {
 #[cfg(test)]
 mod test {
     use datafusion::{
+        assert_batches_eq,
         execution::SessionStateBuilder,
         functions::core::expr_fn::get_field,
         prelude::{SessionContext, col},
     };
 
-    use super::*;
-
     #[tokio::test]
-    async fn replaces_leaf_projection_rule_and_keeps_unnest_as_barrier() {
-        // Regression for https://github.com/apache/sedona-db/issues/1232.
-        let mut builder =
-            register_vendored_optimizer_rules(SessionStateBuilder::new_with_default_features())
-                .unwrap();
-        let matching_rules = builder
-            .optimizer()
-            .as_ref()
-            .unwrap()
-            .rules
+    async fn push_down_leaf_projections_keeps_unnest_as_barrier() {
+        // Regression for https://github.com/apache/sedona-db/issues/1232:
+        // verify DataFusion's upstream `push_down_leaf_projections` rule
+        // (apache/datafusion#22620) treats `Unnest` as a barrier.
+        let state = SessionStateBuilder::new_with_default_features().build();
+        assert!(
+            state
+                .config_options()
+                .optimizer
+                .enable_leaf_expression_pushdown
+        );
+        let matching_rules = state
+            .optimizers()
             .iter()
             .filter(|rule| rule.name() == "push_down_leaf_projections")
             .count();
         assert_eq!(matching_rules, 1);
 
-        let ctx = SessionContext::new_with_state(builder.build());
+        let ctx = SessionContext::new_with_state(state);
         let batches = ctx
             .sql(
                 "SELECT [named_struct('path', [1], 'geom', 'a'), \
@@ -660,9 +670,16 @@ mod test {
             .await
             .unwrap();
 
-        assert_eq!(
-            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
-            2
+        assert_batches_eq!(
+            [
+                "+----------+",
+                "| geometry |",
+                "+----------+",
+                "| a        |",
+                "| b        |",
+                "+----------+",
+            ],
+            &batches
         );
     }
 }

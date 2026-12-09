@@ -22,6 +22,10 @@
 
 #include <optix_types.h>
 
+#include <cmath>
+#include <limits>
+#include <type_traits>
+
 namespace gpuspatial {
 template <typename POINT_T>
 class Box {
@@ -177,6 +181,53 @@ class Box {
   }
 
   DEV_HOST_INLINE bool is_empty() const { return min_.x() > max_.x(); }
+
+  template <typename OTHER_POINT_T>
+  DEV_HOST_INLINE auto min_distance_sq(const OTHER_POINT_T& pt) const {
+    using result_t = std::common_type_t<scalar_t, typename OTHER_POINT_T::scalar_t>;
+    result_t sum = result_t{0};
+    for (int dim = 0; dim < n_dim; ++dim) {
+      result_t p = static_cast<result_t>(pt.get_coordinate(dim));
+      result_t d =
+          std::fmax(result_t{0}, std::fmax(static_cast<result_t>(get_min(dim)) - p,
+                                           p - static_cast<result_t>(get_max(dim))));
+      sum += d * d;
+    }
+    return sum;
+  }
+
+  template <typename OTHER_POINT_T>
+  DEV_HOST_INLINE auto max_distance_sq(const OTHER_POINT_T& pt) const {
+    using result_t = std::common_type_t<scalar_t, typename OTHER_POINT_T::scalar_t>;
+    result_t sum = result_t{0};
+    for (int dim = 0; dim < n_dim; ++dim) {
+      result_t p = static_cast<result_t>(pt.get_coordinate(dim));
+      result_t d = std::fmax(std::fabs(p - static_cast<result_t>(get_min(dim))),
+                             std::fabs(p - static_cast<result_t>(get_max(dim))));
+      sum += d * d;
+    }
+    return sum;
+  }
+
+  DEV_HOST_INLINE scalar_t min_distance_sq(const Box& other) const {
+    scalar_t sum = scalar_t{0};
+    for (int dim = 0; dim < n_dim; ++dim) {
+      scalar_t d = std::fmax(scalar_t{0}, std::fmax(get_min(dim) - other.get_max(dim),
+                                                    other.get_min(dim) - get_max(dim)));
+      sum += d * d;
+    }
+    return sum;
+  }
+
+  DEV_HOST_INLINE scalar_t max_distance_sq(const Box& other) const {
+    scalar_t sum = scalar_t{0};
+    for (int dim = 0; dim < n_dim; ++dim) {
+      scalar_t d = std::fmax(std::fabs(get_max(dim) - other.get_min(dim)),
+                             std::fabs(other.get_max(dim) - get_min(dim)));
+      sum += d * d;
+    }
+    return sum;
+  }
 
   // exposed these methods to GeometryGrouper
   DEV_HOST_INLINE Box& get_mbr() { return *this; }

@@ -78,9 +78,9 @@ impl ArgMatcher {
         }
 
         match &self.out_type {
-            SedonaType::Wkb(edges, _) => Ok(Some(SedonaType::Wkb(*edges, out_crs))),
-            SedonaType::WkbLarge(edges, _) => Ok(Some(SedonaType::WkbLarge(*edges, out_crs))),
-            SedonaType::WkbView(edges, _) => Ok(Some(SedonaType::WkbView(*edges, out_crs))),
+            SedonaType::Wkb(..) | SedonaType::WkbLarge(..) | SedonaType::WkbView(..) => {
+                Ok(Some(self.out_type.with_crs(out_crs)?))
+            }
             _ => Ok(Some(self.out_type.clone())),
         }
     }

@@ -46,6 +46,20 @@ if(GPUSPATIAL_BUILD_TESTS)
                          PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-extended-lambda
                                  --expt-relaxed-constexpr>)
 
+  add_executable(distance_test array_stream.cc main.cc distance_test.cu)
+  target_link_libraries(distance_test
+                        PRIVATE cuda
+                                GTest::gtest_main
+                                GTest::gmock_main
+                                gpuspatial
+                                GEOS::geos
+                                Arrow::arrow_static
+                                Parquet::parquet_static)
+  target_include_directories(distance_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  target_compile_options(distance_test
+                         PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-extended-lambda
+                                 --expt-relaxed-constexpr>)
+
   add_executable(index_test main.cc index_test.cu)
   target_link_libraries(index_test
                         PRIVATE cuda
@@ -105,6 +119,7 @@ if(GPUSPATIAL_BUILD_TESTS)
   gtest_discover_tests(gpuspatial_testing_test)
   gtest_discover_tests(array_stream_test)
   gtest_discover_tests(loader_test)
+  gtest_discover_tests(distance_test)
   gtest_discover_tests(relate_test)
   gtest_discover_tests(c_wrapper_test)
 endif()

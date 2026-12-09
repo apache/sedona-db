@@ -1355,7 +1355,7 @@ class DataFrame:
         column = table.column(0)
         return _resolve_py_value(next(chunk for chunk in column.chunks if len(chunk)))
 
-    def with_params(self, *args: List[Any], **kwargs: Dict[str, Any]):
+    def with_params(self, *args: Any, **kwargs: Any) -> "DataFrame":
         """Replace unbound parameters in this query
 
         For DataFrames that represent a logical plan that contains parameters (e.g.,

@@ -26,7 +26,7 @@ use sedona_gdal::raster::types::GdalDataType;
 use sedona_raster::geo_transform::GeoTransform;
 
 use object_store::path::Path as ObjectStorePath;
-use sedona_raster::traits::{RasterRef, is_spatial_dim_pair, nodata_f64_to_bytes};
+use sedona_raster::traits::{NdBuffer, RasterRef, is_spatial_dim_pair, nodata_f64_to_bytes};
 use sedona_schema::raster::BandDataType;
 use url::Url;
 
@@ -168,6 +168,12 @@ pub(crate) fn convert_gdal_err(e: GdalError) -> DataFusionError {
 /// - Any band uses OutDb storage
 /// - GDAL driver operations fail
 /// - Accessing RasterRef fails
+/// - A spatial axis broadcasts more than one pixel (GDAL treats zero strides
+///   as packed layout)
+///
+/// # Safety
+/// The raster's buffers must remain alive and aligned for their data types
+/// for the dataset's lifetime. GDAL must not write to the borrowed buffers.
 pub unsafe fn raster_ref_to_gdal_mem<R: RasterRef + ?Sized>(
     gdal: &Gdal,
     raster: &R,
@@ -182,12 +188,9 @@ pub unsafe fn raster_ref_to_gdal_mem<R: RasterRef + ?Sized>(
     // of truth for band order and plane counts.
     let layout = GdalBandLayout::from_raster(raster, band_indices)?;
 
-    // One base pointer per source band: the start of its zero-copy contiguous
-    // bytes. `as_contiguous()` borrows the bytes (erroring on a strided view);
-    // GDAL holds the pointer, so `raster` must outlive the dataset. Because
-    // (y, x) are innermost, each plane is a contiguous sub-range, so the
-    // per-plane DATAPOINTER math holds.
-    let mut base_ptrs: Vec<*mut u8> = Vec::with_capacity(layout.bands.len());
+    // Attach each visible plane using its actual byte strides. A cached tile
+    // can share a larger source buffer, so rows and planes need not be packed.
+    let mut mem_ds_builder = MemDatasetBuilder::new(width, height);
     for (&src_band_index, plan) in band_indices.iter().zip(&layout.bands) {
         // `band_indices` are 1-based; the `band` accessor is 0-based.
         let band = raster.band(src_band_index - 1)?;
@@ -215,49 +218,14 @@ pub unsafe fn raster_ref_to_gdal_mem<R: RasterRef + ?Sized>(
             ));
         }
 
-        let band_bytes = band.nd_buffer().and_then(|ndb| ndb.as_contiguous())?;
-        let plane_bytes = width
-            .checked_mul(height)
-            .and_then(|px| px.checked_mul(plan.data_type.byte_size()))
-            .ok_or_else(|| exec_datafusion_err!("band plane extent {width}x{height} overflows"))?;
-        // The per-plane DATAPOINTER math in `add_layout_datapointer_bands` walks
-        // `plane_count` planes of `plane_bytes`; keep the product checked so the
-        // guard protecting that pointer arithmetic can't itself wrap.
-        let expected_len = plane_bytes.checked_mul(plan.plane_count).ok_or_else(|| {
-            exec_datafusion_err!(
-                "band size of {} planes at {width}x{height} overflows",
-                plan.plane_count
-            )
-        })?;
-        if plane_bytes == 0 || band_bytes.len() != expected_len {
-            return exec_err!(
-                "band byte length {} does not match {} planes of the \
-                 {width}x{height} plane size (dim_names={dims:?})",
-                band_bytes.len(),
-                plan.plane_count
-            );
+        let buffer = band.nd_buffer()?;
+        if buffer.shape != shape || buffer.data_type != plan.data_type {
+            return exec_err!("band buffer layout does not match band metadata");
         }
-        // SAFETY precondition for `add_layout_datapointer_bands`: band i's buffer
-        // holds exactly `plan.plane_count` planes of `plane_bytes`, so its
-        // per-plane `base + plane * plane_byte_size` pointer math stays in bounds.
-        debug_assert_eq!(
-            band_bytes.len(),
-            expected_len,
-            "band buffer length must equal plane_count * plane_bytes for the DATAPOINTER plane math"
-        );
-        base_ptrs.push(band_bytes.as_ptr() as *mut u8);
+        // SAFETY: the helper checks every address GDAL can read, and the caller
+        // keeps the raster's buffers alive for the returned dataset's lifetime.
+        mem_ds_builder = unsafe { add_strided_datapointer_bands(mem_ds_builder, &buffer)? };
     }
-
-    // Create internal MEM dataset via sedona-gdal shim to avoid open dataset list
-    // contention, then attach the band×plane DATAPOINTER bands (zero-copy).
-    //
-    // SAFETY: satisfies `add_layout_datapointer_bands`' # Safety contract — the
-    // loop above validated each band's buffer length and left `base_ptrs` 1:1
-    // with `layout.bands`, and `raster`'s buffers outlive the returned dataset.
-    let mut mem_ds_builder = MemDatasetBuilder::new(width, height);
-    mem_ds_builder = unsafe {
-        add_layout_datapointer_bands(mem_ds_builder, &layout, &base_ptrs, width * height)
-    };
 
     let dataset = unsafe {
         mem_ds_builder
@@ -292,6 +260,92 @@ pub unsafe fn raster_ref_to_gdal_mem<R: RasterRef + ?Sized>(
     }
 
     Ok(dataset)
+}
+
+/// Attach a band's visible N-D planes in C-order without packing its pixels.
+///
+/// # Safety
+/// The buffer must remain alive and aligned for its data type for the built
+/// dataset's lifetime. GDAL must not write through these borrowed pointers.
+/// The builder's width and height must match the buffer's last two dimensions.
+unsafe fn add_strided_datapointer_bands(
+    mut builder: MemDatasetBuilder,
+    buffer: &NdBuffer<'_>,
+) -> Result<MemDatasetBuilder> {
+    let ndim = buffer.shape.len();
+    if ndim < 2 || buffer.strides.len() != ndim || buffer.shape.iter().any(|&n| n < 0) {
+        return exec_err!("GDAL MEM requires a valid band with matching shape and strides");
+    }
+    if buffer.shape[ndim - 2..].contains(&0) {
+        return exec_err!("GDAL MEM requires nonempty spatial dimensions");
+    }
+    if buffer.shape[..ndim - 2].contains(&0) {
+        return Ok(builder);
+    }
+
+    // Validate the full reachable byte range before passing raw pointers to
+    // GDAL. Signed strides can put the first visible pixel anywhere in it.
+    let byte_size = buffer.data_type.byte_size() as i128;
+    let mut first = i128::from(buffer.offset);
+    let mut last = first;
+    for (&size, &stride) in buffer.shape.iter().zip(&buffer.strides) {
+        let span = i128::from(size - 1) * i128::from(stride);
+        first = first
+            .checked_add(span.min(0))
+            .ok_or_else(|| exec_datafusion_err!("band byte range overflows"))?;
+        last = last
+            .checked_add(span.max(0))
+            .ok_or_else(|| exec_datafusion_err!("band byte range overflows"))?;
+    }
+    if first < 0
+        || last >= buffer.buffer.len() as i128
+        || byte_size > buffer.buffer.len() as i128 - last
+    {
+        return exec_err!("band view addresses bytes outside its buffer");
+    }
+
+    let spatial_stride = |axis: usize| -> Result<i64> {
+        let stride = buffer.strides[axis];
+        if stride != 0 {
+            Ok(stride)
+        } else if buffer.shape[axis] == 1 {
+            Ok(byte_size as i64)
+        } else {
+            // GDAL interprets a zero offset as packed layout, not broadcast.
+            exec_err!("GDAL MEM does not support broadcast spatial axes")
+        }
+    };
+    let pixel_stride = spatial_stride(ndim - 1)?;
+    let line_stride = spatial_stride(ndim - 2)?;
+    let plane_count = buffer.shape[..ndim - 2]
+        .iter()
+        .try_fold(1usize, |count, &n| {
+            count
+                .checked_mul(n as usize)
+                .ok_or_else(|| exec_datafusion_err!("band plane count overflows"))
+        })?;
+    for plane in 0..plane_count {
+        let mut remaining = plane;
+        let mut offset = i128::from(buffer.offset);
+        for axis in (0..ndim - 2).rev() {
+            let size = buffer.shape[axis] as usize;
+            offset += (remaining % size) as i128 * i128::from(buffer.strides[axis]);
+            remaining /= size;
+        }
+        // SAFETY: the range check covers each plane and every pixel reached
+        // through its signed row/column offsets. The caller owns the buffer.
+        let ptr = unsafe { buffer.buffer.as_ptr().add(offset as usize) } as *mut u8;
+        builder = unsafe {
+            builder.add_band_with_options(
+                band_data_type_to_gdal(&buffer.data_type),
+                ptr,
+                Some(pixel_stride),
+                Some(line_stride),
+                None,
+            )
+        };
+    }
+    Ok(builder)
 }
 
 pub fn raster_ref_to_gdal_empty<R: RasterRef + ?Sized>(gdal: &Gdal, raster: &R) -> Result<Dataset> {
@@ -353,7 +407,12 @@ impl GdalBandLayout {
                 );
             }
             let nonspatial_shape: Vec<i64> = band.shape()[..ndim - 2].to_vec();
-            let plane_count = nonspatial_shape.iter().product::<i64>() as usize;
+            let plane_count = nonspatial_shape.iter().try_fold(1usize, |count, &n| {
+                usize::try_from(n)
+                    .ok()
+                    .and_then(|n| count.checked_mul(n))
+                    .ok_or_else(|| exec_datafusion_err!("invalid or overflowing band plane count"))
+            })?;
             plans.push(GdalBandPlan {
                 // `band_indices` are 1-based (matching `raster_ref_to_gdal_mem`),
                 // but `band_name` is 0-based.
@@ -537,6 +596,8 @@ pub(crate) fn gdal_path_from_object_store_location(
 ///
 /// Supported translations:
 /// - `file://...` -> `/...` (or local Windows path)
+/// - `file:/...` -> `/...` (or local Windows path), the spelling Hadoop's `Path` gives a
+///   local file, as Spark's `input_file_name()` returns it
 /// - `s3://bucket/key` -> `/vsis3/bucket/key`
 /// - `s3a://bucket/key` -> `/vsis3/bucket/key`
 /// - `gs://bucket/key` -> `/vsigs/bucket/key`
@@ -559,20 +620,13 @@ pub(crate) fn normalize_outdb_source_path(path: &str) -> String {
         return path.to_string();
     }
 
-    if let Some(rest) = strip_scheme_prefix(path, "file://") {
-        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-        #[cfg(windows)]
-        {
-            return rest.trim_start_matches('/').to_string();
-        }
-        #[cfg(not(windows))]
-        {
-            return if rest.starts_with('/') {
-                rest.to_string()
-            } else {
-                format!("/{rest}")
-            };
-        }
+    // `file://[localhost]/path`, or `file:/path` with no authority at all.
+    let local_path = match strip_scheme_prefix(path, "file://") {
+        Some(rest) => Some(rest.strip_prefix("localhost").unwrap_or(rest)),
+        None => strip_scheme_prefix(path, "file:").filter(|rest| rest.starts_with('/')),
+    };
+    if let Some(rest) = local_path {
+        return local_file_path(rest, cfg!(windows));
     }
 
     if let Some(rest) = strip_scheme_prefix(path, "s3://") {
@@ -618,6 +672,28 @@ pub(crate) fn normalize_outdb_source_path(path: &str) -> String {
     }
 
     path.to_string()
+}
+
+/// The local path named by what follows `file:` or `file://[localhost]`.
+///
+/// On Windows a path that starts with a drive letter (`/C:/x.tif`) drops the
+/// slashes in front of it. Any other path keeps its root, so `/rasters/x.tif`
+/// stays on the root of the current drive rather than under the working
+/// directory.
+fn local_file_path(rest: &str, windows: bool) -> String {
+    let unrooted = rest.trim_start_matches('/');
+    if windows && starts_with_drive_letter(unrooted) {
+        unrooted.to_string()
+    } else if rest.starts_with('/') {
+        rest.to_string()
+    } else {
+        format!("/{rest}")
+    }
+}
+
+fn starts_with_drive_letter(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 fn strip_scheme_prefix<'a>(value: &'a str, scheme_prefix: &str) -> Option<&'a str> {
@@ -834,17 +910,27 @@ mod tests {
             normalize_outdb_source_path("/tmp/test.tif"),
             "/tmp/test.tif"
         );
-        #[cfg(not(windows))]
-        {
-            assert_eq!(
-                normalize_outdb_source_path("file:///tmp/test.tif"),
-                "/tmp/test.tif"
-            );
-            assert_eq!(
-                normalize_outdb_source_path("file://localhost/tmp/test.tif"),
-                "/tmp/test.tif"
-            );
-        }
+        assert_eq!(
+            normalize_outdb_source_path("file:///tmp/test.tif"),
+            "/tmp/test.tif"
+        );
+        assert_eq!(
+            normalize_outdb_source_path("file://localhost/tmp/test.tif"),
+            "/tmp/test.tif"
+        );
+        assert_eq!(
+            normalize_outdb_source_path("file:/tmp/test.tif"),
+            "/tmp/test.tif"
+        );
+        assert_eq!(
+            normalize_outdb_source_path("FILE:/tmp/test.tif"),
+            "/tmp/test.tif"
+        );
+        // Without a leading slash, `file:` does not name a local path.
+        assert_eq!(
+            normalize_outdb_source_path("file:test.tif"),
+            "file:test.tif"
+        );
         assert_eq!(
             normalize_outdb_source_path("relative/path/test.tif"),
             "relative/path/test.tif"
@@ -868,6 +954,32 @@ mod tests {
         assert_eq!(
             normalize_outdb_source_path("/vsiadls/my-filesystem/test.tif"),
             "/vsiadls/my-filesystem/test.tif"
+        );
+    }
+
+    #[test]
+    fn test_local_file_path_keeps_the_root_without_a_drive_letter() {
+        for windows in [false, true] {
+            assert_eq!(
+                local_file_path("/rasters/tile.tif", windows),
+                "/rasters/tile.tif"
+            );
+            assert_eq!(
+                local_file_path("rasters/tile.tif", windows),
+                "/rasters/tile.tif"
+            );
+        }
+        assert_eq!(
+            local_file_path("/C:/rasters/tile.tif", true),
+            "C:/rasters/tile.tif"
+        );
+        assert_eq!(
+            local_file_path("///c:/rasters/tile.tif", true),
+            "c:/rasters/tile.tif"
+        );
+        assert_eq!(
+            local_file_path("/C:/rasters/tile.tif", false),
+            "/C:/rasters/tile.tif"
         );
     }
 
@@ -1055,6 +1167,125 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("OutDb bands are not supported"));
+    }
+
+    #[test]
+    fn test_raster_ref_to_gdal_mem_strided_nd_view() {
+        use sedona_raster::view_entries::ViewEntries;
+
+        // Multibyte pixels, skipped columns, cropped rows and levels, and
+        // reversed time planes all retain the full source allocation.
+        let shape = [3, 3, 4, 5];
+        let mut entries = ViewEntries::identity_for_shape(&shape).as_slice().to_vec();
+        entries[0].start = 2;
+        entries[0].step = -1;
+        entries[0].steps = 2;
+        entries[1].start = 1;
+        entries[1].steps = 2;
+        entries[2].start = 1;
+        entries[2].steps = 2;
+        entries[3].start = 1;
+        entries[3].step = 2;
+        entries[3].steps = 2;
+        let view = ViewEntries::new(entries);
+        let data: Vec<u8> = (0..180u16).flat_map(u16::to_le_bytes).collect();
+        let nodata = u16::MAX.to_le_bytes();
+        let mut builder = RasterBuilder::new(1);
+        builder
+            .start_raster_2d(2, 2, 10., 20., 2., -1., 0., 0., None)
+            .unwrap();
+        builder
+            .start_band(StartBandArgs {
+                view: Some(&view),
+                nodata: Some(&nodata),
+                ..StartBandArgs::new(&["time", "level", "y", "x"], &shape, BandDataType::UInt16)
+            })
+            .unwrap();
+        builder.band_data_writer().append_value(&data);
+        builder.finish_band().unwrap();
+        builder.finish_raster().unwrap();
+        let array = builder.finish().unwrap();
+        let raster = single_raster(&array);
+        assert!(!raster.band(0).unwrap().nd_buffer().unwrap().is_contiguous());
+        with_gdal(|gdal| {
+            let dataset = unsafe { raster_ref_to_gdal_mem(gdal, &raster, &[1])? };
+            assert_eq!(dataset.raster_count(), 4);
+            assert_eq!(
+                dataset.geo_transform().unwrap(),
+                [10., 2., 0., 20., 0., -1.]
+            );
+            for (index, expected) in [
+                [146, 148, 151, 153],
+                [166, 168, 171, 173],
+                [86, 88, 91, 93],
+                [106, 108, 111, 113],
+            ]
+            .iter()
+            .enumerate()
+            {
+                let band = dataset.rasterband(index + 1).unwrap();
+                assert_eq!(band.no_data_value(), Some(u16::MAX as f64));
+                let pixels = band.read_as::<u16>((0, 0), (2, 2), (2, 2), None).unwrap();
+                assert_eq!(pixels.data(), expected);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn test_strided_gdal_bands_reverse_and_transpose() {
+        with_gdal(|gdal| {
+            for (strides, offset, expected) in [
+                (vec![-3, -1], 4, vec![4, 3, 1, 0]),
+                (vec![1, 3], 0, vec![0, 3, 1, 4]),
+            ] {
+                let buffer = NdBuffer {
+                    buffer: &[0, 1, 2, 3, 4, 5],
+                    shape: vec![2, 2],
+                    strides,
+                    offset,
+                    data_type: BandDataType::UInt8,
+                };
+                let dataset = unsafe {
+                    add_strided_datapointer_bands(MemDatasetBuilder::new(2, 2), &buffer)?
+                        .build(gdal)
+                        .unwrap()
+                };
+                let pixels = dataset
+                    .rasterband(1)
+                    .unwrap()
+                    .read_as::<u8>((0, 0), (2, 2), (2, 2), None)
+                    .unwrap();
+                assert_eq!(pixels.data(), expected);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn test_strided_gdal_bands_reject_invalid_ranges_and_spatial_broadcast() {
+        for (strides, offset, message) in [
+            (vec![3, 1], 2, "outside its buffer"),
+            (vec![-3, 1], 0, "outside its buffer"),
+            (vec![3, 1], u64::MAX, "outside its buffer"),
+            (vec![0, 1], 0, "broadcast spatial axes"),
+            (vec![3, 0], 0, "broadcast spatial axes"),
+        ] {
+            let buffer = NdBuffer {
+                buffer: &[0; 6],
+                shape: vec![2, 2],
+                strides,
+                offset,
+                data_type: BandDataType::UInt8,
+            };
+            let err =
+                unsafe { add_strided_datapointer_bands(MemDatasetBuilder::new(2, 2), &buffer) }
+                    .err()
+                    .unwrap();
+            assert!(err.to_string().contains(message), "{err}");
+        }
     }
 
     #[test]

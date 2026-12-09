@@ -356,6 +356,19 @@ impl SedonaType {
         }
     }
 
+    /// Return this type with its CRS replaced by `crs`
+    ///
+    /// A geometry or geography keeps its storage and edges. Errors for a type
+    /// that carries no CRS.
+    pub fn with_crs(&self, crs: Crs) -> Result<SedonaType> {
+        match self {
+            SedonaType::Wkb(edges, _) => Ok(SedonaType::Wkb(*edges, crs)),
+            SedonaType::WkbLarge(edges, _) => Ok(SedonaType::WkbLarge(*edges, crs)),
+            SedonaType::WkbView(edges, _) => Ok(SedonaType::WkbView(*edges, crs)),
+            _ => sedona_internal_err!("Can't set the CRS of non-geo type {self}"),
+        }
+    }
+
     /// Return true if this is an item-level CRS wrapper type.
     ///
     /// The `crs` field must be [`DataType::Utf8View`], which is what
@@ -707,6 +720,38 @@ mod tests {
 
         let non_geo = SedonaType::Arrow(DataType::Int32);
         assert_eq!(non_geo.crs(), &Crs::None);
+
+        let utm = deserialize_crs("EPSG:32721").unwrap();
+        assert_eq!(
+            geometry.with_crs(utm.clone()).unwrap(),
+            SedonaType::Wkb(Edges::Planar, utm.clone())
+        );
+        assert_eq!(
+            SedonaType::WkbLarge(Edges::Spherical, Crs::None)
+                .with_crs(utm.clone())
+                .unwrap(),
+            SedonaType::WkbLarge(Edges::Spherical, utm.clone())
+        );
+        assert_eq!(
+            SedonaType::WkbView(Edges::Planar, utm.clone())
+                .with_crs(Crs::None)
+                .unwrap(),
+            SedonaType::WkbView(Edges::Planar, Crs::None)
+        );
+        assert!(
+            non_geo
+                .with_crs(utm.clone())
+                .unwrap_err()
+                .message()
+                .contains("Can't set the CRS of non-geo type")
+        );
+        assert!(
+            SedonaType::Raster
+                .with_crs(utm)
+                .unwrap_err()
+                .message()
+                .contains("Can't set the CRS of non-geo type")
+        );
 
         let item_crs = SedonaType::new_item_crs(&WKB_GEOMETRY).unwrap();
         assert!(item_crs.is_item_crs());
