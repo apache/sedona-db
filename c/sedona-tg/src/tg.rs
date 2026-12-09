@@ -521,5 +521,10 @@ mod test {
         // Lines that only share an endpoint
         test_predicate::<Touches>("LINESTRING (0 0, 1 0)", "LINESTRING (1 0, 2 0)", true);
         test_predicate::<Touches>("LINESTRING (0 0, 0 1)", "LINESTRING (0 0, 0 0, 1 1)", true);
+
+        // Lines that are nearly collinear but only share an endpoint
+        let longer = "LINESTRING (0 0, 200000001 199999999)";
+        test_predicate::<Touches>("LINESTRING (0 0, 100000000 99999999)", longer, true);
+        test_predicate::<Touches>("LINESTRING (100000000 99999999, 0 0)", longer, true);
     }
 }
