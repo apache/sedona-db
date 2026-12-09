@@ -303,6 +303,7 @@ impl<T: WkbBounder2D + Default + std::fmt::Debug> AnalyzeAccumulator<T> {
         // Update each component of the statistics
         stats = self.update_basic_counts(stats, summary.size_bytes);
         stats = self.update_geometry_type_counts(stats, summary);
+        stats = self.update_geometry_type_sizes(stats, summary, bbox);
         stats = self.update_point_count(stats, summary.point_count);
         stats = self.update_envelope_info(stats, bbox);
         stats = self.update_geometry_types(stats, summary.geometry_type);
@@ -353,6 +354,67 @@ impl<T: WkbBounder2D + Default + std::fmt::Debug> AnalyzeAccumulator<T> {
             .with_lineal_count(lineal)
             .with_polygonal_count(polygonal)
             .with_collection_count(collection)
+    }
+
+    // Update the count of empty geometries, or the size of those that are not, of the type
+    // of the geometry, which is empty if its bounding box is. A type whose count or size is
+    // unknown, as after merging statistics computed without them, stays unknown.
+    fn update_geometry_type_sizes(
+        &self,
+        stats: GeoStatistics,
+        analysis: &GeometrySummary,
+        bbox: &BoundingBox,
+    ) -> GeoStatistics {
+        let (size_bytes, empty) = if bbox.is_empty() {
+            (0, 1)
+        } else {
+            (analysis.size_bytes as i64, 0)
+        };
+        let add =
+            |size: Option<i64>, count: Option<i64>| Some((size? + size_bytes, count? + empty));
+        if analysis.puntal_count > 0 {
+            match add(
+                stats.non_empty_puntal_size_bytes(),
+                stats.empty_puntal_count(),
+            ) {
+                Some((size, count)) => stats
+                    .with_non_empty_puntal_size_bytes(size)
+                    .with_empty_puntal_count(count),
+                None => stats,
+            }
+        } else if analysis.lineal_count > 0 {
+            match add(
+                stats.non_empty_lineal_size_bytes(),
+                stats.empty_lineal_count(),
+            ) {
+                Some((size, count)) => stats
+                    .with_non_empty_lineal_size_bytes(size)
+                    .with_empty_lineal_count(count),
+                None => stats,
+            }
+        } else if analysis.polygonal_count > 0 {
+            match add(
+                stats.non_empty_polygonal_size_bytes(),
+                stats.empty_polygonal_count(),
+            ) {
+                Some((size, count)) => stats
+                    .with_non_empty_polygonal_size_bytes(size)
+                    .with_empty_polygonal_count(count),
+                None => stats,
+            }
+        } else if analysis.collection_count > 0 {
+            match add(
+                stats.non_empty_collection_size_bytes(),
+                stats.empty_collection_count(),
+            ) {
+                Some((size, count)) => stats
+                    .with_non_empty_collection_size_bytes(size)
+                    .with_empty_collection_count(count),
+                None => stats,
+            }
+        } else {
+            stats
+        }
     }
 
     // Update point count statistics
@@ -524,6 +586,7 @@ mod test {
     use arrow_schema::Schema;
     use rstest::rstest;
     use sedona_schema::datatypes::{WKB_GEOMETRY, WKB_GEOMETRY_ITEM_CRS, WKB_VIEW_GEOMETRY};
+    use sedona_testing::create::{create_array, make_wkb};
     use sedona_testing::testers::AggregateUdfTester;
     use serde_json::Value;
 
@@ -741,5 +804,103 @@ mod test {
 
             assert_eq!(actual_json, expected);
         }
+    }
+
+    // The accumulator counts the empty geometries of each class and sums the WKB size of the
+    // others.
+    #[rstest]
+    fn analyze_sizes_and_empty_counts_by_class(
+        #[values(WKB_GEOMETRY, WKB_VIEW_GEOMETRY)] sedona_type: SedonaType,
+    ) {
+        let puntal = [
+            "POINT (0 0)",
+            "POINT EMPTY",
+            "MULTIPOINT ((0 0), (1 1))",
+            "MULTIPOINT EMPTY",
+        ];
+        let lineal = [
+            "LINESTRING (0 0, 1 1)",
+            "LINESTRING EMPTY",
+            "MULTILINESTRING ((0 0, 1 1))",
+        ];
+        let polygonal = [
+            "POLYGON ((0 0, 1 0, 1 1, 0 0))",
+            "POLYGON EMPTY",
+            "MULTIPOLYGON EMPTY",
+        ];
+        let collection = [
+            "GEOMETRYCOLLECTION (POINT (0 0))",
+            "GEOMETRYCOLLECTION EMPTY",
+        ];
+        let wkts: Vec<Option<&str>> = [&puntal[..], &lineal, &polygonal, &collection]
+            .concat()
+            .into_iter()
+            .map(Some)
+            .chain([None])
+            .collect();
+        let mut accumulator = AnalyzeAccumulator::<WkbGeometryBounder>::new(sedona_type.clone());
+        accumulator
+            .update_batch(&[create_array(&wkts, &sedona_type)])
+            .unwrap();
+        let stats = accumulator.finish();
+
+        let size =
+            |wkts: &[&str]| -> i64 { wkts.iter().map(|wkt| make_wkb(wkt).len() as i64).sum() };
+        assert_eq!(
+            stats.non_empty_puntal_size_bytes(),
+            Some(size(&[puntal[0], puntal[2]]))
+        );
+        assert_eq!(
+            stats.non_empty_lineal_size_bytes(),
+            Some(size(&[lineal[0], lineal[2]]))
+        );
+        assert_eq!(
+            stats.non_empty_polygonal_size_bytes(),
+            Some(size(&polygonal[..1]))
+        );
+        assert_eq!(
+            stats.non_empty_collection_size_bytes(),
+            Some(size(&collection[..1]))
+        );
+        assert_eq!(
+            stats.total_size_bytes(),
+            Some(size(&puntal) + size(&lineal) + size(&polygonal) + size(&collection))
+        );
+        assert_eq!(stats.empty_puntal_count(), Some(2));
+        assert_eq!(stats.empty_lineal_count(), Some(1));
+        assert_eq!(stats.empty_polygonal_count(), Some(2));
+        assert_eq!(stats.empty_collection_count(), Some(1));
+    }
+
+    // A state serialized without the sizes and the empty geometries of each class leaves them
+    // unknown, as they stay when more geometries are analyzed.
+    #[test]
+    fn analyze_keeps_unknown_class_sizes_unknown() {
+        let mut state = serde_json::to_value(GeoStatistics::empty()).unwrap();
+        let fields = state.as_object_mut().unwrap();
+        for class in ["puntal", "lineal", "polygonal", "collection"] {
+            assert!(
+                fields
+                    .remove(&format!("non_empty_{class}_size_bytes"))
+                    .is_some()
+            );
+            assert!(fields.remove(&format!("empty_{class}_count")).is_some());
+        }
+        let state = serde_json::to_vec(&state).unwrap();
+        let states: ArrayRef =
+            Arc::new(arrow_array::BinaryArray::from(vec![Some(state.as_slice())]));
+
+        let mut accumulator = AnalyzeAccumulator::<WkbGeometryBounder>::new(WKB_GEOMETRY);
+        accumulator.merge_batch(&[states]).unwrap();
+        accumulator
+            .update_batch(&[create_array(
+                &[Some("POINT (0 0)"), Some("POINT EMPTY")],
+                &WKB_GEOMETRY,
+            )])
+            .unwrap();
+        let stats = accumulator.finish();
+        assert_eq!(stats.puntal_count(), Some(2));
+        assert_eq!(stats.non_empty_puntal_size_bytes(), None);
+        assert_eq!(stats.empty_puntal_count(), None);
     }
 }

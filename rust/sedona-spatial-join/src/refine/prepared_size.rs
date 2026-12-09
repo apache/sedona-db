@@ -54,20 +54,27 @@ pub(crate) struct PreparedSizeModel {
 impl PreparedSizeModel {
     /// Estimates the memory of preparing all the geometries described by `stats`.
     ///
-    /// `stats` counts geometries per class but gives their WKB size only in total, so the
-    /// WKB size is multiplied by the largest multiple among the classes present. When that
-    /// is the puntal multiple and `stats` shows only single points, whose WKB size is known,
-    /// it applies to their bytes only. Geometries that `stats` does not assign to a class,
-    /// and WKB bytes without any counts, get the largest coefficients.
+    /// If `stats` gives the number of empty geometries of each class and the WKB size of the
+    /// others, as the statistics of the build side do, each class takes its own coefficients
+    /// for its geometries that are not empty, the only ones that a spatial index returns for
+    /// a refiner to prepare: the bytes per geometry for each, and the multiple of their WKB
+    /// size.
+    ///
+    /// Otherwise `stats` counts geometries per class but gives their WKB size only in total,
+    /// so the WKB size is multiplied by the largest multiple among the classes present. When
+    /// that is the puntal multiple and `stats` shows only single points, whose WKB size is
+    /// known, it applies to their bytes only. Geometries that `stats` does not assign to a
+    /// class, and WKB bytes without any counts, get the largest coefficients.
     pub(crate) fn estimate(&self, stats: &GeoStatistics) -> usize {
-        let count =
-            |count: Option<i64>| usize::try_from(count.unwrap_or(0).max(0)).unwrap_or(usize::MAX);
-        let puntal = count(stats.puntal_count());
-        let lineal = count(stats.lineal_count());
+        if let Some(estimate) = self.estimate_by_class(stats) {
+            return estimate;
+        }
+        let puntal = to_usize(stats.puntal_count());
+        let lineal = to_usize(stats.lineal_count());
         let polygonal =
-            count(stats.polygonal_count()).saturating_add(count(stats.collection_count()));
+            to_usize(stats.polygonal_count()).saturating_add(to_usize(stats.collection_count()));
         let classified = puntal.saturating_add(lineal).saturating_add(polygonal);
-        let unclassified = count(stats.total_geometries()).saturating_sub(classified);
+        let unclassified = to_usize(stats.total_geometries()).saturating_sub(classified);
 
         let others = [
             (lineal, self.lineal),
@@ -83,8 +90,63 @@ impl PreparedSizeModel {
             .filter(|(count, _)| *count > 0)
             .map(|(_, size)| *size)
             .max_by_key(|size| size.wkb_percent);
-        let wkb_bytes = count(stats.total_size_bytes());
+        let wkb_bytes = to_usize(stats.total_size_bytes());
         fixed_bytes.saturating_add(self.estimate_of_wkb(stats, puntal, others, wkb_bytes))
+    }
+
+    /// The estimate from the number of geometries of each class, the number of empty ones and
+    /// the WKB size of the others. `None` if `stats` lacks them or they do not describe all
+    /// the geometries, as in statistics built without them: if a geometry has no class, if a
+    /// class has geometries that are not empty but no WKB size or the reverse, or if the WKB
+    /// sizes exceed the total.
+    fn estimate_by_class(&self, stats: &GeoStatistics) -> Option<usize> {
+        let classes = [
+            (
+                stats.puntal_count()?,
+                stats.empty_puntal_count()?,
+                stats.non_empty_puntal_size_bytes()?,
+                self.puntal,
+            ),
+            (
+                stats.lineal_count()?,
+                stats.empty_lineal_count()?,
+                stats.non_empty_lineal_size_bytes()?,
+                self.lineal,
+            ),
+            (
+                stats.polygonal_count()?,
+                stats.empty_polygonal_count()?,
+                stats.non_empty_polygonal_size_bytes()?,
+                self.polygonal,
+            ),
+            (
+                stats.collection_count()?,
+                stats.empty_collection_count()?,
+                stats.non_empty_collection_size_bytes()?,
+                self.polygonal,
+            ),
+        ];
+        let mut count = 0i64;
+        let mut wkb_bytes = 0i64;
+        let mut estimate = 0usize;
+        for (class_count, empty, class_bytes, size) in classes {
+            if empty < 0 || empty > class_count || class_bytes < 0 {
+                return None;
+            }
+            let non_empty = class_count - empty;
+            if (non_empty > 0) != (class_bytes > 0) {
+                return None;
+            }
+            count = count.checked_add(class_count)?;
+            wkb_bytes = wkb_bytes.checked_add(class_bytes)?;
+            estimate = estimate
+                .saturating_add(to_usize(Some(non_empty)).saturating_mul(size.bytes_per_geometry))
+                .saturating_add(size.of_wkb(to_usize(Some(class_bytes))));
+        }
+        if Some(count) != stats.total_geometries() || Some(wkb_bytes) > stats.total_size_bytes() {
+            return None;
+        }
+        Some(estimate)
     }
 
     /// The part of the estimate proportional to the WKB size, given the number of puntal
@@ -144,6 +206,12 @@ impl PreparedSizeModel {
     }
 }
 
+/// A count or size from statistics as `usize`: 0 if unknown or negative, `usize::MAX` if
+/// larger.
+fn to_usize(value: Option<i64>) -> usize {
+    usize::try_from(value.unwrap_or(0).max(0)).unwrap_or(usize::MAX)
+}
+
 /// The WKB size of `count` puntal geometries if `stats` shows that all of them are single
 /// points: 5 bytes for the byte order and the type, and 8 bytes per coordinate. `None` if
 /// `stats` has no geometry types or has multipoints.
@@ -199,6 +267,80 @@ mod tests {
             set.insert_or_ignore(&GeometryTypeAndDimensions::new(*geometry_type, *dimensions));
         }
         stats.with_geometry_types(Some(set))
+    }
+
+    /// Statistics with the number of empty geometries and the WKB size of the others of each
+    /// class, given as `(count, empty count, WKB size)` for puntal, lineal and polygonal
+    /// geometries and collections. Each empty geometry takes 9 WKB bytes.
+    fn class_stats(classes: [(i64, i64, i64); 4]) -> GeoStatistics {
+        let [puntal, lineal, polygonal, collection] = classes;
+        let empty_bytes = 9 * (puntal.1 + lineal.1 + polygonal.1 + collection.1);
+        stats(
+            puntal.0,
+            lineal.0,
+            polygonal.0,
+            collection.0,
+            puntal.2 + lineal.2 + polygonal.2 + collection.2 + empty_bytes,
+        )
+        .with_non_empty_puntal_size_bytes(puntal.2)
+        .with_non_empty_lineal_size_bytes(lineal.2)
+        .with_non_empty_polygonal_size_bytes(polygonal.2)
+        .with_non_empty_collection_size_bytes(collection.2)
+        .with_empty_puntal_count(puntal.1)
+        .with_empty_lineal_count(lineal.1)
+        .with_empty_polygonal_count(polygonal.1)
+        .with_empty_collection_count(collection.1)
+    }
+
+    // With the WKB size of each class, the multiple of each class applies to its own bytes:
+    // a few multipoints among polygons do not raise the multiple of the polygons to theirs,
+    // the largest in MODEL after the lineal one.
+    #[test]
+    fn estimate_applies_the_coefficients_of_each_class_to_its_own_bytes() {
+        let stats = class_stats([(2, 0, 100), (0, 0, 0), (10, 0, 1_000), (0, 0, 0)]);
+        assert_eq!(MODEL.estimate(&stats), 2 * 100 + 200 + 10 * 300 + 1_500);
+        let stats = class_stats([(2, 0, 100), (5, 0, 500), (10, 0, 1_000), (4, 0, 400)]);
+        assert_eq!(
+            MODEL.estimate(&stats),
+            2 * 100 + 200 + 5 * 200 + 1_500 + 14 * 300 + 2_100
+        );
+    }
+
+    // Empty geometries, which a spatial index never returns for a refiner to prepare, take
+    // nothing, as NULLs do not.
+    #[test]
+    fn estimate_takes_nothing_for_empty_geometries() {
+        let stats = class_stats([(0, 0, 0), (0, 0, 0), (10, 6, 1_000), (0, 0, 0)]);
+        assert_eq!(MODEL.estimate(&stats), 4 * 300 + 1_500);
+        let stats = class_stats([(3, 3, 0), (2, 2, 0), (10, 10, 0), (1, 1, 0)]);
+        assert_eq!(MODEL.estimate(&stats), 0);
+    }
+
+    // Counts and sizes per class that do not describe all the geometries, as in statistics
+    // built without them, are not used.
+    #[test]
+    fn estimate_ignores_classes_that_do_not_describe_all_the_geometries() {
+        let polygons = class_stats([(0, 0, 0), (0, 0, 0), (10, 6, 1_000), (0, 0, 0)]);
+        // Geometries without a class
+        let more_geometries = polygons.clone().with_total_geometries(20);
+        assert_eq!(MODEL.estimate(&more_geometries), 20 * 300 + 1_054 * 3);
+        // More WKB bytes in the classes than in total
+        let fewer_bytes = polygons.with_total_size_bytes(500);
+        assert_eq!(MODEL.estimate(&fewer_bytes), 10 * 300 + 750);
+        // Geometries that are not empty without WKB bytes, and the reverse
+        assert_eq!(MODEL.estimate(&stats(0, 0, 10, 0, 1_000)), 10 * 300 + 1_500);
+        let bytes_of_empty = class_stats([(0, 0, 0), (0, 0, 0), (10, 10, 1_000), (0, 0, 0)]);
+        assert_eq!(MODEL.estimate(&bytes_of_empty), 10 * 300 + 1_635);
+        // Negative counts
+        let negative = class_stats([(-5, 0, 0), (0, 0, 0), (15, 0, 1_000), (0, 0, 0)]);
+        assert_eq!(MODEL.estimate(&negative), 15 * 300 + 1_500);
+        // Statistics without some of them
+        let unspecified = GeoStatistics::unspecified()
+            .with_total_geometries(10)
+            .with_polygonal_count(10)
+            .with_total_size_bytes(1_000)
+            .with_non_empty_polygonal_size_bytes(1_000);
+        assert_eq!(MODEL.estimate(&unspecified), 10 * 300 + 1_500);
     }
 
     #[test]

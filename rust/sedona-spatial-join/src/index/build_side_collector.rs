@@ -951,6 +951,129 @@ mod tests {
         Ok(())
     }
 
+    /// WKB of a line from (`x` 0) of `points` points.
+    fn line_wkb(x: f64, points: usize) -> Vec<u8> {
+        let coords: Vec<String> = (0..points)
+            .map(|i| format!("{} {}", x + i as f64 / points as f64, i % 2))
+            .collect();
+        make_wkb(&format!("LINESTRING ({})", coords.join(", ")))
+    }
+
+    /// Collects a build partition of `wkbs` with GEOS for `relation_type`, and returns the
+    /// statistics of its geometries and the memory estimated for those the refiner prepares.
+    async fn collect_geos(
+        relation_type: SpatialRelationType,
+        wkbs: Vec<Option<Vec<u8>>>,
+    ) -> Result<(GeoStatistics, usize)> {
+        let collector = build_collector_with(relation_type, geos_options());
+        let (reservation, _pool) = memory_reservation(100 * 1024 * 1024);
+        let sampler = BoundingBoxSampler::try_new(1, 4, 1.0, 7)?;
+        let ids: Vec<i32> = (0..wkbs.len() as i32).collect();
+        let stream = build_stream(vec![sample_batch(&ids, wkbs)?]);
+        let metrics = CollectBuildSideMetrics::new(0, &ExecutionPlanMetricsSet::new());
+        let partition = collector
+            .collect(stream, reservation, sampler, metrics)
+            .await?;
+        Ok((
+            partition.geo_statistics,
+            partition.estimated_prepared_build_memory_usage,
+        ))
+    }
+
+    // A build partition counts the empty geometries of each class and sums the WKB size of the
+    // others, and does not count NULLs.
+    #[tokio::test]
+    async fn collect_counts_the_size_and_the_empty_geometries_of_each_class() -> Result<()> {
+        let wkbs = vec![
+            Some(polygon_wkb(0.0, 129)),
+            Some(make_wkb("POLYGON EMPTY")),
+            None,
+            Some(make_wkb("MULTIPOINT ((0 0), (1 1))")),
+            Some(make_wkb("POINT EMPTY")),
+            Some(line_wkb(0.0, 65)),
+            Some(make_wkb("GEOMETRYCOLLECTION EMPTY")),
+        ];
+        let size = |k: usize| wkbs[k].as_ref().map_or(0, |wkb| wkb.len() as i64);
+        let expected = [
+            (Some(size(3)), Some(1)),
+            (Some(size(5)), Some(0)),
+            (Some(size(0)), Some(1)),
+            (Some(0), Some(1)),
+        ];
+        let total_size = (0..wkbs.len()).map(size).sum::<i64>();
+
+        let (stats, _) = collect_geos(SpatialRelationType::Intersects, wkbs).await?;
+        assert_eq!(
+            [
+                (
+                    stats.non_empty_puntal_size_bytes(),
+                    stats.empty_puntal_count()
+                ),
+                (
+                    stats.non_empty_lineal_size_bytes(),
+                    stats.empty_lineal_count()
+                ),
+                (
+                    stats.non_empty_polygonal_size_bytes(),
+                    stats.empty_polygonal_count()
+                ),
+                (
+                    stats.non_empty_collection_size_bytes(),
+                    stats.empty_collection_count()
+                ),
+            ],
+            expected
+        );
+        assert_eq!(stats.total_size_bytes(), Some(total_size));
+        assert_eq!(stats.total_geometries(), Some(6));
+        Ok(())
+    }
+
+    // The memory of the build geometries that GEOS prepares is estimated class by class: two
+    // multipoints among lines of 65 points add less than one more line, instead of raising
+    // the multiple of the lines' WKB size to theirs, and empty polygons or points among
+    // polygons of 129 points add nothing, as NULLs do not.
+    #[tokio::test]
+    async fn collect_estimates_prepared_build_memory_of_each_class() -> Result<()> {
+        let lines = |count: usize| -> Vec<Option<Vec<u8>>> {
+            (0..count)
+                .map(|i| Some(line_wkb(4.0 * i as f64, 65)))
+                .collect()
+        };
+        async fn estimate(
+            relation_type: SpatialRelationType,
+            wkbs: Vec<Option<Vec<u8>>>,
+        ) -> Result<usize> {
+            let (_, prepared) = collect_geos(relation_type, wkbs).await?;
+            assert!(prepared > 0);
+            Ok(prepared)
+        }
+        let intersects = SpatialRelationType::Intersects;
+        let multipoint = Some(make_wkb("MULTIPOINT ((0 0), (0.5 0))"));
+        let twenty_lines = estimate(intersects, lines(20)).await?;
+        let one_more_line = estimate(intersects, lines(21)).await? - twenty_lines;
+        let with_multipoints = [lines(20), vec![multipoint.clone(), multipoint]].concat();
+        let two_multipoints = estimate(intersects, with_multipoints).await? - twenty_lines;
+        assert!(two_multipoints < one_more_line);
+
+        let polygons = |count: usize| -> Vec<Option<Vec<u8>>> {
+            (0..count)
+                .map(|i| Some(polygon_wkb(3.0 * i as f64, 129)))
+                .collect()
+        };
+        let contains = SpatialRelationType::Contains;
+        let twenty_polygons = estimate(contains, polygons(20)).await?;
+        let one_more_polygon = estimate(contains, polygons(21)).await? - twenty_polygons;
+        assert!(one_more_polygon > 0);
+        let with_nulls = [polygons(20), vec![None; 20]].concat();
+        assert_eq!(estimate(contains, with_nulls).await?, twenty_polygons);
+        for empty in ["POLYGON EMPTY", "POINT EMPTY", "MULTIPOINT EMPTY"] {
+            let with_empties = [polygons(20), vec![Some(make_wkb(empty)); 20]].concat();
+            assert_eq!(estimate(contains, with_empties).await?, twenty_polygons);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn collect_handles_empty_stream() -> Result<()> {
         let collector = build_collector();
