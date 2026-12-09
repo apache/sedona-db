@@ -463,6 +463,34 @@ mod test {
         test_predicate::<Covers>(bent, straight, false);
         test_predicate::<Equals>(bent, straight, false);
 
+        // b ends just off a segment of a, after a vertex of a that is on b
+        let a = "LINESTRING (-200000001 -199999999, 100000000 99999999, 200000000 199999999)";
+        test_predicate::<Covers>(
+            a,
+            "LINESTRING (200000000 199999999, 99999999 99999998)",
+            false,
+        );
+        test_predicate::<Covers>(
+            a,
+            "LINESTRING (99999999 99999998, 200000000 199999999)",
+            false,
+        );
+
+        // a and b are single segments that are nearly, but not exactly, collinear
+        for (lhs, rhs) in [
+            (
+                "LINESTRING (0 0, 300000004 300000002)",
+                "LINESTRING (0 0, 300000001 299999999)",
+            ),
+            (
+                "LINESTRING (0 0, 0 0, 300000004 300000002)",
+                "LINESTRING (0 0, 0 0, 300000001 299999999)",
+            ),
+        ] {
+            test_predicate::<Covers>(lhs, rhs, false);
+            test_predicate::<Covers>(rhs, lhs, false);
+        }
+
         // b retraces a, is a reversed a, spans several segments of a, starts
         // a closed a at another vertex, or follows a self-crossing a
         test_predicate::<Covers>(
