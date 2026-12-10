@@ -1460,7 +1460,7 @@ mod tests {
             .unwrap();
         array.store_metadata().unwrap();
         array
-            .store_array_subset(&array.subset_all(), &(1u8..=15).collect::<Vec<_>>())
+            .store_array_subset(&array.subset_all(), (1u8..=15).collect::<Vec<_>>())
             .unwrap();
 
         let store_uri = format!("file://{}", tmp.path().display());
