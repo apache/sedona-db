@@ -1983,7 +1983,9 @@ after registering the extension:</p>
             <p>Supported options include
 - <code>arrays</code> (<code>list[str]</code>) — explicit subset of group arrays to read,
   in band order: band <code>i</code> of every row is <code>arrays[i]</code>. Without it,
-  discovered arrays are read as bands sorted by path.</p>
+  discovered arrays are read as bands sorted by path.
+- <code>tile</code> (<code>bool</code>) — emit one raster row per Zarr inner chunk. The
+  default (<code>False</code>) emits one raster row for the full group.</p>
           </div>
         </li>
     </ul>
