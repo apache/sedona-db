@@ -58,7 +58,10 @@ CHILD_PROCESS_TIMEOUT_SECONDS = 15
     ],
 )
 def test_pyogrio_single_object_option(extension, options, expected):
-    assert PyogrioFormatSpec(extension).with_options(options).list_single_object is expected
+    assert (
+        PyogrioFormatSpec(extension).with_options(options).list_single_object
+        is expected
+    )
 
 
 def test_pyogrio_single_object_option_rejects_invalid_value():
