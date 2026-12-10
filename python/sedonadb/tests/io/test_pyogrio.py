@@ -40,6 +40,32 @@ from sedonadb.datasource import PyogrioFormatSpec
 CHILD_PROCESS_TIMEOUT_SECONDS = 15
 
 
+@pytest.mark.parametrize(
+    ("extension", "options", "expected"),
+    [
+        ("gdb", {}, True),
+        ("gdb", {"list_single_object": None}, True),
+        ("gdb", {"list_single_object": False}, False),
+        ("fgb", {"list_single_object": True}, True),
+        ("fgb", {"list_single_object": "false"}, False),
+        ("", {"driver": "OpenFileGDB"}, True),
+        ("", {"driver": "FileGDB"}, True),
+        ("", {"driver": "TIGER"}, True),
+        ("", {"driver": "AVCBIN"}, True),
+        ("", {"driver": "TileDB"}, True),
+        ("", {"driver": "ESRI Shapefile"}, False),
+        ("", {"driver": "TIGER", "list_single_object": False}, False),
+    ],
+)
+def test_pyogrio_single_object_option(extension, options, expected):
+    assert PyogrioFormatSpec(extension).with_options(options).list_single_object is expected
+
+
+def test_pyogrio_single_object_option_rejects_invalid_value():
+    with pytest.raises(ValueError, match="list_single_object must be"):
+        PyogrioFormatSpec().with_options({"list_single_object": "yes"})
+
+
 def test_read_ogr_subset_with_renamed_geometry(con, tmp_path):
     # Column pruning narrows the scan first; a rename of the geometry column
     # is then pushed down on top, whose column indices refer to the narrowed
@@ -223,8 +249,15 @@ def test_read_file_geodatabase(con, tmp_path):
     # The .gdb directory must reach OGR as a single dataset, rather than
     # listing its internal files as independent spatial files.
     for result in (
-        con.read_pyogrio(path, options={"layer": "points", "driver": "OpenFileGDB"}),
-        con.read(path, options={"layer": "points"}),
+        con.read_pyogrio(
+            path,
+            options={
+                "layer": "points",
+                "driver": "OpenFileGDB",
+                "list_single_object": None,
+            },
+        ),
+        con.read(path, options={"layer": "points", "list_single_object": True}),
         con.sql(f"SELECT * FROM '{path.as_uri()}'"),
     ):
         actual = result.to_pandas().sort_values("name").reset_index(drop=True)
@@ -237,6 +270,20 @@ def test_read_file_geodatabase(con, tmp_path):
         [path, other_path], extension="gdb", options={"layer": "points"}
     ).to_pandas()
     assert sorted(combined["name"]) == ["first", "first", "second", "second"]
+
+
+def test_read_shapefile_directory_as_one_dataset(con, tmp_path):
+    gdf = geopandas.GeoDataFrame(
+        {"name": ["road"]},
+        geometry=geopandas.points_from_xy([0], [1]),
+        crs="EPSG:4326",
+    )
+    gdf.to_file(tmp_path / "roads.shp")
+
+    result = con.read_pyogrio(
+        tmp_path, options={"layer": "roads", "list_single_object": True}
+    ).to_pandas()
+    assert result["name"].tolist() == ["road"]
 
 
 def test_read_ogr_file_not_found(con):

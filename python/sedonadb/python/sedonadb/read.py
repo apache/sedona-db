@@ -369,7 +369,10 @@ class Read:
                 ``path_suffix`` can append a subpath to the resolved
                 GDAL source (e.g., ``{"path_suffix": "data.gdb"}`` for
                 a GDB stored inside a .zip file). For multiple File Geodatabase
-                paths, set ``extension="gdb"``.
+                paths, set ``extension="gdb"``. ``list_single_object`` can be
+                ``True`` or ``False`` to override directory listing; ``None``
+                derives from the extension or ``driver`` value. ``driver`` is a
+                routing hint; pyogrio auto-detects the actual GDAL driver.
             extension: An optional file extension (e.g., `"fgb"`) used when
                 `table_paths` specifies one or more directories or a glob
                 that does not enforce a file extension.
