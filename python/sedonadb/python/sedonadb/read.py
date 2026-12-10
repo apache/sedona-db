@@ -353,7 +353,8 @@ class Read:
         of available vector drivers.
 
         Like `read_parquet()`, globs and directories can be specified in addition to
-        individual file paths. Paths ending in `.zip` are automatically prepended with
+        individual file paths. A path ending in `.gdb` is opened as one File Geodatabase.
+        Paths ending in `.zip` are automatically prepended with
         `/vsizip/` (i.e., are automatically unzipped by GDAL). HTTP(s) URLs are
         supported via `/vsicurl/`.
 
@@ -367,7 +368,8 @@ class Read:
                 as GDAL driver-specific dataset open options. Additionally,
                 ``path_suffix`` can append a subpath to the resolved
                 GDAL source (e.g., ``{"path_suffix": "data.gdb"}`` for
-                a GDB stored inside a .zip file).
+                a GDB stored inside a .zip file). For multiple File Geodatabase
+                paths, set ``extension="gdb"``.
             extension: An optional file extension (e.g., `"fgb"`) used when
                 `table_paths` specifies one or more directories or a glob
                 that does not enforce a file extension.
@@ -401,6 +403,12 @@ class Read:
 
         """
         from sedonadb.datasource import PyogrioFormatSpec
+
+        # The default pyogrio spec has no extension so it can read arbitrary
+        # file formats. Select the directory-shaped GDB spec for a direct path.
+        if not extension and isinstance(table_paths, (str, Path)):
+            if str(table_paths).rstrip("/").lower().endswith(".gdb"):
+                extension = "gdb"
 
         return self(
             table_paths,

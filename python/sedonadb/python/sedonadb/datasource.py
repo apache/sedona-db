@@ -151,6 +151,11 @@ class PyogrioFormatSpec(ExternalFormatSpec):
         return self._extension
 
     @property
+    def list_single_object(self) -> bool:
+        # A File Geodatabase is a directory that OGR opens as one dataset.
+        return self.extension.lower() == "gdb"
+
+    @property
     def supports_concurrent_file_reads(self) -> bool:
         # Concurrent GDAL Arrow streams opened through pyogrio can abort the
         # process. Keep each stream exclusive until its native reader is closed.
