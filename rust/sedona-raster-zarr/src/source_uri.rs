@@ -15,31 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Zarr URI helpers — store resolution and OutDb array/chunk anchors.
+//! Zarr URI helpers — store resolution and the band's Zarr reference.
 //!
-//! Two URI shapes flow through the loader:
+//! Two things flow through the loader:
 //!
-//! 1. **Group URI** (the loader entry-point argument). Identifies a Zarr
-//!    group on a backend. Supported schemes: `file://`, bare local path,
-//!    `s3://`, `http://`, `https://` (the `object_store` `aws`/`http`
-//!    features). Other schemes (e.g. `gs://`, `az://`) error as
-//!    unsupported until their backends are wired in.
-//! 2. **Array anchor URI** (written into a band's `outdb_uri`). Addresses
-//!    either a whole array or one chunk within it:
-//!    `<store-uri>#array=<array-path>[&chunk=<i0>,<i1>,...]`. The `array`
-//!    parameter carries a literal path. The `array_encoded` parameter carries
-//!    a form-encoded path when the writer needs to escape characters. The store URI
-//!    is the original group URI verbatim (whatever scheme that uses);
-//!    array path and chunk indices both live in the fragment so the
-//!    store URI is unambiguous even when both contain `/` (e.g.
-//!    `s3://bucket/foo.zarr/2024` + `subgroup/B01`). For an array stored
-//!    with the `sharding_indexed` codec the indices are on the
-//!    inner-chunk grid, not the shard grid.
+//! 1. **Group URI** (the loader entry-point argument, and a band's
+//!    `chunk.uri`). Identifies a Zarr group on a backend. Supported schemes:
+//!    `file://`, bare local path, `s3://`, `http://`, `https://` (the
+//!    `object_store` `aws`/`http` features). Other schemes (e.g. `gs://`,
+//!    `az://`) error as unsupported until their backends are wired in.
+//! 2. **`sedona.zarr` codec** (a band's `codecs`). Its configuration names
+//!    the array (`array`, a path within the group) and, for a band that is
+//!    one chunk, the chunk's grid indices (`chunk`). For an array stored
+//!    with the `sharding_indexed` codec the indices are on the inner-chunk
+//!    grid, not the shard grid.
 //!
-//!    The "this is a zarr anchor" signal lives in the band's
-//!    `outdb_format = "zarr"` field, not in a URI scheme prefix — matches
-//!    the GDAL OutDb convention and lets the format-keyed dispatcher
-//!    route without parsing URI schemes.
+//! [`ZarrAnchor`] is the two read back together.
 
 use std::sync::Arc;
 
@@ -47,12 +38,15 @@ use arrow_schema::ArrowError;
 use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
 use object_store::prefix::PrefixStore;
+use sedona_raster::chunk::{Codec, ZARR_CODEC};
+use serde_json::{Map, Value};
 use url::Url;
 use zarrs::storage::AsyncReadableListableStorage;
 use zarrs_object_store::AsyncObjectStore;
 
-/// Parts of a whole-array or chunk-anchor URI. The async raster byte loader parses
-/// `outdb_uri` values back into this struct.
+/// What a Zarr band reads: its store (the band's `chunk.uri`), its array,
+/// and, for a band that is one chunk, the chunk's grid indices (from the
+/// band's `sedona.zarr` codec).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZarrAnchor {
     pub store_uri: String,
@@ -60,86 +54,87 @@ pub struct ZarrAnchor {
     pub chunk_indices: Option<Vec<u64>>,
 }
 
-/// Build a whole-array anchor URI from its parts.
-pub fn build_array_anchor(store_uri: &str, array_path: &str) -> String {
-    let array = array_path.trim_start_matches('/');
-    let encoded: String = url::form_urlencoded::byte_serialize(array.as_bytes()).collect();
-    if encoded == array {
-        format!("{store_uri}#array={array}")
-    } else {
-        format!("{store_uri}#array_encoded={encoded}")
-    }
-}
-
-/// Build a chunk anchor URI from its parts.
-///
-/// Appends `&chunk=<i0>,<i1>,...` to the whole-array anchor.
-pub fn build_chunk_anchor(store_uri: &str, array_path: &str, chunk_indices: &[u64]) -> String {
-    let indices = chunk_indices
-        .iter()
-        .map(|i| i.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "{}&chunk={indices}",
-        build_array_anchor(store_uri, array_path)
-    )
-}
-
-/// Parse a whole-array or chunk-anchor URI back into its parts.
-///
-/// Requires an array path and a nonempty list of indices when `chunk=` is present.
-pub fn parse_zarr_anchor(uri: &str) -> Result<ZarrAnchor, ArrowError> {
-    let (store_uri, fragment) = uri.split_once('#').ok_or_else(|| {
-        ArrowError::InvalidArgumentError(format!("Zarr anchor URI missing fragment: {uri}"))
-    })?;
-
-    let mut array_path: Option<String> = None;
-    let mut chunk_str: Option<&str> = None;
-    for pair in fragment.split('&') {
-        if let Some(path) = pair.strip_prefix("array=") {
-            array_path = Some(path.to_owned());
-        } else if pair.starts_with("array_encoded=") {
-            array_path = url::form_urlencoded::parse(pair.as_bytes())
-                .next()
-                .map(|(_, value)| value.into_owned());
-        } else if let Some(v) = pair.strip_prefix("chunk=") {
-            chunk_str = Some(v);
+impl ZarrAnchor {
+    /// The anchor for a whole array.
+    pub fn array(store_uri: &str, array_path: &str) -> Self {
+        Self {
+            store_uri: store_uri.to_string(),
+            array_path: array_path.trim_start_matches('/').to_string(),
+            chunk_indices: None,
         }
-        // Unknown fragment params are ignored — forward-compatible for
-        // future per-anchor extensions (e.g. version pins).
     }
 
-    let array_path = array_path.ok_or_else(|| {
-        ArrowError::InvalidArgumentError(format!(
-            "Zarr anchor URI fragment missing `array=` or `array_encoded=` parameter: {uri}"
-        ))
-    })?;
-    let chunk_indices = chunk_str
-        .map(|indices_str| {
-            if indices_str.is_empty() {
-                return Err(ArrowError::InvalidArgumentError(format!(
-                    "chunk anchor URI has empty index list: {uri}"
+    /// The anchor for one chunk of an array.
+    pub fn chunk(store_uri: &str, array_path: &str, chunk_indices: &[u64]) -> Self {
+        Self {
+            chunk_indices: Some(chunk_indices.to_vec()),
+            ..Self::array(store_uri, array_path)
+        }
+    }
+
+    /// The band's `sedona.zarr` codec.
+    pub fn codec(&self) -> Codec {
+        let mut configuration = Map::new();
+        configuration.insert("array".to_string(), Value::from(self.array_path.as_str()));
+        if let Some(indices) = &self.chunk_indices {
+            configuration.insert("chunk".to_string(), Value::from(indices.clone()));
+        }
+        Codec::new(ZARR_CODEC, configuration)
+    }
+
+    /// The band's `codecs` JSON: a list holding only [`Self::codec`].
+    pub fn codecs_json(&self) -> String {
+        self.codec().to_list_json()
+    }
+
+    /// Read an anchor back from a band's `chunk.uri` and `sedona.zarr`
+    /// codec. Requires an `array` and, when `chunk` is present, a nonempty
+    /// list of non-negative integer indices.
+    pub fn from_codec(store_uri: &str, codec: &Codec) -> Result<Self, ArrowError> {
+        let invalid = |msg: String| ArrowError::InvalidArgumentError(msg);
+        if codec.name != ZARR_CODEC {
+            return Err(invalid(format!(
+                "codec '{}' is not a Zarr codec (expected '{ZARR_CODEC}')",
+                codec.name
+            )));
+        }
+        let array_path = codec
+            .config_str("array")
+            .map_err(|e| invalid(e.to_string()))?
+            .ok_or_else(|| {
+                invalid(format!(
+                    "'{ZARR_CODEC}' codec for {store_uri} has no `array` configuration"
+                ))
+            })?
+            .to_string();
+        let chunk_indices = match codec.configuration.get("chunk") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(indices)) if !indices.is_empty() => Some(
+                indices
+                    .iter()
+                    .map(|index| {
+                        index.as_u64().ok_or_else(|| {
+                            invalid(format!(
+                                "chunk index `{index}` is not a non-negative integer in \
+                                 '{ZARR_CODEC}' codec for {store_uri}"
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Some(other) => {
+                return Err(invalid(format!(
+                    "'{ZARR_CODEC}' codec `chunk` must be a nonempty list of indices, \
+                     got {other} for {store_uri}"
                 )));
             }
-            indices_str
-                .split(',')
-                .map(|s| {
-                    s.parse::<u64>().map_err(|_| {
-                        ArrowError::InvalidArgumentError(format!(
-                            "chunk index `{s}` is not a non-negative integer in {uri}"
-                        ))
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()
+        };
+        Ok(Self {
+            store_uri: store_uri.to_string(),
+            array_path,
+            chunk_indices,
         })
-        .transpose()?;
-
-    Ok(ZarrAnchor {
-        store_uri: store_uri.to_string(),
-        array_path,
-        chunk_indices,
-    })
+    }
 }
 
 /// Resolve a group URI into an async zarrs storage handle rooted at
@@ -263,58 +258,74 @@ pub fn open_storage_from_uri(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sedona_raster::chunk::parse_single_codec;
 
     #[test]
-    fn build_anchor_basic() {
-        let uri = build_chunk_anchor("file:///tmp/datacube.zarr", "temperature", &[47, 2, 3]);
+    fn chunk_anchor_codec_round_trips() {
+        let anchor = ZarrAnchor::chunk("file:///tmp/datacube.zarr", "/temperature", &[47, 2, 3]);
+        assert_eq!(anchor.array_path, "temperature");
         assert_eq!(
-            uri,
-            "file:///tmp/datacube.zarr#array=temperature&chunk=47,2,3"
+            anchor.codecs_json(),
+            r#"[{"configuration":{"array":"temperature","chunk":[47,2,3]},"name":"sedona.zarr"}]"#
+        );
+        let codec = parse_single_codec(&anchor.codecs_json()).unwrap();
+        assert_eq!(
+            ZarrAnchor::from_codec("file:///tmp/datacube.zarr", &codec).unwrap(),
+            anchor
         );
     }
 
     #[test]
-    fn build_full_array_anchor() {
+    fn array_anchor_codec_round_trips() {
+        let anchor = ZarrAnchor::array("s3://bucket/foo.zarr/2024", "subgroup/B01");
         assert_eq!(
-            build_array_anchor("file:///tmp/datacube.zarr", "/temperature"),
-            "file:///tmp/datacube.zarr#array=temperature"
+            anchor.codecs_json(),
+            r#"[{"configuration":{"array":"subgroup/B01"},"name":"sedona.zarr"}]"#
+        );
+        let codec = parse_single_codec(&anchor.codecs_json()).unwrap();
+        assert_eq!(
+            ZarrAnchor::from_codec("s3://bucket/foo.zarr/2024", &codec).unwrap(),
+            anchor
         );
     }
 
     #[test]
-    fn build_anchor_strips_leading_slash_on_array_path() {
-        let uri = build_chunk_anchor("file:///tmp/foo.zarr", "/array", &[0]);
-        assert_eq!(uri, "file:///tmp/foo.zarr#array=array&chunk=0");
-    }
-
-    #[test]
-    fn build_anchor_with_nested_array_path() {
-        let uri = build_chunk_anchor("s3://bucket/foo.zarr/2024", "subgroup/B01", &[1, 5]);
-        assert_eq!(
-            uri,
-            "s3://bucket/foo.zarr/2024#array_encoded=subgroup%2FB01&chunk=1,5"
-        );
-    }
-
-    #[test]
-    fn array_names_with_fragment_delimiters_roundtrip() {
+    fn array_names_with_uri_delimiters_round_trip() {
         for name in ["a&b", "a#b", "a=b", "a+b", "a b", "a%20b", "subgroup/a&b"] {
-            let whole = build_array_anchor("file:///foo.zarr", name);
-            let chunk = build_chunk_anchor("file:///foo.zarr", name, &[0, 1]);
-            assert_eq!(parse_zarr_anchor(&whole).unwrap().array_path, name);
-            assert_eq!(parse_zarr_anchor(&chunk).unwrap().array_path, name);
+            let anchor = ZarrAnchor::chunk("file:///foo.zarr", name, &[0, 1]);
+            let codec = parse_single_codec(&anchor.codecs_json()).unwrap();
             assert_eq!(
-                parse_zarr_anchor(&chunk).unwrap().chunk_indices,
-                Some(vec![0, 1])
+                ZarrAnchor::from_codec("file:///foo.zarr", &codec).unwrap(),
+                anchor
             );
         }
     }
 
     #[test]
-    fn legacy_array_names_are_literal() {
-        for name in ["a+b", "a%20b", "subgroup/B01"] {
-            let uri = format!("file:///foo.zarr#array={name}&chunk=0,0");
-            assert_eq!(parse_zarr_anchor(&uri).unwrap().array_path, name);
+    fn from_codec_rejects_malformed_configuration() {
+        for (codecs, expected) in [
+            (
+                r#"[{"name":"sedona.gdal","configuration":{"band":1}}]"#,
+                "not a Zarr codec",
+            ),
+            (
+                r#"[{"name":"sedona.zarr","configuration":{}}]"#,
+                "no `array`",
+            ),
+            (
+                r#"[{"name":"sedona.zarr","configuration":{"array":"a","chunk":[]}}]"#,
+                "nonempty list",
+            ),
+            (
+                r#"[{"name":"sedona.zarr","configuration":{"array":"a","chunk":[0,-1]}}]"#,
+                "not a non-negative integer",
+            ),
+        ] {
+            let codec = parse_single_codec(codecs).unwrap();
+            let err = ZarrAnchor::from_codec("file:///foo.zarr", &codec)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected), "{codecs}: {err}");
         }
     }
 
@@ -338,87 +349,6 @@ mod tests {
             store_client_key("s3://a/x.zarr").unwrap(),
             store_client_key("s3://b/x.zarr").unwrap()
         );
-    }
-
-    #[test]
-    fn parse_anchor_basic() {
-        let anchor =
-            parse_zarr_anchor("file:///tmp/datacube.zarr#array=temperature&chunk=47,2,3").unwrap();
-        assert_eq!(anchor.store_uri, "file:///tmp/datacube.zarr");
-        assert_eq!(anchor.array_path, "temperature");
-        assert_eq!(anchor.chunk_indices, Some(vec![47, 2, 3]));
-    }
-
-    #[test]
-    fn parse_full_array_anchor() {
-        let anchor = parse_zarr_anchor("file:///tmp/datacube.zarr#array=temperature").unwrap();
-        assert_eq!(anchor.store_uri, "file:///tmp/datacube.zarr");
-        assert_eq!(anchor.array_path, "temperature");
-        assert_eq!(anchor.chunk_indices, None);
-    }
-
-    #[test]
-    fn parse_anchor_with_s3_store_and_nested_array() {
-        let anchor =
-            parse_zarr_anchor("s3://bucket/foo.zarr/2024#array=subgroup/B01&chunk=0,0,0").unwrap();
-        assert_eq!(anchor.store_uri, "s3://bucket/foo.zarr/2024");
-        assert_eq!(anchor.array_path, "subgroup/B01");
-        assert_eq!(anchor.chunk_indices, Some(vec![0, 0, 0]));
-    }
-
-    #[test]
-    fn parse_anchor_rejects_missing_fragment() {
-        let err = parse_zarr_anchor("file:///foo.zarr")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("fragment"), "{err}");
-    }
-
-    #[test]
-    fn parse_anchor_rejects_missing_array_param() {
-        let err = parse_zarr_anchor("file:///foo.zarr#chunk=0")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("array="), "{err}");
-    }
-
-    #[test]
-    fn parse_anchor_rejects_empty_indices() {
-        let err = parse_zarr_anchor("file:///foo.zarr#array=a&chunk=")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("empty"), "{err}");
-    }
-
-    #[test]
-    fn parse_anchor_rejects_non_integer_index() {
-        let err = parse_zarr_anchor("file:///foo.zarr#array=a&chunk=0,abc,2")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("abc"), "{err}");
-    }
-
-    #[test]
-    fn parse_anchor_ignores_unknown_fragment_params() {
-        let anchor = parse_zarr_anchor("file:///foo.zarr#array=t&chunk=0,0&version=v3").unwrap();
-        assert_eq!(anchor.array_path, "t");
-        assert_eq!(anchor.chunk_indices, Some(vec![0, 0]));
-    }
-
-    #[test]
-    fn anchor_roundtrip() {
-        let original = ZarrAnchor {
-            store_uri: "file:///tmp/foo.zarr".into(),
-            array_path: "subgroup/B01".into(),
-            chunk_indices: Some(vec![10, 20, 30]),
-        };
-        let uri = build_chunk_anchor(
-            &original.store_uri,
-            &original.array_path,
-            original.chunk_indices.as_deref().unwrap(),
-        );
-        let parsed = parse_zarr_anchor(&uri).unwrap();
-        assert_eq!(parsed, original);
     }
 
     fn placeholder_store() -> Arc<dyn ObjectStore> {

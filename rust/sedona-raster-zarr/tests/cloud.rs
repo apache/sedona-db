@@ -28,6 +28,7 @@ use arrow_array::cast::AsArray;
 use axum::Router;
 use object_store::ObjectStore;
 use sedona_raster::array::RasterStructArray;
+use sedona_raster::chunk::parse_single_codec;
 use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoadRequest};
 use sedona_raster::traits::RasterRef;
 use sedona_raster_zarr::{
@@ -118,8 +119,10 @@ async fn load_first_band(array: &StructArray) -> Vec<u8> {
     let raster = rasters.get(0).unwrap();
     let band = raster.band(0).unwrap();
     let dim_names = band.dim_names();
+    let codec = parse_single_codec(band.codecs().unwrap()).unwrap();
     let request = RasterLoadRequest {
-        uri: band.outdb_uri().unwrap(),
+        uri: band.chunk().unwrap().uri.unwrap(),
+        codec: &codec,
         dim_names: &dim_names,
         source_shape: band.raw_source_shape(),
         view: band.view(),

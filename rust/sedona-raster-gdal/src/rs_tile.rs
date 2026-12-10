@@ -874,6 +874,7 @@ fn assemble_tile_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sedona_raster::chunk::parse_single_codec;
 
     use datafusion_common::cast::{as_int32_array, as_list_array, as_struct_array};
     use datafusion_expr::ScalarUDF;
@@ -1000,7 +1001,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let source = source_5x3().outdb(&format!("{path}#band=1"), Some("gdal"));
+        let source = source_5x3().outdb_gdal(path, 1);
         let (_, tiles) = explode(
             &source,
             2,
@@ -1024,8 +1025,10 @@ mod tests {
             let band = tile.band(0).unwrap();
             assert!(!band.is_indb());
             let dims = band.dim_names();
+            let codec = parse_single_codec(band.codecs().unwrap()).unwrap();
             let request = RasterLoadRequest {
-                uri: band.outdb_uri().unwrap(),
+                uri: band.chunk().unwrap().uri.unwrap(),
+                codec: &codec,
                 dim_names: &dims,
                 source_shape: band.raw_source_shape(),
                 view: band.view(),
@@ -1041,7 +1044,7 @@ mod tests {
     #[test]
     fn mixed_storage_preserves_both_band_views() {
         let source = source_5x3()
-            .outdb("missing://raster#band=1", Some("test"))
+            .outdb_gdal("missing://raster", 1)
             .band_values(&(1..=15u8).collect::<Vec<_>>());
         let (_, tiles) = explode(
             &source,
@@ -1061,7 +1064,7 @@ mod tests {
         assert_eq!(first.shape(), vec![2, 2]);
         let second = tile.band(1).unwrap();
         assert!(!second.is_indb());
-        assert_eq!(second.outdb_uri(), Some("missing://raster#band=1"));
+        assert_eq!(second.chunk().and_then(|c| c.uri), Some("missing://raster"));
         assert_eq!(second.view().as_slice()[1].start, 2);
     }
 

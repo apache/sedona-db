@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
+use sedona_raster::chunk::{Codec, parse_single_codec};
 use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoadRequest};
 use sedona_raster::view_entries::ViewEntries;
 use sedona_raster_zarr::ZarrLoader;
@@ -72,20 +73,29 @@ fn build_store(dir: &TempDir) -> String {
     format!("file://{}", store_path.display())
 }
 
+/// The `sedona.zarr` codec for chunk `(0, j)` of array `band{a}`, as the
+/// Zarr reader writes it.
+fn chunk_codec(a: usize, j: u64) -> Codec {
+    parse_single_codec(&format!(
+        r#"[{{"configuration":{{"array":"band{a}","chunk":[0,{j}]}},"name":"sedona.zarr"}}]"#
+    ))
+    .unwrap()
+}
+
 fn bench_load(c: &mut Criterion) {
     let tmp = TempDir::new().unwrap();
     let store_uri = build_store(&tmp);
-    // Same anchor format the Zarr reader emits: `{store}#array=..&chunk=..`.
-    let uris: Vec<String> = (0..ARRAYS)
+    let codecs: Vec<Codec> = (0..ARRAYS)
         .flat_map(|a| (0..CHUNKS_PER_ARRAY).map(move |j| (a, j)))
-        .map(|(a, j)| format!("{store_uri}#array=band{a}&chunk=0,{j}"))
+        .map(|(a, j)| chunk_codec(a, j))
         .collect();
     let shape = [CHUNK_SIDE as i64, CHUNK_SIDE as i64];
     let view = ViewEntries::identity_for_shape(&shape);
-    let reqs: Vec<RasterLoadRequest> = uris
+    let reqs: Vec<RasterLoadRequest> = codecs
         .iter()
-        .map(|uri| RasterLoadRequest {
-            uri,
+        .map(|codec| RasterLoadRequest {
+            uri: &store_uri,
+            codec,
             dim_names: &["y", "x"],
             source_shape: &shape,
             view: &view,

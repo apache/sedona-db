@@ -37,7 +37,7 @@ store/array/chunk dedupe), byte-bounded batch slicing, and any cross-call
 caching. Seeded, so a failure reproduces.
 """
 
-import re
+import json
 import sys
 
 import numpy as np
@@ -84,7 +84,17 @@ ZARR_BASE = 2000
 INDB_BASE = 3000
 
 ZARR_CHUNK = (2, 3)
-ZARR_ANCHOR = re.compile(r"#array=a(\d+)&chunk=(\d+),(\d+)$")
+
+
+def zarr_anchor(band):
+    """`(array index, chunk row, chunk column)` from a band's `sedona.zarr`
+    codec (arrays are named `a<index>`)."""
+    (codec,) = json.loads(band.codecs)
+    assert codec["name"] == "sedona.zarr", band.codecs
+    config = codec["configuration"]
+    assert config["array"].startswith("a"), band.codecs
+    ci, cj = config["chunk"]
+    return int(config["array"][1:]), ci, cj
 
 
 def expected_pixels(source, band, dtype, y0, x0, height, width):
@@ -250,11 +260,10 @@ def build_rows(tmp_path, rng):
         ).to_arrow_table()
         for i in range(tab.num_rows):
             raster = Raster(tab["raster"], i)
-            anchors = [ZARR_ANCHOR.search(band.outdb_uri) for band in raster.bands]
-            assert all(anchors), [band.outdb_uri for band in raster.bands]
-            order = [int(m.group(1)) for m in anchors]
+            anchors = [zarr_anchor(band) for band in raster.bands]
+            order = [a for a, _, _ in anchors]
             assert set(order) == chosen and len(order) == len(chosen), (order, chosen)
-            ci, cj = int(anchors[0].group(2)), int(anchors[0].group(3))
+            _, ci, cj = anchors[0]
             keys.append("zarr:" + ",".join(str(v) for v in [g, ci, cj, *order]))
         raster_chunks.append(tab["raster"].combine_chunks())
 
@@ -384,26 +393,21 @@ def test_fuzz_ensure_loaded_mixed_zarr_geotiff_indb(tmp_path, seed):
             assert actual.dtype == expected.dtype, (key, b)
             assert actual.shape == (height, width), (key, b)
             np.testing.assert_array_equal(actual, expected, err_msg=f"{key} band {b}")
-            # Provenance survives the load: OutDb bands keep the URI they
-            # were loaded from; InDb bands never had one.
+            # Provenance survives the load: OutDb bands keep the chunk and
+            # codecs they were loaded from; InDb bands never had them.
             kind, ids = parse_key(key)
             if kind == "zarr":
-                m = ZARR_ANCHOR.search(band.outdb_uri)
-                assert m and int(m.group(1)) == bands[b][1], (
-                    key,
-                    b,
-                    band.outdb_uri,
-                )
-                assert (int(m.group(2)), int(m.group(3))) == (ids[1], ids[2]), key
+                array, ci, cj = zarr_anchor(band)
+                assert array == bands[b][1], (key, b, band.codecs)
+                assert (ci, cj) == (ids[1], ids[2]), key
             elif kind == "tif":
-                # The GDAL loader's anchor names the file and the 1-based band.
-                assert band.outdb_uri.endswith(f"tif_{ids[0]}.tif#band={b + 1}"), (
-                    key,
-                    b,
-                    band.outdb_uri,
-                )
+                # The chunk names the file and the GDAL codec the 1-based band.
+                assert band.chunk["uri"].endswith(f"tif_{ids[0]}.tif"), (key, b)
+                assert json.loads(band.codecs) == [
+                    {"configuration": {"band": b + 1}, "name": "sedona.gdal"}
+                ], (key, b, band.codecs)
             else:
-                assert band.outdb_uri is None, (key, band.outdb_uri)
+                assert band.chunk is None, (key, band.chunk)
 
         first = expected_band(key, 0)[py, px]
         last = expected_band(key, len(bands) - 1)[py, px]

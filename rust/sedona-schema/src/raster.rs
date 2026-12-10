@@ -77,12 +77,18 @@ impl RasterSchema {
 
     /// Individual band schema — flattened N-D band with dimension metadata.
     ///
-    /// Out-of-band ("outdb") bands carry two orthogonal identifiers:
-    /// - `outdb_uri` is the *location* (what scheme/registry to dispatch to,
-    ///   e.g. `s3://bucket/file.tif`, `file:///…`, `mem://…`).
-    /// - `outdb_format` is the *format* (how to interpret the bytes, e.g.
-    ///   `"geotiff"`, `"zarr"`). Null format means in-memory — the band's
-    ///   `data` buffer is authoritative.
+    /// A band whose bytes live outside the row ("out-db") points at them with
+    /// three fields:
+    /// - `codecs` is a Zarr v3 codec list as JSON, applied to the chunk's
+    ///   bytes to produce the band's buffer (e.g.
+    ///   `[{"name":"sedona.gdal","configuration":{"band":1}}]`).
+    /// - `chunk` is the one chunk reference (see [`Self::chunk_type`]). A null
+    ///   `chunk` means the band is in-memory and `data` is authoritative.
+    /// - `fill_value` is one pixel of `data_type`, little-endian, that a
+    ///   missing chunk holds. Null falls back to `nodata`.
+    ///
+    /// `data` is the decoded buffer. A band with a `chunk` may also carry
+    /// `data` after loading; that `data` is a cache of the decoded chunk.
     pub fn band_type() -> DataType {
         DataType::Struct(Fields::from(vec![
             Field::new(column::NAME, DataType::Utf8, true),
@@ -91,9 +97,31 @@ impl RasterSchema {
             Field::new(column::DATATYPE, DataType::UInt32, false),
             Field::new(column::NODATA, DataType::Binary, true),
             Field::new(column::VIEW, Self::view_type(), true),
-            Field::new(column::OUTDB_URI, DataType::Utf8, true),
-            Field::new(column::OUTDB_FORMAT, DataType::Utf8View, true),
+            Field::new(column::CODECS, DataType::Utf8View, true),
+            Field::new(column::CHUNK, Self::chunk_type(), true),
+            Field::new(column::FILL_VALUE, DataType::Binary, true),
             Field::new(column::DATA, DataType::BinaryView, false),
+        ]))
+    }
+
+    /// Chunk reference schema: the fields of Iceberg V4's `file` type
+    /// (Parquet's `FILE` logical type), so the band's chunk maps onto it
+    /// column for column.
+    ///
+    /// - `uri`: the object to read.
+    /// - `offset` / `size`: the byte range within `uri`. Both null reads the
+    ///   whole object; `offset` requires `size`.
+    /// - `content_type`: always null; `codecs` alone decides decoding.
+    /// - `checksum`: `ETAG:<etag>` when the producer has one.
+    /// - `inline`: the chunk's encoded bytes, used instead of fetching `uri`.
+    pub fn chunk_type() -> DataType {
+        DataType::Struct(Fields::from(vec![
+            Field::new(column::CHUNK_URI, DataType::Utf8View, true),
+            Field::new(column::CHUNK_OFFSET, DataType::Int64, true),
+            Field::new(column::CHUNK_SIZE, DataType::Int64, true),
+            Field::new(column::CHUNK_CONTENT_TYPE, DataType::Utf8View, true),
+            Field::new(column::CHUNK_CHECKSUM, DataType::Utf8View, true),
+            Field::new(column::CHUNK_INLINE, DataType::BinaryView, true),
         ]))
     }
 
@@ -246,10 +274,22 @@ pub mod band_indices {
     pub const DATA_TYPE: usize = 3;
     pub const NODATA: usize = 4;
     pub const VIEW: usize = 5;
-    pub const OUTDB_URI: usize = 6;
-    pub const OUTDB_FORMAT: usize = 7;
-    pub const DATA: usize = 8;
-    pub const FIELD_COUNT: usize = 9;
+    pub const CODECS: usize = 6;
+    pub const CHUNK: usize = 7;
+    pub const FILL_VALUE: usize = 8;
+    pub const DATA: usize = 9;
+    pub const FIELD_COUNT: usize = 10;
+}
+
+/// Field indices within the band's `chunk` struct.
+pub mod band_chunk_indices {
+    pub const URI: usize = 0;
+    pub const OFFSET: usize = 1;
+    pub const SIZE: usize = 2;
+    pub const CONTENT_TYPE: usize = 3;
+    pub const CHECKSUM: usize = 4;
+    pub const INLINE: usize = 5;
+    pub const FIELD_COUNT: usize = 6;
 }
 
 /// Field indices within the `view` struct (`(source_axis, start, step, steps)`).
@@ -279,9 +319,18 @@ pub mod column {
     pub const DATATYPE: &str = "data_type";
     pub const NODATA: &str = "nodata";
     pub const VIEW: &str = "view";
-    pub const OUTDB_URI: &str = "outdb_uri";
-    pub const OUTDB_FORMAT: &str = "outdb_format";
+    pub const CODECS: &str = "codecs";
+    pub const CHUNK: &str = "chunk";
+    pub const FILL_VALUE: &str = "fill_value";
     pub const DATA: &str = "data";
+
+    // Chunk struct fields
+    pub const CHUNK_URI: &str = "uri";
+    pub const CHUNK_OFFSET: &str = "offset";
+    pub const CHUNK_SIZE: &str = "size";
+    pub const CHUNK_CONTENT_TYPE: &str = "content_type";
+    pub const CHUNK_CHECKSUM: &str = "checksum";
+    pub const CHUNK_INLINE: &str = "inline";
 }
 
 #[cfg(test)]
@@ -336,7 +385,7 @@ mod tests {
         // Test band indices
         let band_type = RasterSchema::band_type();
         if let DataType::Struct(band_fields) = band_type {
-            assert_eq!(band_fields.len(), 9, "Expected exactly 9 band fields");
+            assert_eq!(band_fields.len(), 10, "Expected exactly 10 band fields");
             assert_eq!(band_fields[band_indices::NAME].name(), column::NAME);
             assert_eq!(
                 band_fields[band_indices::DIM_NAMES].name(),
@@ -356,17 +405,60 @@ mod tests {
                 band_fields[band_indices::VIEW].is_nullable(),
                 "view field must be nullable — null encodes the identity view"
             );
+            assert_eq!(band_fields[band_indices::CODECS].name(), column::CODECS);
+            assert_eq!(band_fields[band_indices::CHUNK].name(), column::CHUNK);
             assert_eq!(
-                band_fields[band_indices::OUTDB_URI].name(),
-                column::OUTDB_URI
-            );
-            assert_eq!(
-                band_fields[band_indices::OUTDB_FORMAT].name(),
-                column::OUTDB_FORMAT
+                band_fields[band_indices::FILL_VALUE].name(),
+                column::FILL_VALUE
             );
             assert_eq!(band_fields[band_indices::DATA].name(), column::DATA);
         } else {
             panic!("Expected Struct type for band");
+        }
+    }
+
+    #[test]
+    fn test_chunk_type_struct_shape() {
+        let DataType::Struct(chunk_fields) = RasterSchema::chunk_type() else {
+            panic!("Expected Struct type for chunk");
+        };
+        let expected = [
+            (
+                band_chunk_indices::URI,
+                column::CHUNK_URI,
+                DataType::Utf8View,
+            ),
+            (
+                band_chunk_indices::OFFSET,
+                column::CHUNK_OFFSET,
+                DataType::Int64,
+            ),
+            (
+                band_chunk_indices::SIZE,
+                column::CHUNK_SIZE,
+                DataType::Int64,
+            ),
+            (
+                band_chunk_indices::CONTENT_TYPE,
+                column::CHUNK_CONTENT_TYPE,
+                DataType::Utf8View,
+            ),
+            (
+                band_chunk_indices::CHECKSUM,
+                column::CHUNK_CHECKSUM,
+                DataType::Utf8View,
+            ),
+            (
+                band_chunk_indices::INLINE,
+                column::CHUNK_INLINE,
+                DataType::BinaryView,
+            ),
+        ];
+        assert_eq!(chunk_fields.len(), band_chunk_indices::FIELD_COUNT);
+        for (index, name, data_type) in expected {
+            assert_eq!(chunk_fields[index].name(), name);
+            assert_eq!(chunk_fields[index].data_type(), &data_type);
+            assert!(chunk_fields[index].is_nullable());
         }
     }
 

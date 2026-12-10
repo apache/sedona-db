@@ -105,8 +105,8 @@ pub struct SedonaContext {
     pub ctx: SessionContext,
     catalogs: Arc<SedonaCatalogRegistry>,
     functions: RwLock<FunctionSet>,
-    /// Per-session registry of async raster byte loaders, keyed by
-    /// `outdb_format`. Held behind an `Arc<RwLock<…>>` so the registered
+    /// Per-session registry of async raster byte loaders, dispatched by
+    /// band codec name. Held behind an `Arc<RwLock<…>>` so the registered
     /// `RS_EnsureLoaded` UDF instance and any extension crates' `register(&ctx)`
     /// entry points observe the same map. See
     /// [`SedonaContext::register_raster_loader`].
@@ -521,19 +521,19 @@ impl SedonaContext {
         Ok(())
     }
 
-    /// Register an async raster byte loader under a `format` key.
+    /// Register an async raster byte loader.
     ///
-    /// Each loader declares the band `outdb_format` values it handles via
-    /// `AsyncRasterLoader::supports_format`. At query time the
-    /// `RS_EnsureLoaded` UDF matches each OutDb band's format against the
+    /// Each loader declares the band codec names it handles via
+    /// `AsyncRasterLoader::supports_codec`. At query time the
+    /// `RS_EnsureLoaded` UDF matches each OutDb band's codec against the
     /// registered loaders (most-recently-registered first) and dispatches
     /// the byte fetch through the first that accepts it.
     ///
-    /// Used by both compiled-in backends (`sedona-raster-gdal`, the catch-all,
-    /// registered first at bootstrap) and out-of-tree extensions
+    /// Used by both compiled-in backends (`sedona-raster-gdal`, for the
+    /// `sedona.gdal` codec, registered first at bootstrap) and out-of-tree extensions
     /// (`sedona-raster-zarr::register(&ctx)` from user code after
-    /// construction). Loaders registered later win for the formats they
-    /// claim, so registration order matters: the catch-all goes first.
+    /// construction). Loaders registered later win for the codecs they
+    /// claim, so a later registration can override a built-in loader.
     pub fn register_raster_loader(&self, loader: Arc<dyn AsyncRasterLoader>) {
         // Lock poisoning here would mean a previous registrant panicked
         // mid-write — recover-by-ignoring matches how DataFusion handles
@@ -1208,6 +1208,7 @@ mod tests {
     use datafusion::{assert_batches_eq, datasource::file_format::csv::CsvFormatFactory};
     use sedona_datasource::spec::{Object, OpenReaderArgs};
     use sedona_geometry::types::Edges;
+    use sedona_raster::chunk::BandChunk;
     use sedona_schema::{crs::deserialize_crs, datatypes::SedonaType, schema::SedonaSchema};
     use sedona_testing::data::test_geoparquet;
     use tempfile::tempdir;
@@ -1340,14 +1341,13 @@ mod tests {
         };
 
         let ctx = SedonaContext::new();
-        // GDAL is the catch-all backend, registered at bootstrap: it resolves
-        // any format, including the unset `None` that RS_FromPath emits.
-        // Extension backends like Zarr add themselves later via
-        // `register_raster_loader`.
+        // GDAL is registered at bootstrap for the `sedona.gdal` codec that
+        // RS_FromPath emits. Extension backends like Zarr add themselves
+        // later via `register_raster_loader`.
         {
             let reg = ctx.raster_loader_registry.read().unwrap();
             let loader = reg
-                .get(None)
+                .get("sedona.gdal")
                 .expect("fresh SedonaContext should register the GDAL backend at bootstrap");
             assert_eq!(loader.name(), "gdal");
         }
@@ -1360,8 +1360,8 @@ mod tests {
             fn name(&self) -> &str {
                 "mock"
             }
-            fn supports_format(&self, format: Option<&str>) -> bool {
-                format == Some("mock")
+            fn supports_codec(&self, codec: &str) -> bool {
+                codec == "mock"
             }
             async fn load(
                 &self,
@@ -1378,11 +1378,11 @@ mod tests {
         ctx.register_raster_loader(Arc::new(MockLoader));
         {
             let reg = ctx.raster_loader_registry.read().unwrap();
-            // The mock wins for its own format (most-recently-registered)...
-            assert_eq!(reg.get(Some("mock")).unwrap().name(), "mock");
-            // ...while everything else, including the unset `None`, still
-            // falls through to the GDAL catch-all.
-            assert_eq!(reg.get(None).unwrap().name(), "gdal");
+            // The mock serves its own codec, GDAL still serves `sedona.gdal`,
+            // and a codec nobody claims has no loader.
+            assert_eq!(reg.get("mock").unwrap().name(), "mock");
+            assert_eq!(reg.get("sedona.gdal").unwrap().name(), "gdal");
+            assert!(reg.get("unclaimed").is_none());
         }
 
         // RS_EnsureLoaded is registered as a UDF at session bootstrap.
@@ -1424,8 +1424,8 @@ mod tests {
             fn name(&self) -> &str {
                 "mock"
             }
-            fn supports_format(&self, format: Option<&str>) -> bool {
-                format == Some("mock")
+            fn supports_codec(&self, codec: &str) -> bool {
+                codec == "mock"
             }
             async fn load(
                 &self,
@@ -1464,8 +1464,8 @@ mod tests {
             )
             .unwrap();
             b.start_band(StartBandArgs {
-                outdb_uri: Some(&uri),
-                outdb_format: Some("mock"),
+                chunk: Some(BandChunk::whole_object(&uri)),
+                codecs: Some(r#"["mock"]"#),
                 ..StartBandArgs::new(&["y", "x"], &[16, 16], BandDataType::UInt8)
             })
             .unwrap();
@@ -2390,8 +2390,8 @@ mod tests {
     }
 
     /// Builds a one-row table `t(rast)` whose raster has one OutDb band
-    /// served by `format`, registered on `ctx`.
-    async fn register_outdb_table(ctx: &SedonaContext, uri: &str, format: &str) {
+    /// served by `codec`, registered on `ctx`.
+    async fn register_outdb_table(ctx: &SedonaContext, uri: &str, codec: &str) {
         use arrow_array::RecordBatch;
         use sedona_raster::builder::{RasterBuilder, StartBandArgs};
         use sedona_schema::raster::BandDataType;
@@ -2401,8 +2401,8 @@ mod tests {
             .unwrap();
         b.start_band(StartBandArgs {
             name: Some("band0"),
-            outdb_uri: Some(uri),
-            outdb_format: Some(format),
+            chunk: Some(BandChunk::whole_object(uri)),
+            codecs: Some(&format!(r#"["{codec}"]"#)),
             ..StartBandArgs::new(&["y", "x"], &[4, 8], BandDataType::UInt8)
         })
         .unwrap();
@@ -2471,8 +2471,8 @@ mod tests {
             fn name(&self) -> &str {
                 "counting"
             }
-            fn supports_format(&self, format: Option<&str>) -> bool {
-                format == Some("counting")
+            fn supports_codec(&self, codec: &str) -> bool {
+                codec == "counting"
             }
             async fn load(
                 &self,

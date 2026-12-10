@@ -30,6 +30,7 @@ use axum::extract::Request;
 use axum::http::{Method, header};
 use axum::middleware::{Next, from_fn};
 use axum::response::Response;
+use sedona_raster::chunk::{Codec, ZARR_CODEC, parse_single_codec};
 use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoadRequest};
 use sedona_raster::view_entries::{ViewEntries, ViewEntry};
 use sedona_raster_zarr::ZarrLoader;
@@ -138,7 +139,7 @@ async fn serve_array(sharded: bool) -> HttpArray {
             }
         }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let uri = format!("http://{}#array=pixels", listener.local_addr().unwrap());
+    let uri = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     HttpArray {
         root: tmp,
@@ -149,10 +150,22 @@ async fn serve_array(sharded: bool) -> HttpArray {
     }
 }
 
+/// The `sedona.zarr` codec for `array` and, optionally, one chunk of it.
+fn zarr_codec(array: &str, chunk: Option<&[u64]>) -> Codec {
+    let chunk = chunk
+        .map(|c| format!(r#","chunk":{c:?}"#))
+        .unwrap_or_default();
+    parse_single_codec(&format!(
+        r#"[{{"name":"{ZARR_CODEC}","configuration":{{"array":"{array}"{chunk}}}}}]"#
+    ))
+    .unwrap()
+}
+
 async fn assert_subset_io_budget(sharded: bool) {
     let fixture = serve_array(sharded).await;
     let pixels = &fixture.pixels[..];
     let reads = &fixture.reads;
+    let pixels_codec = zarr_codec("pixels", None);
     let full = ViewEntries::identity_for_shape(&[4, 24]);
     let crop = ViewEntries::new(vec![
         ViewEntry {
@@ -172,6 +185,7 @@ async fn assert_subset_io_budget(sharded: bool) {
         .into_iter()
         .map(|view| RasterLoadRequest {
             uri: &fixture.uri,
+            codec: &pixels_codec,
             dim_names: &["y", "x"],
             source_shape: &[4, 24],
             view,
@@ -279,6 +293,7 @@ async fn one_full_read_overlaps_cold_shard_indexes_within_budget() {
     let loader = ZarrLoader::new().with_concurrency(budget);
     let full = RasterLoadRequest {
         uri: &fixture.uri,
+        codec: &zarr_codec("pixels", None),
         dim_names: &["y", "x"],
         source_shape: &[4, 24],
         view: &ViewEntries::identity_for_shape(&[4, 24]),
@@ -291,9 +306,9 @@ async fn one_full_read_overlaps_cold_shard_indexes_within_budget() {
     assert!(fixture.reads.all.peak.load(Ordering::SeqCst) <= budget);
 
     // A chunk in the last shard reuses the index populated by the full read.
-    let uri = format!("{}&chunk=0,6", fixture.uri);
+    let chunk_codec = zarr_codec("pixels", Some(&[0, 6]));
     let chunk = RasterLoadRequest {
-        uri: &uri,
+        codec: &chunk_codec,
         source_shape: &[2, 3],
         view: &ViewEntries::identity_for_shape(&[2, 3]),
         ..full
@@ -337,11 +352,13 @@ async fn cold_opens_of_different_arrays_share_io_budget() {
     let loader = ZarrLoader::new().with_concurrency(1);
     let loads = ["a", "b"].map(|name| {
         let loader = loader.clone();
-        let uri = format!("{base_uri}#array={name}");
+        let uri = base_uri.clone();
+        let codec = zarr_codec(name, None);
         async move {
             let view = ViewEntries::identity_for_shape(&[1, 1]);
             let req = RasterLoadRequest {
                 uri: &uri,
+                codec: &codec,
                 dim_names: &["y", "x"],
                 source_shape: &[1, 1],
                 view: &view,
