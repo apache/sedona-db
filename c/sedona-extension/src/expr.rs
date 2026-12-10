@@ -870,6 +870,58 @@ mod tests {
 
     #[cfg(feature = "protobuf")]
     #[test]
+    fn serialized_covers_uses_intersection_pruning() {
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_physical_expr::expressions::{Column, Literal};
+        use datafusion_physical_expr::ScalarFunctionExpr;
+        use sedona_expr::spatial_filter::{SpatialFilter, SpatialFilterFactory};
+        use sedona_schema::datatypes::WKB_GEOGRAPHY;
+        use sedona_testing::create::create_scalar;
+
+        let field = WKB_GEOGRAPHY.to_storage_field("g", true).unwrap();
+        let metadata = Some(field.metadata().into());
+        let schema = Schema::new(vec![field]);
+        let value = create_scalar(Some("LINESTRING (179 0, 180 0)"), &WKB_GEOGRAPHY);
+        let udf = Arc::new(ScalarUDF::new_from_impl(PlaceholderUDF::new("st_covers")));
+        let logical = udf.call(vec![
+            col("g"),
+            Expr::Literal(value.clone(), metadata.clone()),
+        ]);
+        let physical: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "st_covers",
+            udf,
+            vec![
+                Arc::new(Column::new("g", 0)),
+                Arc::new(Literal::new_with_metadata(value, metadata)),
+            ],
+            Arc::new(Field::new("", DataType::Boolean, true)),
+            Arc::new(ConfigOptions::default()),
+        ));
+
+        let logical_export = ExportedExprView::new(&logical);
+        let logical_view = logical_export.as_ffi_view();
+        let logical = ImportedExprView::try_new(&logical_view)
+            .unwrap()
+            .to_expr(None)
+            .unwrap();
+        let physical_export = ExportedPhysicalExprView::new(&physical);
+        let physical_view = physical_export.as_ffi_view();
+        let physical = ImportedExprView::try_new(&physical_view)
+            .unwrap()
+            .to_physical_expr(&schema, None)
+            .unwrap();
+
+        let factory = SpatialFilterFactory::default();
+        for filter in [
+            factory.try_from_logical_expr(&logical).unwrap(),
+            factory.try_from_expr(&physical).unwrap(),
+        ] {
+            assert!(matches!(filter, SpatialFilter::Intersects(_, _)));
+        }
+    }
+
+    #[cfg(feature = "protobuf")]
+    #[test]
     fn test_physical_expr_view_function_becomes_placeholder_udf() {
         use datafusion_common::{config::ConfigOptions, ScalarValue};
         use datafusion_physical_expr::expressions::{Column, Literal};
