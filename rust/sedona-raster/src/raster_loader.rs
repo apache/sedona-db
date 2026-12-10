@@ -91,7 +91,11 @@ pub struct RasterLoadRequest<'a> {
 #[derive(Debug, Clone)]
 pub struct RasterLoadResult {
     /// Loaded bytes, C-order over `dim_names`, length
-    /// `Π source_shape × data_type.byte_size()`.
+    /// `Π source_shape × data_type.byte_size()`. Should own its
+    /// allocation alone (e.g. `Buffer::from_vec`): the chunk cache skips a
+    /// buffer it can see is shared, and one shared some other way (over
+    /// shared `bytes::Bytes`) would be cached without evicting it ever
+    /// freeing memory.
     pub bytes: Buffer,
     /// The shape `bytes` are laid out in.
     pub source_shape: Vec<i64>,
