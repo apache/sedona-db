@@ -58,10 +58,11 @@ def test_rs_function(raster_con, expr, expected):
     assert query_values(raster_con, expr) == expected
 
 
-def test_rs_bandpath_returns_chunk_anchor(raster_con):
-    # Zarr chunks are OutDb rows; RS_BandPath surfaces the chunk anchor URI.
+def test_rs_bandpath_returns_the_store(raster_con, zarr_group):
+    # Zarr chunks are OutDb rows; RS_BandPath surfaces the chunk's uri, the
+    # store root (the array and chunk are in the band's codec).
     for path in query_values(raster_con, "RS_BandPath(raster, 1)"):
-        assert path is not None and "#array=temperature" in path
+        assert path == f"file://{zarr_group}"
 
 
 def test_rs_ensureloaded_materializes_zarr_chunks(raster_con):

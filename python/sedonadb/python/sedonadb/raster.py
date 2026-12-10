@@ -15,8 +15,10 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import json
 import math
 import struct
+import warnings
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -41,6 +43,7 @@ class Raster:
         format: Optional[str] = None,
         crs: Any = None,
         dim_names: Optional[Iterable[str]] = None,
+        codecs: Optional[str] = None,
     ) -> "Raster":
         """Create a lazy raster that references external data without loading it.
 
@@ -54,12 +57,18 @@ class Raster:
             shape: The shape of the raster. The trailing two axes are the spatial
                 `(y, x)` pair; any leading axes are extra (e.g. time) dimensions.
             dtype: The pixel data type (e.g., 'uint8', 'float32', 'int16').
-            format: The format of the external data (e.g., 'tif', or 'zarr'). If None,
-                the format will be inferred when the data is accessed.
+            format: Deprecated; use `codecs`. A codec name to read the data with.
+                If neither `format` nor `codecs` is given, the data is read
+                through GDAL (band 1 of the file at `uri`).
             crs: The coordinate reference system. Can be any value accepted by
                 geoarrow.types.type_spec (e.g., string, pyproj.CRS).
             dim_names: Names of the dimensions. Defaults to `["y", "x"]` for a 2-D
                 shape; required when the shape has more than two dimensions.
+
+            codecs: The band's codecs, a JSON list of Zarr v3 codec entries
+                (e.g. `'[{"configuration":{"band":2},"name":"sedona.gdal"}]'`).
+                A registered raster loader that accepts the codec name reads
+                the data.
 
         Returns:
             A new Raster instance with a single band referencing the external data.
@@ -80,14 +89,22 @@ class Raster:
         if dtype not in BAND_DATA_TYPE_IDS:
             raise ValueError(f"Unsupported raster dtype: {dtype}")
 
+        if codecs is None:
+            if format is None:
+                codecs = gdal_codecs(1)
+            else:
+                codecs = json.dumps([format], separators=(",", ":"))
+        elif format is not None:
+            raise ValueError("pass either codecs or format, not both")
+
         return _build_raster(
             dim_names,
             shape,
             BAND_DATA_TYPE_IDS[dtype],
             data=b"",
             crs=crs,
-            outdb_uri=uri,
-            outdb_format=format,
+            chunk_uri=uri,
+            codecs=codecs,
         )
 
     @staticmethod
@@ -313,9 +330,35 @@ class Band:
         return tuple(self._py_field("source_shape"))
 
     @property
+    def codecs(self) -> Optional[str]:
+        """The band's codecs: a JSON list of Zarr v3 codec entries naming how
+        to decode the chunk's bytes, or None for a band without a chunk."""
+        return self._py_field("codecs")
+
+    @property
+    def chunk(self) -> Optional[dict]:
+        """Where the band's encoded bytes live, or None: a dict with `uri`,
+        `offset` and `size` (a byte range; both None reads the whole object),
+        `content_type`, `checksum` and `inline` (the encoded bytes
+        themselves)."""
+        return self._py_field("chunk")
+
+    @property
+    def fill_value(self) -> Optional[bytes]:
+        """The value of pixels the chunk does not cover, as raw bytes in the
+        band's dtype, or None."""
+        return self._py_field("fill_value")
+
+    @property
     def outdb_uri(self) -> Optional[str]:
-        """The URI for out-of-database storage, if any."""
-        return self._py_field("outdb_uri")
+        """Deprecated: the URI of the band's chunk (`chunk["uri"]`), if any."""
+        warnings.warn(
+            "Band.outdb_uri is deprecated; use Band.chunk['uri']",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        chunk = self.chunk
+        return None if chunk is None else chunk["uri"]
 
     @property
     def data_type(self) -> str:
@@ -390,7 +433,7 @@ class Band:
             return memoryview(self.to_numpy())
 
         source_data = self.source_data
-        if self.outdb_uri is not None and len(source_data) == 0:
+        if self.chunk is not None and len(source_data) == 0:
             raise ValueError("Can't extract buffer from a reference to external data.")
 
         # When views are supported, we would need to calculate the striding
@@ -764,6 +807,48 @@ def _resolve_dim_names(ndim, dim_names):
     return dim_names
 
 
+def gdal_codecs(band: int) -> str:
+    """The `codecs` of a band read through GDAL: band `band` (1-based) of the
+    file at the chunk's uri. Spelled as SedonaDB writes it (keys sorted, no
+    whitespace) so equal codecs compare equal."""
+    return json.dumps(
+        [{"name": "sedona.gdal", "configuration": {"band": band}}],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+_CHUNK_TYPE = pa.struct(
+    [
+        pa.field("uri", pa.string_view()),
+        pa.field("offset", pa.int64()),
+        pa.field("size", pa.int64()),
+        pa.field("content_type", pa.string_view()),
+        pa.field("checksum", pa.string_view()),
+        pa.field("inline", pa.binary_view()),
+    ]
+)
+
+
+def _chunk_array(uri):
+    """A one-row `chunk` column: the whole object at `uri`, or null."""
+    if uri is None:
+        return pa.array([None], type=_CHUNK_TYPE)
+    return pa.array(
+        [
+            {
+                "uri": uri,
+                "offset": None,
+                "size": None,
+                "content_type": None,
+                "checksum": None,
+                "inline": None,
+            }
+        ],
+        type=_CHUNK_TYPE,
+    )
+
+
 def _build_raster(
     dim_names,
     shape,
@@ -773,8 +858,8 @@ def _build_raster(
     crs=None,
     nodata=None,
     transform=None,
-    outdb_uri=None,
-    outdb_format=None,
+    chunk_uri=None,
+    codecs=None,
 ):
     """Assemble a single-band raster from its components, shared by the
     `Raster.lazy` (OutDb) and `Raster.from_numpy` (InDb) constructors. The
@@ -816,8 +901,9 @@ def _build_raster(
                     )
                 ),
             ),
-            pa.array([outdb_uri], type=pa.utf8()),  # outdb_uri
-            pa.array([outdb_format], type=pa.string_view()),  # outdb_format
+            pa.array([codecs], type=pa.string_view()),  # codecs
+            _chunk_array(chunk_uri),  # chunk
+            pa.array([None], type=pa.binary()),  # fill_value
             band_data_array,  # data (zero-copy)
         ],
         names=[
@@ -827,8 +913,9 @@ def _build_raster(
             "data_type",
             "nodata",
             "view",
-            "outdb_uri",
-            "outdb_format",
+            "codecs",
+            "chunk",
+            "fill_value",
             "data",
         ],
     )

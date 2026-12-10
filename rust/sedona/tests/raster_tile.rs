@@ -128,8 +128,8 @@ impl AsyncRasterLoader for RecordingLoader {
     fn name(&self) -> &str {
         "tile-test"
     }
-    fn supports_format(&self, format: Option<&str>) -> bool {
-        format == Some("tile-test")
+    fn supports_codec(&self, codec: &str) -> bool {
+        codec == "tile-test"
     }
     async fn load(
         &self,
@@ -150,7 +150,7 @@ impl AsyncRasterLoader for RecordingLoader {
         requests
             .iter()
             .map(|req| {
-                assert_eq!(req.uri, "missing://source#band=1");
+                assert_eq!(req.uri, "missing://source");
 
                 self.requests.lock().unwrap().push(req.view.clone());
                 let v = req.view.as_slice();
@@ -195,7 +195,7 @@ async fn lazy_context() -> (SedonaContext, Arc<RecordingLoader>) {
         .band(BandDataType::UInt8)
         .name("values")
         .nodata(255u8)
-        .outdb("missing://source#band=1", Some("tile-test"))
+        .outdb("missing://source", Some(r#"["tile-test"]"#))
         .build();
     let schema = Arc::new(Schema::new(vec![SedonaType::Raster
         .to_storage_field("rast", false)
@@ -233,7 +233,7 @@ async fn scalar_lists_and_unnested_tiles_do_not_load_pixels() {
         assert_eq!(band.nodata(), Some([255u8].as_slice()));
         assert_eq!(band.view().as_slice()[0].start, 2);
         assert_eq!(band.view().as_slice()[1].start, 2);
-        assert_eq!(band.outdb_format(), Some("tile-test"));
+        assert_eq!(band.codecs(), Some(r#"["tile-test"]"#));
 
         let sql = format!(
             "SELECT RS_Width(t.tile) FROM (SELECT UNNEST(RS_LazyTile(rast, {args})) t FROM r)"
@@ -626,7 +626,7 @@ async fn nd_retiling_and_padding_use_composed_cached_views() {
     let source = RasterSpec::nd(&["time", "y", "x"], &[3, 4, 5])
         .crs(None)
         .band(BandDataType::UInt8)
-        .outdb("missing://source#band=1", Some("tile-test"))
+        .outdb("missing://source", Some(r#"["tile-test"]"#))
         .build();
     register_raster(&ctx, "full_source", source.clone());
     let warm = ctx

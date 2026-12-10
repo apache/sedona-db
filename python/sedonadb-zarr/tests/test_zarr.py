@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import re
+import json
 import sys
 
 import numpy as np
@@ -28,6 +28,13 @@ from sedonadb.raster import Raster
 pytestmark = pytest.mark.skipif(
     sys.version_info < (3, 11), reason="zarr v3 requires Python 3.11+"
 )
+
+
+def zarr_config(band):
+    """The configuration of a band's `sedona.zarr` codec."""
+    (codec,) = json.loads(band.codecs)
+    assert codec["name"] == "sedona.zarr", band.codecs
+    return codec["configuration"]
 
 
 @pytest.fixture
@@ -54,18 +61,23 @@ def test_format_spec_via_read(zarr_group, tile):
     assert arrow_tab.num_rows == (2 if tile else 1)
     assert arrow_tab.column_names == ["raster"]
 
-    anchors = []
+    configs = []
     for row in arrow_tab["raster"]:
         raster = row.as_py()
         assert isinstance(raster, Raster)
         assert raster.transform is not None
         (band,) = raster.bands
         assert len(band.source_data) == 0
-        anchors.append(band.outdb_uri)
+        # The band reads the store through the `sedona.zarr` codec, which
+        # names the array and, when tiled, the chunk.
+        assert band.chunk["uri"] == uri
+        (codec,) = json.loads(band.codecs)
+        assert codec["name"] == "sedona.zarr"
+        configs.append(codec["configuration"])
 
-    array_uri = f"{uri}#array=temperature"
-    expected = [f"{array_uri}&chunk={y},0" for y in range(2)] if tile else [array_uri]
-    assert sorted(anchors) == expected
+    array = {"array": "temperature"}
+    expected = [{**array, "chunk": [y, 0]} for y in range(2)] if tile else [array]
+    assert sorted(configs, key=json.dumps) == expected
 
 
 def test_zarr_url_as_table(tmp_path):
@@ -267,7 +279,7 @@ def test_arrays_option_order_is_band_order(tmp_path):
         fmt = sedonadb_zarr.Zarr({"arrays": names}) if names else sedonadb_zarr.Zarr()
         tab = con.read(f"file://{tmp_path}", format=fmt).to_arrow_table()
         raster = Raster(tab["raster"], 0)
-        return [b.outdb_uri.split("#array=")[1].split("&")[0] for b in raster.bands]
+        return [zarr_config(b)["array"] for b in raster.bands]
 
     assert band_arrays(["a1", "a0"]) == ["a1", "a0"]
     assert band_arrays(["b2", "a0", "a1"]) == ["b2", "a0", "a1"]
@@ -301,18 +313,18 @@ def test_materializes_pixels_across_chunks(zarr_group, tile):
     for row in table["raster"]:
         band = row.as_py().bands[0]
         if tile:
-            y = int(band.outdb_uri.split("&chunk=")[1].split(",")[0])
+            y = zarr_config(band)["chunk"][0]
             np.testing.assert_array_equal(band.to_numpy(), expected[y : y + 1])
         else:
             np.testing.assert_array_equal(band.to_numpy(), expected)
 
 
-def test_zarr_loader_supports_format():
-    """Test format support checking."""
+def test_zarr_loader_supports_codec():
+    """Test codec support checking."""
     loader = sedonadb_zarr.ZarrRasterLoader()
-    assert loader.supports_format("zarr") is True
-    assert loader.supports_format(None) is False
-    assert loader.supports_format("gdal") is False
+    assert loader.supports_codec("sedona.zarr") is True
+    assert loader.supports_codec("zarr") is False
+    assert loader.supports_codec("sedona.gdal") is False
     assert "ZarrRasterLoader" in repr(loader)
 
 
@@ -469,10 +481,8 @@ def test_sharded_array_reads_one_row_per_inner_chunk(tmp_path):
     chunks = {}
     for i in range(tab.num_rows):
         raster = tab["raster"][i].as_py()
-        band = raster.bands[0]
-        anchor = re.search(r"&chunk=(\d+),(\d+)$", band.outdb_uri)
-        assert anchor, band.outdb_uri
-        chunks[(int(anchor.group(1)), int(anchor.group(2)))] = raster
+        cy, cx = zarr_config(raster.bands[0])["chunk"]
+        chunks[(cy, cx)] = raster
     assert sorted(chunks) == [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]
     for (cy, cx), raster in chunks.items():
         expected = values[2 * cy : 2 * cy + 2, 2 * cx : 2 * cx + 2]

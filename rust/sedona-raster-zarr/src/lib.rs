@@ -19,8 +19,9 @@
 //!
 //! [`ZarrChunkReader`] is a `RecordBatchReader` that can represent a Zarr
 //! group as one full raster row or walk its chunk grid lazily, emitting one
-//! row per inner chunk. Each band carries either a whole-array anchor or a
-//! chunk anchor in `outdb_uri`; the `data` column stays empty. The async
+//! row per inner chunk. Each band's `chunk.uri` is the store and its
+//! `sedona.zarr` codec names a whole array or one chunk; the `data` column
+//! stays empty. The async
 //! [`ZarrLoader`] resolves both forms and pushes ordinary rectangular views
 //! into Zarr subset reads, assembling all intersecting chunks when needed.
 //!

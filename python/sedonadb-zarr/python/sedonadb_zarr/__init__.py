@@ -160,8 +160,8 @@ class ZarrRasterLoader(RasterLoader):
     def name(self):
         return self._impl.name()
 
-    def supports_format(self, format):
-        return self._impl.supports_format(format)
+    def supports_codec(self, codec):
+        return self._impl.supports_codec(codec)
 
     def load(self, requests):
         return self._impl.load(requests)

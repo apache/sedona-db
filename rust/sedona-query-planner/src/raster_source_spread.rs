@@ -47,7 +47,7 @@ use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
 use sedona_common::sedona_internal_datafusion_err;
 use sedona_raster::array::RasterStructArray;
-use sedona_raster::traits::outdb_source;
+use sedona_raster::chunk::{BandChunk, parse_codecs};
 
 /// The spread of a loading node's `input` by raster source: the plan to
 /// hash (`input` itself, or what the planner's own repartitioning below the
@@ -150,12 +150,14 @@ fn spread_source(input: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
 /// Per-row partitioning key: which file a raster reads its pixels from.
 ///
 /// Evaluates its child (a raster) and returns, per row, a `UInt64` hash of
-/// the `outdb_uri` of the first band that still has to be loaded (empty
-/// `data` over a non-empty visible region), reduced to its source with
-/// [`outdb_source`] (a trailing `#band=N` stripped), so every band and every
-/// row reading the same file shares a key and therefore a partition. Rows
-/// with nothing to load (InDb rasters, including loaded ones that keep their
-/// `outdb_uri` as provenance; null rasters; rasters without bands) have no
+/// the source of the first band that still has to be loaded (empty `data`
+/// over a non-empty visible region): its `chunk` (uri, offset, size) plus
+/// the `chunk` configuration of its codec, when there is one (the Zarr
+/// codec's chunk indices). Other codec configuration, such as the GDAL
+/// band number, is left out, so every band and every row reading the same
+/// file or chunk shares a key and therefore a partition. Rows with nothing
+/// to load (InDb rasters, including loaded ones that keep their `chunk` as
+/// provenance; null rasters; rasters without bands) have no
 /// file to keep together; they get values from a running counter instead,
 /// so they spread like a round-robin rather than all hashing to one
 /// partition.
@@ -188,20 +190,16 @@ impl RasterSourceKeyExpr {
         let mut out = Vec::with_capacity(rasters.len());
         let mut without_source = 0u64;
         // Raster rows arrive in runs (a join emits a raster's matches
-        // together), so reuse the previous hash when the source repeats.
-        // The cache must stay keyed on the *stripped* source: then the
-        // bands of one file (`a.tif#band=1`, `a.tif#band=2`) share a run
-        // as well as a key.
-        let mut last: Option<(&str, u64)> = None;
+        // together), so reuse the previous hash when the pointer repeats
+        // rather than parsing its codecs again.
+        let mut last: Option<((BandChunk, Option<&str>), u64)> = None;
         for i in 0..rasters.len() {
-            let key = match rasters.first_outdb_band_uri(i).map(outdb_source) {
-                Some(source) => match last {
-                    Some((prev, hash)) if prev == source => Some(hash),
+            let key = match rasters.first_outdb_band_chunk(i) {
+                Some(pointer) => match last {
+                    Some((prev, hash)) if prev == pointer => Some(hash),
                     _ => {
-                        let mut hasher = DefaultHasher::new();
-                        source.hash(&mut hasher);
-                        let hash = hasher.finish();
-                        last = Some((source, hash));
+                        let hash = source_hash(pointer.0, pointer.1);
+                        last = Some((pointer, hash));
                         Some(hash)
                     }
                 },
@@ -226,6 +224,24 @@ impl RasterSourceKeyExpr {
             })
             .collect()
     }
+}
+
+/// Hash of what a band reads: its chunk's location and, from its codecs, a
+/// `chunk` configuration naming a chunk inside the object (unparseable
+/// codecs are left for the loader to reject; they key on the location).
+fn source_hash(chunk: BandChunk, codecs: Option<&str>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    chunk.uri.hash(&mut hasher);
+    chunk.offset.hash(&mut hasher);
+    chunk.size.hash(&mut hasher);
+    if let Some(Ok(codecs)) = codecs.map(parse_codecs) {
+        for codec in codecs {
+            if let Some(position) = codec.configuration.get("chunk") {
+                position.to_string().hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
 }
 
 impl fmt::Display for RasterSourceKeyExpr {
@@ -304,6 +320,7 @@ impl PhysicalExpr for RasterSourceKeyExpr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sedona_raster::chunk::gdal_codecs;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -346,15 +363,21 @@ mod tests {
     };
 
     /// `id` (the row number) and `rast`: one OutDb `[2, 2]` UInt8 band per
-    /// row, reading `uris[id]`.
+    /// row, reading `uris[id]` through a mock codec.
     fn outdb_raster_batch(uris: &[&str]) -> (SchemaRef, RecordBatch) {
-        let mut b = RasterBuilder::new(uris.len());
-        for uri in uris {
+        let pointers: Vec<_> = uris.iter().map(|&uri| (uri, r#"["mock"]"#)).collect();
+        outdb_raster_batch_with_codecs(&pointers)
+    }
+
+    /// [`outdb_raster_batch`] with each row's `(uri, codecs)` given.
+    fn outdb_raster_batch_with_codecs(pointers: &[(&str, &str)]) -> (SchemaRef, RecordBatch) {
+        let mut b = RasterBuilder::new(pointers.len());
+        for &(uri, codecs) in pointers {
             b.start_raster_nd(&[0.0, 1.0, 0.0, 0.0, 0.0, -1.0], &["y", "x"], &[2, 2], None)
                 .unwrap();
             b.start_band(StartBandArgs {
-                outdb_uri: Some(uri),
-                outdb_format: Some("mock"),
+                chunk: Some(BandChunk::whole_object(uri)),
+                codecs: Some(codecs),
                 ..StartBandArgs::new(&["y", "x"], &[2, 2], BandDataType::UInt8)
             })
             .unwrap();
@@ -369,7 +392,7 @@ mod tests {
             Field::new("rast", rasters.data_type().clone(), true)
                 .with_metadata(raster_field.metadata().clone()),
         ]));
-        let ids = Arc::new(Int32Array::from_iter_values(0..uris.len() as i32));
+        let ids = Arc::new(Int32Array::from_iter_values(0..pointers.len() as i32));
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![ids, rasters]).unwrap();
         (schema, batch)
     }
@@ -396,27 +419,43 @@ mod tests {
 
     #[test]
     fn raster_source_key_groups_rows_by_file_and_spreads_rows_without_one() {
-        // Rows 0-3 and 6-9 are OutDb, rows 4-5 InDb (row 5 loaded from
+        // Rows 0-3 and 6-11 are OutDb, rows 4-5 InDb (row 5 loaded from
         // a.tif, which it keeps as provenance); then a null raster and a
         // raster without bands.
-        let mut b = RasterBuilder::new(12);
-        for (uri, loaded) in [
-            (Some("s3://b/a.tif#band=1"), false),
-            (Some("s3://b/a.tif#band=2"), false),
-            (Some("s3://b/b.tif"), false),
-            (Some("s3://b/a.tif"), false),
-            (None, true),
-            (Some("s3://b/a.tif"), true),
-            (Some("s3://b/x.zarr#var=a"), false),
-            (Some("s3://b/x.zarr#var=b"), false),
-            (Some("s3://b/p.tif#anchor#band=1"), false),
-            (Some("s3://b/p.tif#anchor"), false),
+        let gdal = |band: i64| Some(gdal_codecs(band));
+        let zarr = |chunk: &str| {
+            Some(format!(
+                r#"[{{"configuration":{{"array":"t","chunk":{chunk}}},"name":"sedona.zarr"}}]"#
+            ))
+        };
+        let whole = |uri| Some(BandChunk::whole_object(uri));
+        let range = |offset| {
+            Some(BandChunk {
+                offset: Some(offset),
+                size: Some(8),
+                ..BandChunk::whole_object("s3://b/r.bin")
+            })
+        };
+        let mut b = RasterBuilder::new(14);
+        for (chunk, codecs, loaded) in [
+            (whole("s3://b/a.tif"), gdal(1), false),
+            (whole("s3://b/a.tif"), gdal(2), false),
+            (whole("s3://b/b.tif"), gdal(1), false),
+            (whole("s3://b/a.tif"), gdal(1), false),
+            (None, None, true),
+            (whole("s3://b/a.tif"), gdal(1), true),
+            (whole("s3://b/x.zarr"), zarr("[0,0]"), false),
+            (whole("s3://b/x.zarr"), zarr("[0,1]"), false),
+            (range(0), None, false),
+            (range(8), None, false),
+            (whole("s3://b/x.zarr"), zarr("[0,0]"), false),
+            (whole("s3://b/a.tif"), Some("not json".to_string()), false),
         ] {
             b.start_raster_nd(&[0.0, 1.0, 0.0, 0.0, 0.0, -1.0], &["y", "x"], &[2, 2], None)
                 .unwrap();
             b.start_band(StartBandArgs {
-                outdb_uri: uri,
-                outdb_format: uri.map(|_| "mock"),
+                chunk,
+                codecs: codecs.as_deref(),
                 ..StartBandArgs::new(&["y", "x"], &[2, 2], BandDataType::UInt8)
             })
             .unwrap();
@@ -437,7 +476,7 @@ mod tests {
         let batch = RecordBatch::try_new(Arc::new(schema.clone()), vec![rasters]).unwrap();
         let key = RasterSourceKeyExpr::new(col("rast", &schema).unwrap());
         assert!(key.is_volatile_node());
-        let keys = key.evaluate(&batch).unwrap().into_array(12).unwrap();
+        let keys = key.evaluate(&batch).unwrap().into_array(14).unwrap();
         let keys = keys
             .as_any()
             .downcast_ref::<UInt64Array>()
@@ -449,13 +488,16 @@ mod tests {
         assert_eq!(keys[0], keys[1]);
         assert_eq!(keys[0], keys[3]);
         assert_ne!(keys[0], keys[2]);
-        // Only a trailing `#band=N` is stripped: other fragments name
-        // different sources, and an earlier `#anchor` stays.
+        // A codec's `chunk` configuration and a byte range each name a
+        // different source within one object.
         assert_ne!(keys[6], keys[7]);
-        assert_eq!(keys[8], keys[9]);
+        assert_eq!(keys[6], keys[10]);
+        assert_ne!(keys[8], keys[9]);
+        // Codecs that do not parse key on the location alone.
+        assert_eq!(keys[0], keys[11]);
         // Rows with nothing to load draw consecutive counter values, one
-        // batch at a time, even when they carry a URI.
-        let mut fallback = vec![keys[4], keys[5], keys[10], keys[11]];
+        // batch at a time, even when they carry a chunk.
+        let mut fallback = vec![keys[4], keys[5], keys[12], keys[13]];
         fallback.sort();
         assert_eq!(fallback, (fallback[0]..fallback[0] + 4).collect::<Vec<_>>());
         // A sliced batch reads its own rows, and an empty one yields no keys.
@@ -483,15 +525,18 @@ mod tests {
 
     #[tokio::test]
     async fn loading_node_input_is_hash_partitioned_by_raster_source() {
-        // Sixteen rasters, four rows each, interleaved over two input
+        // Sixteen files, four rows (bands) each, interleaved over two input
         // partitions of one batch each: a whole-batch round-robin could only
         // ever keep two partitions busy.
-        let uris: Vec<String> = (0..64)
-            .map(|i| format!("s3://b/r{}.tif#band={}", i % 16, i / 16 + 1))
+        let pointers: Vec<(String, String)> = (0..64)
+            .map(|i| (format!("s3://b/r{}.tif", i % 16), gdal_codecs(i / 16 + 1)))
             .collect();
-        let uris: Vec<&str> = uris.iter().map(String::as_str).collect();
-        let (schema, first) = outdb_raster_batch(&uris[..32]);
-        let (_, second) = outdb_raster_batch(&uris[32..]);
+        let pointers: Vec<(&str, &str)> = pointers
+            .iter()
+            .map(|(uri, codecs)| (uri.as_str(), codecs.as_str()))
+            .collect();
+        let (schema, first) = outdb_raster_batch_with_codecs(&pointers[..32]);
+        let (_, second) = outdb_raster_batch_with_codecs(&pointers[32..]);
         let input = MemorySourceConfig::try_new_exec(
             &[vec![first], vec![second]],
             Arc::clone(&schema),
@@ -1408,8 +1453,8 @@ mod tests {
                 .unwrap();
             let uri = format!("s3://b/r{}.tif", i % 8);
             b.start_band(StartBandArgs {
-                outdb_uri: Some(&uri),
-                outdb_format: Some("mock"),
+                chunk: Some(BandChunk::whole_object(&uri)),
+                codecs: Some(r#"["mock"]"#),
                 ..StartBandArgs::new(&["y", "x"], &[2, 2], BandDataType::UInt8)
             })
             .unwrap();

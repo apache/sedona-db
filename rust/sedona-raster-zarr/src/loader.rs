@@ -23,9 +23,10 @@
 //! For an array stored with the `sharding_indexed` codec the grid is the
 //! inner-chunk grid, not the shard grid: a shard is only a container of
 //! inner chunks, and reading it whole would make the row size follow the
-//! shard size rather than the chunk shape the writer chose. Bands carry an
-//! `outdb_uri` array anchor with an optional `chunk=` fragment; the `data`
-//! column stays empty until the async resolver dereferences the anchor.
+//! shard size rather than the chunk shape the writer chose. Each band's
+//! `chunk.uri` is the store and its `sedona.zarr` codec names the array and,
+//! when tiled, the chunk; the `data` column stays empty until the async
+//! loader reads it.
 
 use std::sync::Arc;
 
@@ -33,6 +34,7 @@ use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, Schema, SchemaRef};
 use sedona_common::sedona_internal_datafusion_err;
 use sedona_raster::builder::{RasterBuilder, StartBandArgs};
+use sedona_raster::chunk::BandChunk;
 use sedona_raster::geo_transform::geotransform_from_bbox_and_spatial_shape;
 use sedona_raster::traits::is_spatial_dim_pair;
 use sedona_schema::datatypes::SedonaType;
@@ -47,7 +49,7 @@ use zarrs::storage::{AsyncReadableListableStorage, AsyncReadableListableStorageT
 use crate::coords;
 use crate::dtype::zarr_to_band_data_type;
 use crate::geozarr::{GroupGeoMetadata, crs_from_cf_attributes, geotransform_from_cf_attributes};
-use crate::source_uri::{build_array_anchor, build_chunk_anchor};
+use crate::source_uri::ZarrAnchor;
 
 /// Streaming reader over a Zarr group, optionally tiled by its chunk grid.
 ///
@@ -55,12 +57,11 @@ use crate::source_uri::{build_array_anchor, build_chunk_anchor};
 /// `batch_size` rows in tiled mode, or the single full-group row. The reader holds the
 /// open group, parsed metadata, and the current chunk-grid position —
 /// metadata parsing happens once in [`ZarrChunkReader::try_new`] and
-/// the per-row work is just transform arithmetic + anchor URI
-/// formatting.
+/// the per-row work is just transform arithmetic + codec formatting.
 ///
-/// Rows always emit OutDb-style: `data` is empty, `outdb_uri` carries an
-/// array or chunk anchor that the separately registered async raster byte
-/// loader resolves on demand.
+/// Rows always emit OutDb-style: `data` is empty, and `chunk.uri` plus the
+/// `sedona.zarr` codec name an array or chunk that the separately
+/// registered async raster byte loader resolves on demand.
 pub struct ZarrChunkReader {
     schema: SchemaRef,
     group_uri: String,
@@ -192,15 +193,16 @@ impl ZarrChunkReader {
         for info in &self.array_infos {
             let dim_names_ref: Vec<&str> = info.dim_names.iter().map(String::as_str).collect();
             let nodata_ref = info.nodata.as_deref();
-            // Every band gets its chunk-anchor URI populated as
-            // provenance metadata. `data.is_empty()` is the InDb/OutDb
+            // Every band points at its array (or chunk) through the store
+            // URI and a `sedona.zarr` codec. `data.is_empty()` is the InDb/OutDb
             // discriminator; this reader always emits empty `data` and
             // defers pixel-byte resolution to the raster byte loader.
             let anchor = if self.tile {
-                build_chunk_anchor(&self.group_uri, &info.path, &self.chunk_indices)
+                ZarrAnchor::chunk(&self.group_uri, &info.path, &self.chunk_indices)
             } else {
-                build_array_anchor(&self.group_uri, &info.path)
+                ZarrAnchor::array(&self.group_uri, &info.path)
             };
+            let codecs = anchor.codecs_json();
             let source_shape: Vec<i64> = if self.tile {
                 clipped_chunk_shape(info, &self.chunk_indices)
                     .iter()
@@ -212,8 +214,8 @@ impl ZarrChunkReader {
             builder.start_band(StartBandArgs {
                 name: Some(info.path.as_str()),
                 nodata: nodata_ref,
-                outdb_uri: Some(anchor.as_str()),
-                outdb_format: Some("zarr"),
+                chunk: Some(BandChunk::whole_object(&self.group_uri)),
+                codecs: Some(&codecs),
                 ..StartBandArgs::new(&dim_names_ref, &source_shape, info.data_type)
             })?;
             builder.band_data_writer().append_value([0u8; 0]);
@@ -274,7 +276,7 @@ impl RecordBatchReader for ZarrChunkReader {
 /// chunk position. Caching this avoids re-reading Zarr metadata for each
 /// of the (potentially thousands of) chunk rows.
 struct ArrayInfo {
-    /// Array path within the store, used to build array/chunk anchor URIs and
+    /// Array path within the store, used to build `sedona.zarr` codecs and
     /// surface in band names.
     path: String,
     /// SedonaDB BandDataType corresponding to this array's zarrs dtype.

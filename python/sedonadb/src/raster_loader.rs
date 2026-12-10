@@ -37,20 +37,20 @@ use sedona_schema::raster::BandDataType;
 /// This struct wraps Python callables that implement the raster loading logic.
 /// The Python class should provide:
 /// - `name() -> str`: Returns the loader name for diagnostics
-/// - `supports_format(format: Optional[str]) -> bool`: Whether this loader handles the format
+/// - `supports_codec(codec: str) -> bool`: Whether this loader handles bands with this codec name
 /// - `load(requests: List[PyRasterLoadRequest]) -> List[PyRasterLoadResult]`: Load the raster data
 #[derive(Debug)]
 pub struct PyRasterLoader {
     /// Cached loader name (called once at construction)
     name: String,
-    /// Python callable that checks if a format is supported
-    py_supports_format: Py<PyAny>,
+    /// Python callable that checks if a codec is supported
+    py_supports_codec: Py<PyAny>,
     /// Python callable that loads raster data
     py_load: Py<PyAny>,
 }
 
 impl PyRasterLoader {
-    pub fn new(py_name: Py<PyAny>, py_supports_format: Py<PyAny>, py_load: Py<PyAny>) -> Self {
+    pub fn new(py_name: Py<PyAny>, py_supports_codec: Py<PyAny>, py_load: Py<PyAny>) -> Self {
         // Call py_name() once and cache the result
         let name = Python::attach(|py| {
             py_name
@@ -61,7 +61,7 @@ impl PyRasterLoader {
 
         Self {
             name,
-            py_supports_format,
+            py_supports_codec,
             py_load,
         }
     }
@@ -73,11 +73,11 @@ impl AsyncRasterLoader for PyRasterLoader {
         &self.name
     }
 
-    fn supports_format(&self, format: Option<&str>) -> bool {
+    fn supports_codec(&self, codec: &str) -> bool {
         Python::attach(|py| {
             let result = self
-                .py_supports_format
-                .call(py, (format,), None)
+                .py_supports_codec
+                .call(py, (codec,), None)
                 .and_then(|obj| obj.extract::<bool>(py));
             result.unwrap_or(false)
         })
@@ -89,6 +89,8 @@ impl AsyncRasterLoader for PyRasterLoader {
             .iter()
             .map(|req| OwnedPyLoadRequest {
                 uri: req.uri.to_string(),
+                codecs: req.codec.to_list_json(),
+                codec_name: req.codec.name.clone(),
                 dim_names: req.dim_names.iter().map(|s| s.to_string()).collect(),
                 source_shape: req.source_shape.to_vec(),
                 view: req.view.as_slice().to_vec(),
@@ -111,6 +113,8 @@ impl AsyncRasterLoader for PyRasterLoader {
                     .iter()
                     .map(|req| PyRasterLoadRequest {
                         uri: req.uri.clone(),
+                        codecs: req.codecs.clone(),
+                        codec_name: req.codec_name.clone(),
                         dim_names: req.dim_names.clone(),
                         source_shape: req.source_shape.clone(),
                         view: req.view.iter().map(|v| PyViewEntry::from(*v)).collect(),
@@ -226,6 +230,8 @@ impl AsyncRasterLoader for PyRasterLoader {
 /// Owned version of RasterLoadRequest for passing to blocking task
 struct OwnedPyLoadRequest {
     uri: String,
+    codecs: String,
+    codec_name: String,
     dim_names: Vec<String>,
     source_shape: Vec<i64>,
     view: Vec<ViewEntry>,
@@ -242,8 +248,15 @@ struct PyRasterLoadResultData {
 /// Python-visible raster load request
 #[pyclass]
 pub struct PyRasterLoadRequest {
+    /// The band's `chunk.uri`: the object to read.
     #[pyo3(get)]
     pub uri: String,
+    /// The band's codecs as a JSON list holding the one codec being loaded.
+    #[pyo3(get)]
+    pub codecs: String,
+    /// The name of the codec being loaded (e.g. `"sedona.zarr"`).
+    #[pyo3(get)]
+    pub codec_name: String,
     #[pyo3(get)]
     pub dim_names: Vec<String>,
     #[pyo3(get)]
@@ -256,10 +269,17 @@ pub struct PyRasterLoadRequest {
 
 #[pymethods]
 impl PyRasterLoadRequest {
+    /// The codec's configuration, as a `dict` (empty when it has none).
+    #[getter]
+    fn codec_configuration<'py>(&self, py: Python<'py>) -> pyo3::PyResult<pyo3::Bound<'py, PyAny>> {
+        let codecs = py.import("json")?.call_method1("loads", (&self.codecs,))?;
+        codecs.get_item(0)?.get_item("configuration")
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "PyRasterLoadRequest(uri={:?}, source_shape={:?})",
-            self.uri, self.source_shape
+            "PyRasterLoadRequest(uri={:?}, codecs={:?}, source_shape={:?})",
+            self.uri, self.codecs, self.source_shape
         )
     }
 }
@@ -400,11 +420,11 @@ impl PyRasterLoadResult {
 #[pyfunction]
 pub fn py_raster_loader(
     py_name: Py<PyAny>,
-    py_supports_format: Py<PyAny>,
+    py_supports_codec: Py<PyAny>,
     py_load: Py<PyAny>,
 ) -> PyRasterLoaderWrapper {
     PyRasterLoaderWrapper {
-        inner: Arc::new(PyRasterLoader::new(py_name, py_supports_format, py_load)),
+        inner: Arc::new(PyRasterLoader::new(py_name, py_supports_codec, py_load)),
     }
 }
 
@@ -421,8 +441,8 @@ impl PyRasterLoaderWrapper {
         self.inner.name()
     }
 
-    fn supports_format(&self, format: Option<&str>) -> bool {
-        self.inner.supports_format(format)
+    fn supports_codec(&self, codec: &str) -> bool {
+        self.inner.supports_codec(codec)
     }
 
     fn __repr__(&self) -> String {

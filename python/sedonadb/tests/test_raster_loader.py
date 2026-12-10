@@ -17,7 +17,7 @@
 
 """Tests for Python-backed raster loaders."""
 
-from typing import List, Optional
+from typing import List
 
 import numpy as np
 import pyarrow as pa
@@ -30,18 +30,16 @@ from sedonadb.raster_loader import RasterLoader, RasterLoadResult
 class MockRasterLoader(RasterLoader):
     """A mock raster loader for testing."""
 
-    def __init__(
-        self, name: str = "mock", supported_formats: List[Optional[str]] = None
-    ):
+    def __init__(self, name: str = "mock", supported_codecs: List[str] = ("mock",)):
         self._name = name
-        self._supported_formats = supported_formats or [None]  # Default: catch-all
+        self._supported_codecs = list(supported_codecs)
         self._load_calls = []
 
     def name(self) -> str:
         return self._name
 
-    def supports_format(self, format: Optional[str]) -> bool:
-        return format in self._supported_formats
+    def supports_codec(self, codec: str) -> bool:
+        return codec in self._supported_codecs
 
     def load(self, requests):
         """Load raster data - returns mock bytes for testing."""
@@ -66,36 +64,37 @@ def test_py_raster_loader_creation():
     wrapper = loader.__sedonadb_raster_loader__()
 
     assert wrapper.name() == "test_loader"
-    assert wrapper.supports_format(None) is True
-    assert wrapper.supports_format("zarr") is False
+    assert wrapper.supports_codec("mock") is True
+    assert wrapper.supports_codec("sedona.zarr") is False
 
 
-def test_py_raster_loader_supports_format():
-    """Test format support checking."""
-    loader = MockRasterLoader(name="zarr_loader", supported_formats=["zarr", "zarr-v3"])
+def test_py_raster_loader_supports_codec():
+    """Test codec support checking."""
+    loader = MockRasterLoader(
+        name="zarr_loader", supported_codecs=["sedona.zarr", "zarr-v3"]
+    )
     wrapper = loader.__sedonadb_raster_loader__()
 
     assert wrapper.name() == "zarr_loader"
-    assert wrapper.supports_format("zarr") is True
-    assert wrapper.supports_format("zarr-v3") is True
-    assert wrapper.supports_format(None) is False
-    assert wrapper.supports_format("gdal") is False
+    assert wrapper.supports_codec("sedona.zarr") is True
+    assert wrapper.supports_codec("zarr-v3") is True
+    assert wrapper.supports_codec("sedona.gdal") is False
 
 
 def test_py_raster_loader_registration():
     """Test that rs_ensureloaded invokes a registered Python raster loader."""
-    loader = MockRasterLoader(name="mock_loader", supported_formats=["test_format"])
+    loader = MockRasterLoader(name="mock_loader", supported_codecs=["test_codec"])
 
     # Connect and register our mock loader
     sd = sedonadb.connect()
     sd.register(loader)
 
-    # Create an OutDb raster with our custom format
+    # Create an OutDb raster read with our custom codec
     raster = Raster.lazy(
         uri="test://mock/data",
         shape=(4, 4),
         dtype="UInt8",
-        format="test_format",
+        codecs='[{"configuration":{"level":3},"name":"test_codec"}]',
     )
 
     # Create a table with the OutDb raster
@@ -114,6 +113,9 @@ def test_py_raster_loader_registration():
     assert len(requests) == 1
     req = requests[0]
     assert req.uri == "test://mock/data"
+    assert req.codec_name == "test_codec"
+    assert req.codec_configuration == {"level": 3}
+    assert req.codecs == '[{"configuration":{"level":3},"name":"test_codec"}]'
     assert req.source_shape == [4, 4]
     assert req.data_type.name == "uint8"
 
@@ -124,15 +126,17 @@ def test_rs_ensureloaded_input_is_partitioned_by_raster_source():
     partitions a whole-batch round-robin reaches, rows of one raster stay
     together (each raster loaded once), and results match a single-partition
     run."""
-    # 32 rows reading two bands of 8 files (URIs that differ only by
-    # `#band=`), plus in-db and null rows that have no file to group by. One
-    # batch, which a round-robin would deal to a single partition.
+    # 32 rows reading two bands of 8 files (rows that differ only by the
+    # codec's band), plus in-db and null rows that have no file to group by.
+    # One batch, which a round-robin would deal to a single partition.
     lazy = [
         Raster.lazy(
-            uri=f"test://mock/r{i % 8}.tif#band={i // 8 % 2 + 1}",
+            uri=f"test://mock/r{i % 8}.tif",
             shape=(4, 4),
             dtype="UInt8",
-            format="test_format",
+            codecs=(
+                '[{"configuration":{"band":%d},"name":"test_codec"}]' % (i // 8 % 2 + 1)
+            ),
         )._array
         for i in range(32)
     ]
@@ -147,7 +151,7 @@ def test_rs_ensureloaded_input_is_partitioned_by_raster_source():
 
     results = {}
     for target_partitions in (1, 4):
-        loader = MockRasterLoader(name="mock_loader", supported_formats=["test_format"])
+        loader = MockRasterLoader(name="mock_loader", supported_codecs=["test_codec"])
         sd = sedonadb.connect()
         sd.register(loader)
         sd.sql(
@@ -172,9 +176,13 @@ def test_rs_ensureloaded_input_is_partitioned_by_raster_source():
         results[target_partitions] = sorted(rows, key=lambda row: row["id"])
         assert len(rows) == 35
         assert results[target_partitions][-1]["raster"] is None
-        uris = [req.uri for requests in loader._load_calls for req in requests]
-        assert sorted(uris) == sorted(
-            f"test://mock/r{i}.tif#band={band}" for i in range(8) for band in (1, 2)
+        sources = [
+            (req.uri, req.codec_configuration["band"])
+            for requests in loader._load_calls
+            for req in requests
+        ]
+        assert sorted(sources) == sorted(
+            (f"test://mock/r{i}.tif", band) for i in range(8) for band in (1, 2)
         )
 
     assert results[4] == results[1]
@@ -182,12 +190,12 @@ def test_rs_ensureloaded_input_is_partitioned_by_raster_source():
 
 def test_raster_loader_sedonadb_raster_loader_method():
     """Test that the __sedonadb_raster_loader__ method works correctly."""
-    loader = MockRasterLoader(name="test_loader", supported_formats=["zarr"])
+    loader = MockRasterLoader(name="test_loader", supported_codecs=["sedona.zarr"])
     wrapper = loader.__sedonadb_raster_loader__()
 
     assert wrapper.name() == "test_loader"
-    assert wrapper.supports_format("zarr") is True
-    assert wrapper.supports_format(None) is False
+    assert wrapper.supports_codec("sedona.zarr") is True
+    assert wrapper.supports_codec("sedona.gdal") is False
 
 
 def test_view_entry_creation():

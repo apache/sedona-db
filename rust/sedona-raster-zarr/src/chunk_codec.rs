@@ -31,12 +31,11 @@
 
 use arrow_schema::ArrowError;
 use async_trait::async_trait;
-use sedona_raster::chunk::{ZARR_CODEC, parse_codecs};
+use sedona_raster::chunk::{Codec, ZARR_CODEC, parse_codecs};
 use sedona_raster::chunk_codec::{ChunkCodec, ChunkIo, ChunkLoadRequest};
 use sedona_raster::raster_loader::{RasterLoadRequest, RasterLoadResult};
 
 use crate::raster_loader::ZarrLoader;
-use crate::source_uri::build_array_anchor;
 
 /// The `sedona.zarr` codec. It keeps the Zarr loader's caches of opened
 /// arrays and shard indexes across calls.
@@ -58,8 +57,10 @@ impl ZarrCodec {
     }
 }
 
-/// The array path a `sedona.zarr` band reads, and its store root.
-fn array_of<'a>(req: &ChunkLoadRequest<'a>) -> Result<(&'a str, String), ArrowError> {
+/// The store a `sedona.zarr` band reads and its codec, which names the
+/// array in it. Only whole arrays: a band holding one chunk carries the
+/// chunk's byte range and the array's own codecs instead.
+fn array_of<'a>(req: &ChunkLoadRequest<'a>) -> Result<(&'a str, Codec), ArrowError> {
     let invalid = |msg: String| ArrowError::InvalidArgumentError(msg);
     let codecs = parse_codecs(req.codecs).map_err(|e| invalid(e.to_string()))?;
     let [codec] = codecs.as_slice() else {
@@ -74,7 +75,7 @@ fn array_of<'a>(req: &ChunkLoadRequest<'a>) -> Result<(&'a str, String), ArrowEr
             codec.name
         )));
     }
-    let array = codec
+    codec
         .config_str("array")
         .map_err(|e| invalid(e.to_string()))?
         .ok_or_else(|| invalid(format!("'{ZARR_CODEC}' needs an `array` configuration")))?;
@@ -84,23 +85,15 @@ fn array_of<'a>(req: &ChunkLoadRequest<'a>) -> Result<(&'a str, String), ArrowEr
         )));
     }
     let chunk = req.chunk;
-    let store = match chunk.uri {
+    match chunk.uri {
         Some(uri) if chunk.offset.is_none() && chunk.size.is_none() && chunk.inline.is_none() => {
-            uri
+            Ok((uri, codec.clone()))
         }
-        _ => {
-            return Err(invalid(format!(
-                "a '{ZARR_CODEC}' chunk is a whole store: a uri with no offset, size or \
-                 inline bytes, got {chunk:?}"
-            )));
-        }
-    };
-    if store.contains('#') {
-        return Err(invalid(format!(
-            "'{ZARR_CODEC}' store uri '{store}' has a fragment; percent-encode '#' in a key"
-        )));
+        _ => Err(invalid(format!(
+            "a '{ZARR_CODEC}' chunk is a whole store: a uri with no offset, size or \
+             inline bytes, got {chunk:?}"
+        ))),
     }
-    Ok((store, array.to_string()))
 }
 
 #[async_trait]
@@ -114,20 +107,16 @@ impl ChunkCodec for ZarrCodec {
         reqs: &[&ChunkLoadRequest<'_>],
         io: &ChunkIo,
     ) -> Result<Vec<RasterLoadResult>, ArrowError> {
-        // The Zarr loader addresses an array by an anchor URI, the store
-        // root with the array path in its fragment.
-        let anchors = reqs
+        let targets = reqs
             .iter()
-            .map(|req| {
-                let (store, array) = array_of(req)?;
-                Ok(build_array_anchor(store, &array))
-            })
+            .map(|req| array_of(req))
             .collect::<Result<Vec<_>, ArrowError>>()?;
         let loads: Vec<RasterLoadRequest<'_>> = reqs
             .iter()
-            .zip(&anchors)
-            .map(|(req, anchor)| RasterLoadRequest {
-                uri: anchor,
+            .zip(&targets)
+            .map(|(req, (store, codec))| RasterLoadRequest {
+                uri: store,
+                codec,
                 dim_names: req.dim_names,
                 source_shape: req.source_shape,
                 view: req.view,
@@ -339,12 +328,6 @@ mod tests {
                 store,
                 "array",
             ),
-            (
-                r#"[{"name":"sedona.zarr","configuration":{"array":"a","chunk":[0,0]}}]"#
-                    .to_string(),
-                store,
-                "takes only `array`",
-            ),
             (r#"["zstd"]"#.to_string(), store, "is not 'sedona.zarr'"),
             (
                 format!(
@@ -364,9 +347,10 @@ mod tests {
                 "whole store",
             ),
             (
-                zarr_codecs("a"),
-                BandChunk::whole_object("/tmp/store.zarr#frag"),
-                "fragment",
+                r#"[{"name":"sedona.zarr","configuration":{"array":"a","chunk":[0,0]}}]"#
+                    .to_string(),
+                store,
+                "takes only `array`",
             ),
         ] {
             let err = load(codecs, chunk).await;
