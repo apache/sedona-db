@@ -33,7 +33,7 @@ use datafusion_execution::{
 use datafusion_expr::{AggregateUDF, Expr, HigherOrderUDF, ScalarUDF, WindowUDF};
 use datafusion_physical_expr::PhysicalExpr;
 #[cfg(feature = "protobuf")]
-use sedona_common::DATAFUSION_PROTO_VERSION;
+use sedona_common::DATAFUSION_PROTO_MAJOR_VERSION;
 use sedona_common::{sedona_internal_datafusion_err, sedona_internal_err};
 
 pub use sedona_expr::placeholder_udf::{
@@ -206,13 +206,12 @@ unsafe fn check_expr_property_args(
         }
         let bytes = std::slice::from_raw_parts(args, args_len);
         return match serde_json::from_slice::<ProtobufArgs>(bytes) {
-            Ok(args) if args.version == DATAFUSION_PROTO_VERSION => ERRNO_OK,
-            Ok(args) => {
+            Ok(args) if args.version == DATAFUSION_PROTO_MAJOR_VERSION => ERRNO_OK,
+            Ok(_) => {
                 set_ffi_error!(
                     err,
-                    "Requested DataFusion version {}, producer uses {}",
-                    args.version,
-                    DATAFUSION_PROTO_VERSION
+                    "Protobuf expression requires DataFusion major version {}",
+                    DATAFUSION_PROTO_MAJOR_VERSION
                 );
                 libc::EPROTONOSUPPORT
             }
@@ -657,7 +656,7 @@ pub fn get_expr_view_bytes_property(expr: &SedonaCExprView, property: &str) -> R
                 "datafusion_expr_protobuf" | "datafusion_physical_expr_protobuf"
             ) {
                 static ARGS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-                    serde_json::json!({ "version": DATAFUSION_PROTO_VERSION }).to_string()
+                    serde_json::json!({ "version": DATAFUSION_PROTO_MAJOR_VERSION }).to_string()
                 });
                 let mut versioned_out = FFI_ArrowArray::empty();
                 let mut versioned_err = SedonaCError::default();
@@ -833,7 +832,7 @@ mod tests {
 
     #[cfg(feature = "protobuf")]
     #[test]
-    fn protobuf_producers_require_an_exact_version_when_supplied() {
+    fn protobuf_producers_require_a_matching_major_when_supplied() {
         use datafusion_physical_expr::expressions::Column;
 
         let logical = col("x");
@@ -867,17 +866,19 @@ mod tests {
                 }
             };
 
-            let version = datafusion::DATAFUSION_VERSION;
-            let exact = serde_json::json!({ "version": version }).to_string();
+            let major = DATAFUSION_PROTO_MAJOR_VERSION;
+            let exact = serde_json::json!({ "version": major }).to_string();
             assert_eq!(
                 request(Some(exact.as_bytes())).unwrap(),
                 request(None).unwrap()
             );
-            let other = format!("{version}-other");
-            let mismatch = serde_json::json!({ "version": other }).to_string();
-            let (code, message) = request(Some(mismatch.as_bytes())).unwrap_err();
-            assert_eq!(code, libc::EPROTONOSUPPORT);
-            assert!(message.contains(&other));
+            let next_major = (major.parse::<u64>().unwrap() + 1).to_string();
+            for unsupported in [next_major.as_str(), datafusion::DATAFUSION_VERSION] {
+                let mismatch = serde_json::json!({ "version": unsupported }).to_string();
+                let (code, message) = request(Some(mismatch.as_bytes())).unwrap_err();
+                assert_eq!(code, libc::EPROTONOSUPPORT);
+                assert!(message.contains(major));
+            }
             assert_eq!(
                 request(Some(br#"{"version":42}"#)).unwrap_err().0,
                 libc::EINVAL
@@ -947,10 +948,8 @@ mod tests {
                 let requests = producer.requests.into_inner();
                 let args: serde_json::Value =
                     serde_json::from_slice(requests[0].as_ref().unwrap()).unwrap();
-                assert_eq!(
-                    args,
-                    serde_json::json!({ "version": datafusion::DATAFUSION_VERSION })
-                );
+                let (major, _) = datafusion::DATAFUSION_VERSION.split_once('.').unwrap();
+                assert_eq!(args, serde_json::json!({ "version": major }));
                 if status == ERRNO_OK {
                     assert_eq!(requests.len(), 1);
                 } else {
