@@ -72,7 +72,6 @@ pub struct ZarrChunkReader {
     /// `spatial_dim_indices`. Kept here so `next()` doesn't need to
     /// rebuild the `&str` slice each row.
     spatial_dims_names: Vec<String>,
-    chunk_spatial_shape: Vec<i64>,
     /// Current position in the chunk grid (row-major, C-order).
     chunk_indices: Vec<u64>,
     /// Emit one row per inner chunk when true; one row for the full group
@@ -128,7 +127,7 @@ impl ZarrChunkReader {
             spatial_dim_indices,
         } = open_and_validate(storage, group_uri, arrays, tile).await?;
 
-        let (spatial_dims_names, chunk_spatial_shape) = raster_spatial_metadata(
+        let (spatial_dims_names, _) = raster_spatial_metadata(
             &array_infos[0].dim_names,
             &array_infos[0].chunk_shape,
             &spatial_dim_indices,
@@ -149,7 +148,6 @@ impl ZarrChunkReader {
             group_transform,
             spatial_dim_indices,
             spatial_dims_names,
-            chunk_spatial_shape,
             chunk_indices,
             tile,
             exhausted: false,
@@ -171,7 +169,13 @@ impl ZarrChunkReader {
             self.group_transform
         };
         let spatial_shape = if self.tile {
-            self.chunk_spatial_shape.clone()
+            let shape = clipped_chunk_shape(&self.array_infos[0], &self.chunk_indices);
+            raster_spatial_metadata(
+                &self.array_infos[0].dim_names,
+                &shape,
+                &self.spatial_dim_indices,
+            )
+            .1
         } else {
             raster_spatial_metadata(
                 &self.array_infos[0].dim_names,
@@ -198,7 +202,10 @@ impl ZarrChunkReader {
                 build_array_anchor(&self.group_uri, &info.path)
             };
             let source_shape: Vec<i64> = if self.tile {
-                info.chunk_shape.iter().map(|&n| n as i64).collect()
+                clipped_chunk_shape(info, &self.chunk_indices)
+                    .iter()
+                    .map(|&n| n as i64)
+                    .collect()
             } else {
                 info.shape.iter().map(|&n| n as i64).collect()
             };
@@ -884,8 +891,8 @@ fn resolve_dim_names<S: ?Sized>(array: &Array<S>, path: &str) -> Result<Vec<Stri
     )))
 }
 
-/// All bands share a chunk layout and dimension names. A full-group raster
-/// also requires equal extents along its spatial dimensions.
+/// Tiled bands share a chunk layout. All bands share dimension names and
+/// spatial extents, since every raster row has one spatial shape.
 fn validate_group_constraints(
     infos: &[ArrayInfo],
     spatial_dim_indices: &[usize],
@@ -893,7 +900,7 @@ fn validate_group_constraints(
 ) -> Result<(), ArrowError> {
     let first = &infos[0];
     for other in &infos[1..] {
-        if other.chunk_grid_shape != first.chunk_grid_shape {
+        if tile && other.chunk_grid_shape != first.chunk_grid_shape {
             return Err(ArrowError::InvalidArgumentError(format!(
                 "arrays {} and {} have different chunk grid shapes ({:?} vs {:?}); \
                  every array in the group must share the same chunk grid. \
@@ -901,7 +908,7 @@ fn validate_group_constraints(
                 first.path, other.path, first.chunk_grid_shape, other.chunk_grid_shape
             )));
         }
-        if other.chunk_shape != first.chunk_shape {
+        if tile && other.chunk_shape != first.chunk_shape {
             return Err(ArrowError::InvalidArgumentError(format!(
                 "arrays {} and {} have different chunk shapes ({:?} vs {:?}); \
                  every array in the group must share the same chunk shape. \
@@ -917,24 +924,33 @@ fn validate_group_constraints(
                 first.path, other.path, first.dim_names, other.dim_names
             )));
         }
-        if !tile {
-            for &axis in spatial_dim_indices {
-                if other.shape[axis] != first.shape[axis] {
-                    return Err(ArrowError::InvalidArgumentError(format!(
-                        "arrays {} and {} have different extents along spatial dimension {:?} \
-                         ({} vs {}). Pass `arrays=[...]` to select compatible arrays or \
-                         `tile=True` to read by chunk.",
-                        first.path,
-                        other.path,
-                        first.dim_names[axis],
-                        first.shape[axis],
-                        other.shape[axis]
-                    )));
-                }
+        for &axis in spatial_dim_indices {
+            if other.shape[axis] != first.shape[axis] {
+                return Err(ArrowError::InvalidArgumentError(format!(
+                    "arrays {} and {} have different extents along spatial dimension {:?} \
+                     ({} vs {}). Pass `arrays=[...]` to select compatible arrays.",
+                    first.path,
+                    other.path,
+                    first.dim_names[axis],
+                    first.shape[axis],
+                    other.shape[axis]
+                )));
             }
         }
     }
     Ok(())
+}
+
+/// The stored chunk may include fill padding beyond the array boundary.
+fn clipped_chunk_shape(info: &ArrayInfo, indices: &[u64]) -> Vec<u64> {
+    info.shape
+        .iter()
+        .zip(&info.chunk_shape)
+        .zip(indices)
+        .map(|((&extent, &chunk), &index)| {
+            chunk.min(extent.saturating_sub(index.saturating_mul(chunk)))
+        })
+        .collect()
 }
 
 /// Pick the `(y_index, x_index)` axes of an array's dim_names.
@@ -1197,18 +1213,48 @@ mod tests {
             "spatial dimension \"y\"",
             "4 vs 3",
             "arrays=[...]",
-            "tile=True",
         ] {
             assert!(message.contains(detail), "{message}");
         }
 
-        let reader = ZarrChunkReader::try_new(storage, &uri, None, 8, true)
+        let err = ZarrChunkReader::try_new(storage, &uri, None, 8, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("different extents"));
+    }
+
+    #[tokio::test]
+    async fn full_group_accepts_different_chunk_grids() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(FilesystemStore::new(tmp.path()).unwrap());
+        zarrs::group::GroupBuilder::new()
+            .build(store.clone(), "/")
+            .unwrap()
+            .store_metadata()
+            .unwrap();
+        for (name, chunks) in [("/a", [2, 3]), ("/b", [4, 2])] {
+            ArrayBuilder::new(vec![4, 6], chunks.to_vec(), data_type::uint8(), 0u8)
+                .dimension_names(Some(["y", "x"]))
+                .build(store.clone(), name)
+                .unwrap()
+                .store_metadata()
+                .unwrap();
+        }
+
+        let uri = format!("file://{}", tmp.path().display());
+        let storage = open_storage_from_uri(&uri, object_store_for_uri(&uri).unwrap()).unwrap();
+        let reader = ZarrChunkReader::try_new(storage.clone(), &uri, None, 8, false)
             .await
             .unwrap();
         assert_eq!(
             reader.map(|batch| batch.unwrap().num_rows()).sum::<usize>(),
-            4
+            1
         );
+
+        let err = ZarrChunkReader::try_new(storage, &uri, None, 8, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("different chunk grid shapes"));
     }
 
     /// A sharded array reads as one row per inner chunk, not per shard.

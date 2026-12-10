@@ -733,8 +733,8 @@ impl AnchorPlan {
     }
 }
 
-/// One physical read. Array subsets may cross any number of chunks; chunk
-/// reads preserve the fill-padded edge-chunk behaviour of tiled scans.
+/// One physical read. Array subsets may cross any number of chunks; edge
+/// chunks use a subset to exclude fill padding beyond the array boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ReadRegion {
     Chunk(Vec<u64>),
@@ -819,7 +819,8 @@ impl AsyncRasterLoader for ZarrLoader {
             })?;
 
             let array_shape = array.array.shape();
-            let chunk_shape;
+            let mut chunk_origin = None;
+            let mut edge_chunk = false;
             let expected_shape = match &anchor.chunk_indices {
                 Some(indices) => {
                     if indices.len() != array_shape.len() {
@@ -830,12 +831,21 @@ impl AsyncRasterLoader for ZarrLoader {
                             req.uri
                         )));
                     }
-                    chunk_shape = array.chunk_shape(indices)?;
-                    chunk_shape.as_slice()
+                    let shape = array.chunk_shape(indices)?;
+                    let origin = offset_chunk_subset(array, indices, &vec![0; indices.len()])?;
+                    let clipped = shape
+                        .iter()
+                        .zip(&origin)
+                        .zip(array_shape)
+                        .map(|((&chunk, &start), &extent)| chunk.min(extent.saturating_sub(start)))
+                        .collect();
+                    edge_chunk = shape != clipped;
+                    chunk_origin = Some(origin);
+                    clipped
                 }
-                None => array_shape,
+                None => array_shape.to_vec(),
             };
-            let expected_shape_i64 = shape_i64(expected_shape, req.uri)?;
+            let expected_shape_i64 = shape_i64(&expected_shape, req.uri)?;
             if req.source_shape != expected_shape_i64 {
                 return Err(ArrowError::InvalidArgumentError(format!(
                     "Zarr OutDb source_shape {:?} does not match {} shape {:?} ({})",
@@ -852,9 +862,7 @@ impl AsyncRasterLoader for ZarrLoader {
 
             let native = native_subset(req.view);
             let (region, source_shape, view) = match (&anchor.chunk_indices, native) {
-                // Preserve whole edge chunks, including fill padding past the
-                // array shape, exactly as tiled scans have always done.
-                (Some(indices), _) if req.view.is_identity(req.source_shape) => (
+                (Some(indices), _) if !edge_chunk && req.view.is_identity(req.source_shape) => (
                     ReadRegion::Chunk(indices.clone()),
                     req.source_shape.to_vec(),
                     req.view.clone(),
@@ -877,6 +885,14 @@ impl AsyncRasterLoader for ZarrLoader {
                         )
                     }
                 }
+                (Some(_), None) if edge_chunk => (
+                    ReadRegion::ArraySubset {
+                        start: chunk_origin.expect("chunk anchor has an origin"),
+                        shape: expected_shape.clone(),
+                    },
+                    req.source_shape.to_vec(),
+                    req.view.clone(),
+                ),
                 (Some(indices), None) => (
                     ReadRegion::Chunk(indices.clone()),
                     req.source_shape.to_vec(),
@@ -904,7 +920,7 @@ impl AsyncRasterLoader for ZarrLoader {
             // Check the physical read after view pushdown and before any pixel I/O.
             let read_shape = match &region {
                 ReadRegion::ArraySubset { shape, .. } => shape,
-                ReadRegion::Chunk(_) => expected_shape,
+                ReadRegion::Chunk(_) => &expected_shape,
             };
             let bytes = read_shape
                 .iter()
@@ -1433,6 +1449,61 @@ mod tests {
         };
         let result = loader.load(&[&req]).await.unwrap();
         assert_eq!(result[0].bytes.as_slice(), &[5]);
+    }
+
+    #[tokio::test]
+    async fn edge_chunk_load_excludes_fill_padding_for_identity_and_reversed_views() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(FilesystemStore::new(tmp.path()).unwrap());
+        let array = ArrayBuilder::new([3, 5], [2, 2], zarr_dtype::uint8(), 0u8)
+            .build(store, "/pixels")
+            .unwrap();
+        array.store_metadata().unwrap();
+        array
+            .store_array_subset(&array.subset_all(), &(1u8..=15).collect::<Vec<_>>())
+            .unwrap();
+
+        let store_uri = format!("file://{}", tmp.path().display());
+        let loader = ZarrLoader::new();
+        let corner = build_chunk_anchor(&store_uri, "pixels", &[1, 2]);
+        let identity = ViewEntries::identity_for_shape(&[1, 1]);
+        let corner_req = RasterLoadRequest {
+            uri: &corner,
+            dim_names: &["y", "x"],
+            source_shape: &[1, 1],
+            view: &identity,
+            data_type: BandDataType::UInt8,
+        };
+        let result = loader.load(&[&corner_req]).await.unwrap();
+        assert_eq!(result[0].bytes.as_slice(), &[15]);
+        assert_eq!(result[0].source_shape, [1, 1]);
+
+        let edge = build_chunk_anchor(&store_uri, "pixels", &[1, 1]);
+        let reversed = ViewEntries::new(vec![
+            ViewEntry {
+                source_axis: 0,
+                start: 0,
+                step: 1,
+                steps: 1,
+            },
+            ViewEntry {
+                source_axis: 1,
+                start: 1,
+                step: -1,
+                steps: 2,
+            },
+        ]);
+        let edge_req = RasterLoadRequest {
+            uri: &edge,
+            dim_names: &["y", "x"],
+            source_shape: &[1, 2],
+            view: &reversed,
+            data_type: BandDataType::UInt8,
+        };
+        let result = loader.load(&[&edge_req]).await.unwrap();
+        assert_eq!(result[0].bytes.as_slice(), &[13, 14]);
+        assert_eq!(result[0].source_shape, [1, 2]);
+        assert_eq!(result[0].view, reversed);
     }
 
     #[tokio::test]

@@ -442,8 +442,8 @@ def test_sharded_array_reads_one_row_per_inner_chunk(tmp_path):
     """A sharded array yields one row per inner chunk, not one per shard.
 
     Shape (3, 5) with 2x2 inner chunks in 4x4 shards: a 2x3 inner-chunk
-    grid inside a 1x2 shard grid. The reader must emit six 2x2 rows with
-    the pixels of each inner chunk (fill value past the array edge). Reading
+    grid inside a 1x2 shard grid. The reader must emit six clipped rows with
+    the pixels of each inner chunk. Reading
     per shard would give two 4x4 rows instead. The rows come back in no
     particular order once the loads are spread over partitions, so each is
     matched to its inner chunk by its chunk anchor.
@@ -466,19 +466,20 @@ def test_sharded_array_reads_one_row_per_inner_chunk(tmp_path):
     tab = t.select(raster=t.raster.funcs.rs_ensureloaded()).to_arrow_table()
     assert tab.num_rows == 6
 
-    padded = np.zeros((4, 6), dtype=np.uint8)
-    padded[:3, :5] = values
     chunks = {}
     for i in range(tab.num_rows):
-        band = tab["raster"][i].as_py().bands[0]
+        raster = tab["raster"][i].as_py()
+        band = raster.bands[0]
         anchor = re.search(r"&chunk=(\d+),(\d+)$", band.outdb_uri)
         assert anchor, band.outdb_uri
-        chunks[(int(anchor.group(1)), int(anchor.group(2)))] = band.to_numpy()
+        chunks[(int(anchor.group(1)), int(anchor.group(2)))] = raster
     assert sorted(chunks) == [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]
-    for (cy, cx), chunk in chunks.items():
-        assert chunk.shape == (2, 2)
-        expected = padded[2 * cy : 2 * cy + 2, 2 * cx : 2 * cx + 2]
-        np.testing.assert_array_equal(chunk, expected, err_msg=f"chunk {(cy, cx)}")
+    for (cy, cx), raster in chunks.items():
+        expected = values[2 * cy : 2 * cy + 2, 2 * cx : 2 * cx + 2]
+        assert (raster.height, raster.width) == expected.shape
+        assert raster.transform[0] == 2 * cx
+        assert raster.transform[3] == -2 * cy
+        np.testing.assert_array_equal(raster.bands[0].to_numpy(), expected)
 
 
 # Each numpy dtype below maps to a different `BandDataType` arm in
