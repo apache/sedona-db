@@ -452,6 +452,12 @@ impl SpatialFilterFactory {
         }
     }
 
+    // Planar edges stay within their endpoints' XY bounds. Spherical edges can
+    // reach a higher latitude or cross the antimeridian, and their bounds are
+    // padded for roundoff. Containment therefore needs the literal's edge type.
+    // DataFusion's logical and physical protobuf codecs preserve the WKB bytes
+    // but drop the literal's Arrow extension metadata, which carries that type.
+    // In that case we can still test for intersection with the vertex bounds.
     fn containment_filter(&self, column: Column, literal: &Literal) -> Result<SpatialFilter> {
         let field = literal.return_field(&Schema::empty())?;
         if field.extension_type_name().is_none() {
