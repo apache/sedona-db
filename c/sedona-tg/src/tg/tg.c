@@ -3625,20 +3625,27 @@ static bool line_covers_segment_iter(struct tg_segment seg, int index,
 }
 
 // line_covers_segment returns true if every point of seg is on the line,
-// possibly spanning multiple line segments. On success, index is set to the
-// line segment that covers the end of seg.
+// possibly spanning multiple line segments. index is the line segment to try
+// first. On success, index is set to the line segment that covers the end of
+// seg.
 static bool line_covers_segment(const struct tg_line *line,
     struct tg_segment seg, int *index)
 {
     int nsegs = tg_line_num_segments(line);
-    struct line_covers_segment_iter_ctx ctx = { .rest = seg, .next_index = -1 };
-    while (1) {
+    struct line_covers_segment_iter_ctx ctx = { .rest = seg,
+        .next_index = *index };
+    for (bool first = true; ; first = false) {
         ctx.next = ctx.rest.a;
-        // Follow the segments next to the last one before searching, so that
+        // Check the segments next to the last one before searching, so that
         // a run of segments along seg does not search the whole line at each
-        // vertex.
+        // vertex. On the first step also check the last segment itself: it
+        // covered the end of the previous segment of the other line. After
+        // that it ends at rest.a and cannot reach further.
         int last = ctx.next_index;
-        for (int k = last-1; last >= 0 && k <= last+1 && !ctx.covers; k += 2) {
+        int step = first ? 1 : 2;
+        for (int k = last-1; last >= 0 && k <= last+1 && !ctx.covers;
+            k += step)
+        {
             if (k >= 0 && k < nsegs) {
                 line_covers_segment_iter(tg_line_segment_at(line, k), k, &ctx);
             }
