@@ -498,4 +498,39 @@ mod test {
             Err(TgError::UnsupportedContainmentPredicate)
         ));
     }
+
+    #[test]
+    fn overlapping_lines_do_not_touch() {
+        test_predicate::<Touches>("LINESTRING (0 0, 1 0)", "LINESTRING (0 0, 2 0)", false);
+        test_predicate::<Touches>("LINESTRING (0 0, 2 0)", "LINESTRING (0 0, 1 0)", false);
+        test_predicate::<Touches>("LINESTRING (0 0, 1 0)", "LINESTRING (2 0, 0 0)", false);
+        test_predicate::<Touches>("LINESTRING (0 0, 1 1)", "LINESTRING (1 1, 0.5 0.5)", false);
+        test_predicate::<Touches>("LINESTRING (0 0, 2 0)", "LINESTRING (0 0, 1 0, 2 0)", false);
+        test_predicate::<Touches>(
+            "MULTILINESTRING ((0 0, 1 0))",
+            "LINESTRING (0 0, 2 0)",
+            false,
+        );
+        test_predicate::<Touches>("LINESTRING (0 0, 1 0)", "LINESTRING (0 0, 0 0, 2 0)", false);
+        test_predicate::<Touches>(
+            "LINESTRING (1 0, 2 0)",
+            "LINESTRING (0 0, 2 0, 2 2, 0 0)",
+            false,
+        );
+
+        // Both endpoints are integer multiples of (969693, 759176).
+        let shorter = "LINESTRING (0 0, 623512599 488150168)";
+        let longer = "LINESTRING (0 0, 888238788 695405216)";
+        test_predicate::<Touches>(shorter, longer, false);
+        test_predicate::<Touches>(longer, shorter, false);
+
+        // Lines that only share an endpoint
+        test_predicate::<Touches>("LINESTRING (0 0, 1 0)", "LINESTRING (1 0, 2 0)", true);
+        test_predicate::<Touches>("LINESTRING (0 0, 0 1)", "LINESTRING (0 0, 0 0, 1 1)", true);
+
+        // Lines that are nearly collinear but only share an endpoint
+        let longer = "LINESTRING (0 0, 200000001 199999999)";
+        test_predicate::<Touches>("LINESTRING (0 0, 100000000 99999999)", longer, true);
+        test_predicate::<Touches>("LINESTRING (100000000 99999999, 0 0)", longer, true);
+    }
 }
