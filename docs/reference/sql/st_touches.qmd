@@ -27,6 +27,8 @@ kernels:
 
 Returns `true` if the two geometries have at least one boundary point in common but no interior points in common.
 
+With the tg backend, this function raises an error if either input contains two components that intersect each other and both intersect the other input. In that case, a boundary shared by components can be interior to the collection.
+
 ## Examples
 
 ```sql
