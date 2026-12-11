@@ -557,6 +557,13 @@ struct SedonaCTableProvider {
   /// This is used to implement PlanProperties and other values that can be
   /// easily retrieved and serialized. The data type associated with the out
   /// array may be retrieved with the get_property_schema callback.
+  ///
+  /// get_column_default takes no arguments and returns one non-null Struct
+  /// containing all literal defaults, with fields named after their columns.
+  /// Field types and metadata describe the literals. Absent fields have no
+  /// default; null field values represent literal NULL defaults. Nonliteral defaults
+  /// return EINVAL. Older providers return ENOTSUP from get_property_schema for this
+  /// property. The importer caches the defaults.
   int (*get_property)(const struct SedonaCTableProvider* self, const char* property,
                       struct SedonaCExecutionPlanArgs* args, struct ArrowArray* out,
                       struct SedonaCError* err);
