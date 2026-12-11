@@ -17,6 +17,7 @@
 use std::sync::Arc;
 
 use crate::ensure_loaded::EnsureLoadedOptimizerRule;
+use crate::global_order::PreserveGlobalOrder;
 use crate::logical_plan_node::SpatialJoinPlanNode;
 use crate::reconcile_union_crs::ReconcileUnionCrs;
 use crate::reject_geometry_comparisons::RejectGeometryComparisons;
@@ -25,6 +26,7 @@ use crate::spatial_expr_utils::{
 };
 use crate::spatial_order::SpatialOrderOptimizerRule;
 use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TransformedResult};
 use datafusion_common::{NullEquality, Result, plan_err};
@@ -85,6 +87,33 @@ pub fn register_sedona_analyzer_rules(
     Ok(session_state_builder
         .with_analyzer_rule(Arc::new(RejectOrderedAggregates))
         .with_analyzer_rule(Arc::new(ReconcileUnionCrs)))
+}
+
+/// Register the rule preserving global order above computed projections.
+///
+/// Tracked by <https://github.com/apache/sedona-db/issues/1532>.
+pub fn register_global_order_optimizer(
+    mut session_state_builder: SessionStateBuilder,
+) -> Result<SessionStateBuilder> {
+    let physical_optimizer = session_state_builder
+        .physical_optimizers()
+        .get_or_insert_with(PhysicalOptimizer::new);
+    let rule_pos = physical_optimizer
+        .rules
+        .iter()
+        .position(|rule| {
+            matches!(
+                rule.name(),
+                "OutputRequirements" | "sedona.preserve_global_order"
+            )
+        })
+        .ok_or_else(|| {
+            sedona_internal_datafusion_err!(
+                "OutputRequirements rule not found in default physical optimizer rules"
+            )
+        })?;
+    physical_optimizer.rules[rule_pos] = Arc::new(PreserveGlobalOrder);
+    Ok(session_state_builder)
 }
 
 /// Register the logical spatial join optimizer rules.
