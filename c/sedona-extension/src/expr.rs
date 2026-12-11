@@ -49,6 +49,9 @@ use crate::{
     },
 };
 
+#[cfg(feature = "protobuf")]
+mod protobuf_export;
+
 /// Wrapper around a [datafusion_expr::Expr] that can be exported across FFI.
 pub struct ExportedExprView<'a> {
     expr: &'a Expr,
@@ -89,18 +92,20 @@ impl<'a> ExportedExprView<'a> {
         }
     }
 
-    fn get_property(&self, property: &str) -> Result<PropertyValue, String> {
+    fn get_property(
+        &self,
+        property: &str,
+        literals: LiteralEncoding,
+    ) -> Result<PropertyValue, String> {
+        #[cfg(not(feature = "protobuf"))]
+        let _ = literals;
         match property {
             "debug_string" => Ok(PropertyValue::String(format!("{:?}", self.expr))),
             "display_string" => Ok(PropertyValue::String(format!("{}", self.expr))),
             #[cfg(feature = "protobuf")]
-            "datafusion_expr_protobuf" => {
-                use datafusion_proto::bytes::Serializeable;
-                self.expr
-                    .to_bytes()
-                    .map(|bytes| PropertyValue::Binary(bytes.to_vec()))
-                    .map_err(|e| format!("Failed to serialize expression to protobuf: {}", e))
-            }
+            "datafusion_expr_protobuf" => protobuf_export::logical_bytes(self.expr, literals)
+                .map(PropertyValue::Binary)
+                .map_err(|e| format!("Failed to serialize expression to protobuf: {}", e)),
             _ => Err(format!("Unknown property: {}", property)),
         }
     }
@@ -147,17 +152,20 @@ impl<'a> ExportedPhysicalExprView<'a> {
         }
     }
 
-    fn get_property(&self, property: &str) -> Result<PropertyValue, String> {
+    fn get_property(
+        &self,
+        property: &str,
+        literals: LiteralEncoding,
+    ) -> Result<PropertyValue, String> {
+        #[cfg(not(feature = "protobuf"))]
+        let _ = literals;
         match property {
             "debug_string" => Ok(PropertyValue::String(format!("{:?}", self.expr))),
             "display_string" => Ok(PropertyValue::String(format!("{}", self.expr))),
             #[cfg(feature = "protobuf")]
             "datafusion_physical_expr_protobuf" => {
-                use datafusion_proto::physical_plan::to_proto::serialize_physical_expr;
-                use prost::Message;
-
-                serialize_physical_expr(self.expr, &PlaceholderPhysicalExtensionCodec)
-                    .map(|protobuf| PropertyValue::Binary(protobuf.encode_to_vec()))
+                protobuf_export::physical_bytes(self.expr, literals)
+                    .map(PropertyValue::Binary)
                     .map_err(|e| format!("Failed to serialize physical expression: {e}"))
             }
             _ => Err(format!("Unknown property: {property}")),
@@ -185,14 +193,36 @@ struct ProtobufArgs {
     version: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiteralEncoding {
+    Plain,
+    #[cfg(feature = "protobuf")]
+    Native,
+}
+
+#[cfg(feature = "protobuf")]
+impl LiteralEncoding {
+    fn for_reader(property: &str, major: &str) -> Self {
+        // DataFusion 56 introduced physical literal_with_metadata. No released
+        // major supports the proposed logical variant (DataFusion PR #27971).
+        if property == "datafusion_physical_expr_protobuf"
+            && major.parse::<u64>().is_ok_and(|major| major >= 56)
+        {
+            Self::Native
+        } else {
+            Self::Plain
+        }
+    }
+}
+
 unsafe fn check_expr_property_args(
     property: &str,
     args: *const u8,
     args_len: usize,
     err: *mut SedonaCError,
-) -> c_int {
+) -> Result<LiteralEncoding, c_int> {
     if args_len == 0 {
-        return ERRNO_OK;
+        return Ok(LiteralEncoding::Plain);
     }
 
     #[cfg(feature = "protobuf")]
@@ -202,22 +232,24 @@ unsafe fn check_expr_property_args(
     ) {
         if args.is_null() {
             set_ffi_error!(err, "Missing protobuf arguments");
-            return libc::EINVAL;
+            return Err(libc::EINVAL);
         }
         let bytes = std::slice::from_raw_parts(args, args_len);
         return match serde_json::from_slice::<ProtobufArgs>(bytes) {
-            Ok(args) if args.version == DATAFUSION_PROTO_MAJOR_VERSION => ERRNO_OK,
+            Ok(args) if args.version == DATAFUSION_PROTO_MAJOR_VERSION => {
+                Ok(LiteralEncoding::for_reader(property, &args.version))
+            }
             Ok(_) => {
                 set_ffi_error!(
                     err,
                     "Protobuf expression requires DataFusion major version {}",
                     DATAFUSION_PROTO_MAJOR_VERSION
                 );
-                libc::EPROTONOSUPPORT
+                Err(libc::EPROTONOSUPPORT)
             }
             Err(e) => {
                 set_ffi_error!(err, "Invalid protobuf arguments: {}", e);
-                libc::EINVAL
+                Err(libc::EINVAL)
             }
         };
     }
@@ -225,7 +257,7 @@ unsafe fn check_expr_property_args(
     #[cfg(not(feature = "protobuf"))]
     let _ = args;
     set_ffi_error!(err, "{} does not accept arguments", property);
-    libc::EINVAL
+    Err(libc::EINVAL)
 }
 
 unsafe extern "C" fn c_physical_expr_get_property_schema(
@@ -277,16 +309,15 @@ unsafe extern "C" fn c_physical_expr_get_property(
     }
     debug_assert!(!self_.is_null(), "self pointer is null");
     debug_assert!(!out.is_null(), "out pointer is null");
-    let code = check_expr_property_args(&property_name, args, args_len, err);
-    if code != ERRNO_OK {
-        return code;
-    }
+    let literals = match check_expr_property_args(&property_name, args, args_len, err) {
+        Ok(literals) => literals,
+        Err(code) => return code,
+    };
 
     let self_ref = &*self_;
     debug_assert!(!self_ref.private_data.is_null(), "private_data is null");
     let exported = &*(self_ref.private_data as *const ExportedPhysicalExprView);
-    let property_str = cstr_from_ptr_or_empty(property);
-    match exported.get_property(&property_str) {
+    match exported.get_property(&property_name, literals) {
         Ok(value) => {
             std::ptr::write(out, value.into_ffi_array());
             ERRNO_OK
@@ -345,17 +376,16 @@ unsafe extern "C" fn c_expr_get_property(
     debug_assert!(!self_.is_null(), "self pointer is null");
     debug_assert!(!out.is_null(), "out pointer is null");
 
-    let code = check_expr_property_args(&property_name, args, args_len, err);
-    if code != ERRNO_OK {
-        return code;
-    }
+    let literals = match check_expr_property_args(&property_name, args, args_len, err) {
+        Ok(literals) => literals,
+        Err(code) => return code,
+    };
 
     let self_ref = &*self_;
     debug_assert!(!self_ref.private_data.is_null(), "private_data is null");
     let exported = &*(self_ref.private_data as *const ExportedExprView);
-    let property_str = cstr_from_ptr_or_empty(property);
 
-    match exported.get_property(&property_str) {
+    match exported.get_property(&property_name, literals) {
         Ok(value) => {
             let ffi_array = value.into_ffi_array();
             std::ptr::write(out, ffi_array);
@@ -831,6 +861,31 @@ mod tests {
     }
 
     #[cfg(feature = "protobuf")]
+    fn request_bytes(
+        view: &SedonaCExprView,
+        property: &std::ffi::CStr,
+        args: Option<&[u8]>,
+    ) -> Result<Vec<u8>, (c_int, String)> {
+        let mut array = FFI_ArrowArray::empty();
+        let mut err = SedonaCError::default();
+        let code = unsafe {
+            view.get_property.unwrap()(
+                view,
+                property.as_ptr(),
+                args.map_or(std::ptr::null(), |a| a.as_ptr()),
+                args.map_or(0, |a| a.len()),
+                &mut array,
+                &mut err,
+            )
+        };
+        if code == ERRNO_OK {
+            Ok(crate::utils::parse_ffi_array_to_bytes(array, &DataType::Binary).unwrap())
+        } else {
+            Err((code, err.to_string()))
+        }
+    }
+
+    #[cfg(feature = "protobuf")]
     #[test]
     fn protobuf_producers_require_a_matching_major_when_supplied() {
         use datafusion_physical_expr::expressions::Column;
@@ -846,25 +901,7 @@ mod tests {
                 c"datafusion_physical_expr_protobuf",
             ),
         ] {
-            let request = |args: Option<&[u8]>| {
-                let mut array = FFI_ArrowArray::empty();
-                let mut err = SedonaCError::default();
-                let code = unsafe {
-                    view.get_property.unwrap()(
-                        &view,
-                        property.as_ptr(),
-                        args.map_or(std::ptr::null(), |a| a.as_ptr()),
-                        args.map_or(0, |a| a.len()),
-                        &mut array,
-                        &mut err,
-                    )
-                };
-                if code == ERRNO_OK {
-                    Ok(crate::utils::parse_ffi_array_to_bytes(array, &DataType::Binary).unwrap())
-                } else {
-                    Err((code, err.to_string()))
-                }
-            };
+            let request = |args: Option<&[u8]>| request_bytes(&view, property, args);
 
             let major = DATAFUSION_PROTO_MAJOR_VERSION;
             let exact = serde_json::json!({ "version": major }).to_string();
@@ -884,6 +921,62 @@ mod tests {
                 libc::EINVAL
             );
         }
+    }
+
+    #[cfg(feature = "protobuf")]
+    #[test]
+    fn protobuf_exports_nested_literals_for_the_reader() {
+        use datafusion_common::{metadata::FieldMetadata, ScalarValue};
+        use datafusion_physical_expr::expressions::{IsNullExpr, Literal};
+        use datafusion_proto::physical_plan::to_proto::serialize_physical_expr;
+        use prost::Message;
+
+        let metadata = FieldMetadata::from(HashMap::from([("key".into(), "value".into())]));
+        let scalar = ScalarValue::Int32(Some(7));
+        let logical = Expr::Literal(scalar.clone(), Some(metadata.clone())).is_null();
+        let literal = Literal::new_with_metadata(scalar, Some(metadata));
+        let annotated = Arc::new(IsNullExpr::new(Arc::new(literal))) as Arc<dyn PhysicalExpr>;
+
+        // protoc with DataFusion 54.1's schema: is_null_expr { expr { literal { int32_value: 7 } } }
+        let plain_logical = [0x32, 0x06, 0x0a, 0x04, 0x1a, 0x02, 0x30, 0x07];
+        let plain_physical = [0x2a, 0x06, 0x0a, 0x04, 0x12, 0x02, 0x30, 0x07];
+        let logical_view = ExportedExprView::new(&logical);
+        let physical_view = ExportedPhysicalExprView::new(&annotated);
+        let major = DATAFUSION_PROTO_MAJOR_VERSION;
+        let versioned = serde_json::json!({"version": major}).to_string();
+        for args in [None, Some(versioned.as_bytes())] {
+            let logical_bytes = request_bytes(
+                &logical_view.as_ffi_view(),
+                c"datafusion_expr_protobuf",
+                args,
+            )
+            .unwrap();
+            assert_eq!(logical_bytes, plain_logical);
+
+            let bytes = request_bytes(
+                &physical_view.as_ffi_view(),
+                c"datafusion_physical_expr_protobuf",
+                args,
+            )
+            .unwrap();
+            if args.is_some() && major.parse::<u64>().unwrap() >= 56 {
+                let native =
+                    serialize_physical_expr(&annotated, &PlaceholderPhysicalExtensionCodec)
+                        .unwrap();
+                assert_eq!(bytes, native.encode_to_vec());
+                assert_ne!(bytes, plain_physical);
+            } else {
+                assert_eq!(bytes, plain_physical);
+            }
+        }
+        assert_eq!(
+            LiteralEncoding::for_reader("datafusion_physical_expr_protobuf", "56"),
+            LiteralEncoding::Native
+        );
+        assert_eq!(
+            LiteralEncoding::for_reader("datafusion_expr_protobuf", "56"),
+            LiteralEncoding::Plain
+        );
     }
 
     #[cfg(feature = "protobuf")]

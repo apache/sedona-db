@@ -428,7 +428,9 @@ struct SedonaCExprView {
   /// object with the DataFusion major version as a decimal string (e.g.,
   /// {"version":"55"}). A producer returns EPROTONOSUPPORT unless the string
   /// matches its major version.
-  /// With args_len == 0, the producer returns its current protobuf encoding.
+  /// With args_len == 0, the producer writes plain literal values. Versioned
+  /// exports also omit literal field metadata unless the reader's major version
+  /// supports it for that expression type.
   /// Requesters send their major version first. If get_property fails for
   /// any reason, they retry once with NULL, 0 for backwards compatibility.
   int (*get_property)(const struct SedonaCExprView* self, const char* property,
