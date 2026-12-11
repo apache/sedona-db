@@ -3638,16 +3638,22 @@ static bool line_covers_segment(const struct tg_line *line,
         ctx.next = ctx.rest.a;
         // Check the segments next to the last one before searching, so that
         // a run of segments along seg does not search the whole line at each
-        // vertex. On the first step also check the last segment itself: it
-        // covered the end of the previous segment of the other line. After
-        // that it ends at rest.a and cannot reach further.
+        // vertex. Skip zero-length segments, so that repeated vertices do not
+        // hide the neighbor. On the first step also check the last segment
+        // itself: it covered the end of the previous segment of the other
+        // line. After that it ends at rest.a and cannot reach further.
         int last = ctx.next_index;
         int step = first ? 1 : 2;
         for (int k = last-1; last >= 0 && k <= last+1 && !ctx.covers;
             k += step)
         {
-            if (k >= 0 && k < nsegs) {
-                line_covers_segment_iter(tg_line_segment_at(line, k), k, &ctx);
+            int away = k < last ? -1 : 1;
+            for (int probe = k; probe >= 0 && probe < nsegs; probe += away) {
+                struct tg_segment s = tg_line_segment_at(line, probe);
+                if (probe == last || !pteq(s.a, s.b)) {
+                    line_covers_segment_iter(s, probe, &ctx);
+                    break;
+                }
             }
         }
         if (!ctx.covers && pteq(ctx.next, ctx.rest.a)) {
