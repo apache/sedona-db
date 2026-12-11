@@ -267,9 +267,8 @@ fn chunk_cache_from_config(config: &ConfigOptions) -> Arc<dyn RasterChunkCache> 
             cache.set_max_bytes(budget);
         }
     }
-    // Entries go idle when earlier batches drop, which the cache cannot
-    // observe, so this is where a hit-only session gives memory back.
-    cache.trim();
+    // No trim before a load: the cache evicts as batches release their
+    // buffers, so the budget already holds here.
     cache
 }
 
