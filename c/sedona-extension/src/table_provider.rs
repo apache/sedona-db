@@ -600,7 +600,7 @@ impl ImportedTableProvider {
             runtime,
             cancel_checker: None,
             check_interval: None,
-            use_async_execution: false,
+            use_async_execution: true,
         })
     }
 
@@ -632,9 +632,11 @@ impl ImportedTableProvider {
         self
     }
 
-    /// Select async-device-stream execution for plans returned by this provider.
+    /// Select whether to prefer async-device-stream execution for plans returned
+    /// by this provider.
     ///
-    /// The synchronous Arrow C stream path remains the default.
+    /// Async execution is enabled by default, falling back to synchronous
+    /// execution if the imported plan does not support `execute_async`.
     pub fn with_async_execution(mut self, use_async: bool) -> Self {
         self.use_async_execution = use_async;
         self
@@ -1200,7 +1202,8 @@ mod tests {
         Ok(ctx)
     }
 
-    /// Helper to test FFI table provider roundtrip with a SQL query.
+    /// Helper to test FFI table provider roundtrip with a SQL query using the
+    /// default execution mode.
     ///
     /// This handles the common pattern of:
     /// 1. Creating a test context with test_data table
@@ -1208,13 +1211,13 @@ mod tests {
     /// 3. Importing it and registering in a new context
     /// 4. Running the SQL query and asserting results
     fn test_roundtrip_query(sql: &str, expected: &[&str]) -> Result<()> {
-        test_roundtrip_query_with_mode(sql, expected, false)
+        test_roundtrip_query_with_mode(sql, expected, None)
     }
 
     fn test_roundtrip_query_with_mode(
         sql: &str,
         expected: &[&str],
-        use_async_execution: bool,
+        use_async_execution: Option<bool>,
     ) -> Result<()> {
         let runtime = test_runtime();
         runtime.block_on(async {
@@ -1229,8 +1232,10 @@ mod tests {
             let ffi_provider: SedonaCTableProvider = exported.into();
 
             // Import the table provider
-            let imported = ImportedTableProvider::try_new(ffi_provider, runtime.clone())?
-                .with_async_execution(use_async_execution);
+            let mut imported = ImportedTableProvider::try_new(ffi_provider, runtime.clone())?;
+            if let Some(use_async) = use_async_execution {
+                imported = imported.with_async_execution(use_async);
+            }
 
             // Create a new context and register the imported table
             let ctx2 = SessionContext::new();
@@ -1241,6 +1246,15 @@ mod tests {
             assert_batches_eq!(expected, &result);
             Ok(())
         })
+    }
+
+    #[test]
+    fn test_imported_table_provider_defaults_to_async_execution() {
+        let (imported, _runtime) = setup_imported_provider_with(TableType::Base);
+        assert!(imported.use_async_execution);
+
+        let sync_imported = imported.with_async_execution(false);
+        assert!(!sync_imported.use_async_execution);
     }
 
     #[test]
@@ -1263,6 +1277,26 @@ mod tests {
     }
 
     #[test]
+    fn test_roundtrip_simple_select_sync() {
+        test_roundtrip_query_with_mode(
+            "SELECT id, value_a FROM imported_data ORDER BY id LIMIT 5",
+            &[
+                "+----+---------+",
+                "| id | value_a |",
+                "+----+---------+",
+                "| 1  | 100     |",
+                "| 2  | 200     |",
+                "| 3  | 300     |",
+                "| 4  | 400     |",
+                "| 5  | 500     |",
+                "+----+---------+",
+            ],
+            Some(false),
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn test_roundtrip_simple_select_async() {
         test_roundtrip_query_with_mode(
             "SELECT id, value_a FROM imported_data ORDER BY id LIMIT 5",
@@ -1277,9 +1311,78 @@ mod tests {
                 "| 5  | 500     |",
                 "+----+---------+",
             ],
-            true,
+            Some(true),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn test_roundtrip_large_input_small_and_empty_output() {
+        let runtime = test_runtime();
+        runtime
+            .block_on(async {
+                let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+                let mut batches = Vec::new();
+                for batch_idx in 0..50i64 {
+                    let start = batch_idx * 100 + 1;
+                    let values: Vec<i64> = (start..start + 100).collect();
+                    batches.push(RecordBatch::try_new(
+                        schema.clone(),
+                        vec![Arc::new(Int64Array::from(values))],
+                    )?);
+                }
+
+                let producer = SessionContext::new();
+                let source = Arc::new(datafusion::datasource::MemTable::try_new(
+                    schema,
+                    vec![batches],
+                )?);
+                producer.register_table("large_source", source)?;
+
+                for mode in [None, Some(false)] {
+                    let table = producer.table("large_source").await?.into_view();
+                    let exported = ExportedTableProvider::new(
+                        table,
+                        Arc::new(producer.state()),
+                        runtime.clone(),
+                    );
+                    let mut imported =
+                        ImportedTableProvider::try_new(exported.into(), runtime.clone())?;
+                    if let Some(use_async) = mode {
+                        imported = imported.with_async_execution(use_async);
+                    }
+
+                    let consumer = SessionContext::new();
+                    consumer.register_table("imported_large", Arc::new(imported))?;
+
+                    // Heavy aggregation: large multi-batch input -> single-row output
+                    let agg = consumer
+                        .sql("SELECT COUNT(*) AS cnt, SUM(id) AS total FROM imported_large")
+                        .await?
+                        .collect()
+                        .await?;
+                    assert_batches_eq!(
+                        &[
+                            "+------+----------+",
+                            "| cnt  | total    |",
+                            "+------+----------+",
+                            "| 5000 | 12502500 |",
+                            "+------+----------+",
+                        ],
+                        &agg
+                    );
+
+                    // Zero-row output from large multi-batch input
+                    let empty = consumer
+                        .sql("SELECT id FROM imported_large WHERE id < 0")
+                        .await?
+                        .collect()
+                        .await?;
+                    assert_eq!(empty.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+                }
+                Ok::<(), DataFusionError>(())
+            })
+            .unwrap();
     }
 
     #[test]

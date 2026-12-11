@@ -26,7 +26,7 @@ use datafusion_expr::ScalarUDFImpl;
 use pyo3::prelude::*;
 use sedona::context::SedonaContext;
 use sedona::context_builder::SedonaContextBuilder;
-use sedona_common::SedonaOptions;
+use sedona_common::{FfiOptions, SedonaOptions};
 use sedona_datasource::format::ExternalFormatFactory;
 use sedona_extension::runtime::RuntimeHandle;
 
@@ -135,7 +135,7 @@ impl InternalContext {
             .extensions
             .get::<SedonaOptions>()
             .map(|options| options.ffi.use_async)
-            .unwrap_or(false);
+            .unwrap_or_else(|| FfiOptions::default().use_async);
         let (provider, table_reference) = import_table_provider_from_any(
             py,
             obj,

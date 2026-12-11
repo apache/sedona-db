@@ -99,7 +99,53 @@ FFI_TEST_CASES = [
 ]
 
 
-@pytest.mark.parametrize("use_async", [True, False])
+def test_ffi_use_async_default_and_override():
+    sd_producer = sedonadb.connect()
+    sd_consumer = sedonadb.connect()
+
+    # Default should be async stream mode
+    default_setting = sd_consumer.sql("SHOW sedona.ffi.use_async").to_pandas()
+    assert default_setting["value"].tolist() == ["true"]
+
+    # Large multi-batch input with small (1 row) and empty (0 row) outputs
+    batches = [
+        pa.array(range(batch * 100 + 1, (batch + 1) * 100 + 1), type=pa.int64())
+        for batch in range(20)
+    ]
+    source_table = pa.table({"id": pa.chunked_array(batches)})
+    sd_producer.create_data_frame(source_table).to_view("source")
+    df_producer = sd_producer.sql("SELECT id FROM source")
+
+    # Default (no SET call) uses async stream mode
+    sd_consumer.create_data_frame(df_producer).to_view("df_default")
+    agg_default = sd_consumer.sql(
+        "SELECT COUNT(*) AS cnt, SUM(id) AS total FROM df_default"
+    ).to_pandas()
+    assert agg_default["cnt"].tolist() == [2000]
+    assert agg_default["total"].tolist() == [2_001_000]
+
+    empty_default = sd_consumer.sql(
+        "SELECT id FROM df_default WHERE id < 0"
+    ).to_pandas()
+    assert len(empty_default) == 0
+
+    # Explicit override to sync mode still works
+    sd_consumer.sql("SET sedona.ffi.use_async TO false").execute()
+    override_setting = sd_consumer.sql("SHOW sedona.ffi.use_async").to_pandas()
+    assert override_setting["value"].tolist() == ["false"]
+
+    sd_consumer.create_data_frame(df_producer).to_view("df_sync")
+    agg_sync = sd_consumer.sql(
+        "SELECT COUNT(*) AS cnt, SUM(id) AS total FROM df_sync"
+    ).to_pandas()
+    assert agg_sync["cnt"].tolist() == [2000]
+    assert agg_sync["total"].tolist() == [2_001_000]
+
+    empty_sync = sd_consumer.sql("SELECT id FROM df_sync WHERE id < 0").to_pandas()
+    assert len(empty_sync) == 0
+
+
+@pytest.mark.parametrize("use_async", [None, True, False])
 @pytest.mark.parametrize("producer_sql,consumer_sql", FFI_TEST_CASES)
 def test_ffi_roundtrip(geoarrow_data, producer_sql, consumer_sql, use_async):
     # Use a real file with a reasonable number of rows so that parallelism
@@ -109,7 +155,10 @@ def test_ffi_roundtrip(geoarrow_data, producer_sql, consumer_sql, use_async):
 
     sd_producer = sedonadb.connect()
     sd_consumer = sedonadb.connect()
-    sd_consumer.sql(f"SET sedona.ffi.use_async TO {str(use_async).lower()}").execute()
+    if use_async is not None:
+        sd_consumer.sql(
+            f"SET sedona.ffi.use_async TO {str(use_async).lower()}"
+        ).execute()
 
     sd_producer.read_parquet(path).to_view("water_point")
     df_producer = sd_producer.sql(producer_sql)

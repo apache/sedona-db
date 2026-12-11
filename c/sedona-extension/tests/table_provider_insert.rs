@@ -34,7 +34,7 @@ fn runtime() -> Arc<RuntimeHandle> {
     ))
 }
 
-fn check_insert(select: &str, expected: &[i64], use_async: bool) -> Result<()> {
+fn check_insert(select: &str, expected: &[i64], use_async: Option<bool>) -> Result<()> {
     let consumer_runtime = runtime();
     let producer_runtime = consumer_runtime.clone();
     consumer_runtime.block_on(async {
@@ -47,8 +47,11 @@ fn check_insert(select: &str, expected: &[i64], use_async: bool) -> Result<()> {
             Arc::new(producer.state()),
             producer_runtime.clone(),
         );
-        let imported = ImportedTableProvider::try_new(exported.into(), consumer_runtime.clone())?
-            .with_async_execution(use_async);
+        let mut imported =
+            ImportedTableProvider::try_new(exported.into(), consumer_runtime.clone())?;
+        if let Some(use_async) = use_async {
+            imported = imported.with_async_execution(use_async);
+        }
         let consumer =
             SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
         consumer.register_table("target", Arc::new(imported))?;
@@ -100,14 +103,14 @@ fn check_insert(select: &str, expected: &[i64], use_async: bool) -> Result<()> {
                     .copied()
             })
             .collect();
-        assert_eq!(actual, expected, "{select}, async={use_async}");
+        assert_eq!(actual, expected, "{select}, async={use_async:?}");
         Ok(())
     })
 }
 
 #[test]
 fn insert_into_select_all_partitions() -> Result<()> {
-    for use_async in [false, true] {
+    for use_async in [None, Some(false), Some(true)] {
         check_insert("SELECT id FROM source", &[1, 2, 3, 4, 5, 6], use_async)?;
     }
     Ok(())
@@ -115,15 +118,23 @@ fn insert_into_select_all_partitions() -> Result<()> {
 
 #[test]
 fn insert_into_select_aggregate() -> Result<()> {
-    for use_async in [false, true] {
+    for use_async in [None, Some(false), Some(true)] {
         check_insert("SELECT SUM(id) AS id FROM source", &[21], use_async)?;
     }
     Ok(())
 }
 
 #[test]
+fn insert_into_select_zero_rows() -> Result<()> {
+    for use_async in [None, Some(false), Some(true)] {
+        check_insert("SELECT id FROM source WHERE id < 0", &[], use_async)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn insert_into_select_ordered_limit() -> Result<()> {
-    for use_async in [false, true] {
+    for use_async in [None, Some(false), Some(true)] {
         check_insert(
             "SELECT id FROM source ORDER BY id DESC LIMIT 2",
             &[5, 6],
@@ -131,6 +142,95 @@ fn insert_into_select_ordered_limit() -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[test]
+fn insert_into_large_multi_batch_input_small_and_zero_output_default_async() -> Result<()> {
+    let consumer_runtime = runtime();
+    let producer_runtime = consumer_runtime.clone();
+    consumer_runtime.block_on(async {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let mut partition_a = Vec::new();
+        let mut partition_b = Vec::new();
+        for batch_idx in 0..20i64 {
+            let base = batch_idx * 100 + 1;
+            let vals_a: Vec<i64> = (base..base + 50).collect();
+            let vals_b: Vec<i64> = (base + 50..base + 100).collect();
+            partition_a.push(RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(vals_a))],
+            )?);
+            partition_b.push(RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(vals_b))],
+            )?);
+        }
+
+        // 1..=2000 -> sum = 2000 * 2001 / 2 = 2_001_000
+        let cases: &[(&str, &[i64])] = &[
+            ("SELECT SUM(id) AS id FROM source", &[2_001_000]),
+            ("SELECT id FROM source WHERE id < 0", &[]),
+        ];
+
+        for &(select, expected) in cases {
+            let target = Arc::new(MemTable::try_new(schema.clone(), vec![vec![]])?);
+            let producer = SessionContext::new();
+            producer.register_table("target", target.clone())?;
+            let exported = ExportedTableProvider::new(
+                target,
+                Arc::new(producer.state()),
+                producer_runtime.clone(),
+            );
+            // Default settings (async enabled without calling with_async_execution).
+            let imported =
+                ImportedTableProvider::try_new(exported.into(), consumer_runtime.clone())?;
+
+            let consumer =
+                SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
+            consumer.register_table("target", Arc::new(imported))?;
+            consumer.register_table(
+                "source",
+                Arc::new(MemTable::try_new(
+                    schema.clone(),
+                    vec![partition_a.clone(), partition_b.clone()],
+                )?),
+            )?;
+
+            let insert = consumer
+                .sql(&format!("INSERT INTO target {select}"))
+                .await?
+                .create_physical_plan()
+                .await?;
+            let counts = datafusion_physical_plan::collect(insert, consumer.task_ctx()).await?;
+            let count = counts[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            assert_eq!(count.value(0), expected.len() as u64);
+
+            let result = producer
+                .sql("SELECT id FROM target ORDER BY id")
+                .await?
+                .collect()
+                .await?;
+            let actual: Vec<i64> = result
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert_eq!(actual, expected, "{select}");
+        }
+        Ok(())
+    })
 }
 
 /// A provider whose insert planning needs another task on its producer runtime.
