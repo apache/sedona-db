@@ -137,6 +137,10 @@ class ExternalFormatSpec:
 class PyogrioFormatSpec(ExternalFormatSpec):
     """An `ExternalFormatSpec` implementation wrapping GDAL/OGR via pyogrio"""
 
+    _DIRECTORY_DRIVERS = frozenset(
+        {"openfilegdb", "filegdb", "tiger", "avcbin", "tiledb"}
+    )
+
     def __init__(self, extension=""):
         self._extension = extension
         self._options = {}
@@ -144,11 +148,30 @@ class PyogrioFormatSpec(ExternalFormatSpec):
     def with_options(self, options):
         cloned = type(self)(self.extension)
         cloned._options.update(options)
+        value = cloned._options.get("list_single_object")
+        if isinstance(value, str):
+            if value.lower() not in ("true", "false"):
+                raise ValueError("list_single_object must be True, False, or None")
+            value = value.lower() == "true"
+        elif value is not None and not isinstance(value, bool):
+            raise ValueError("list_single_object must be True, False, or None")
+        if "list_single_object" in cloned._options:
+            cloned._options["list_single_object"] = value
         return cloned
 
     @property
     def extension(self) -> str:
         return self._extension
+
+    @property
+    def list_single_object(self) -> bool:
+        explicit = self._options.get("list_single_object")
+        if explicit is not None:
+            return explicit
+        driver = self._options.get("driver")
+        return self.extension.lower() == "gdb" or (
+            isinstance(driver, str) and driver.lower() in self._DIRECTORY_DRIVERS
+        )
 
     @property
     def supports_concurrent_file_reads(self) -> bool:
@@ -207,6 +230,9 @@ class PyogrioFormatSpec(ExternalFormatSpec):
         ogr_kwargs = {**self._options}
         ogr_kwargs.update(columns=columns, batch_size=batch_size, bbox=bbox)
         ogr_kwargs.pop("path_suffix", None)
+        ogr_kwargs.pop("list_single_object", None)
+        # pyogrio's reader auto-detects the driver; this is a routing hint.
+        ogr_kwargs.pop("driver", None)
 
         return PyogrioReaderShelter(
             pyogrio.raw.open_arrow(ogr_src, **ogr_kwargs),
