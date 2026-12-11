@@ -518,6 +518,12 @@ mod test {
             false,
         );
 
+        // Both endpoints are integer multiples of (969693, 759176).
+        let shorter = "LINESTRING (0 0, 623512599 488150168)";
+        let longer = "LINESTRING (0 0, 888238788 695405216)";
+        test_predicate::<Touches>(shorter, longer, false);
+        test_predicate::<Touches>(longer, shorter, false);
+
         // Lines that only share an endpoint
         test_predicate::<Touches>("LINESTRING (0 0, 1 0)", "LINESTRING (1 0, 2 0)", true);
         test_predicate::<Touches>("LINESTRING (0 0, 0 1)", "LINESTRING (0 0, 0 0, 1 1)", true);

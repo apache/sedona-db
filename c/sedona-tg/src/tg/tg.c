@@ -3647,20 +3647,19 @@ static bool segment_touches0(struct tg_segment seg,
     if (!tg_segment_covers_point(seg, a)) {
         return false;
     }
-    if (!collinear(seg.a.x, seg.a.y, seg.b.x, seg.b.y, b.x, b.y)) {
+    if (orient_exact(seg.a, seg.b, b) != 0) {
         return true;
     }
     // A zero-length segment {a, b} has no direction to overlap with. The
     // overlap must be exact, or nearly collinear lines that only share a
     // point would stop touching.
     bool overlaps = !pteq(a, b) && point_on_segment_exact(b, seg);
+    struct tg_rect ab = tg_segment_rect((struct tg_segment){ a, b });
     if (pteq(seg.a, a)) {
-        return !tg_segment_covers_point((struct tg_segment){ a, b }, seg.b) &&
-               !overlaps;
+        return !tg_rect_covers_point(ab, seg.b) && !overlaps;
     }
     if (pteq(seg.b, a)) {
-        return !tg_segment_covers_point((struct tg_segment){ a, b }, seg.a) &&
-               !overlaps;
+        return !tg_rect_covers_point(ab, seg.a) && !overlaps;
     }
     return false;
 }
