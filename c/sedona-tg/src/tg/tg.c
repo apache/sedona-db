@@ -3578,6 +3578,100 @@ bool tg_line_intersects_rect(const struct tg_line *line, struct tg_rect rect) {
     return tg_rect_intersects_line(rect, line);
 }
 
+// Like tg_segment_covers_segment, but both points of b must be exactly on a.
+// Line covers line uses it throughout: a segment that only nearly contains a
+// part of the other line would otherwise cover it.
+static bool segment_covers_segment_exact(struct tg_segment a,
+    struct tg_segment b)
+{
+    return point_on_segment_exact(b.a, a) && point_on_segment_exact(b.b, a);
+}
+
+struct line_covers_segment_iter_ctx {
+    struct tg_segment rest; // the part of the segment not yet known covered
+    struct tg_point next;   // the furthest point along rest that is covered
+    int next_index;         // the line segment that reaches next
+    bool covers;
+    int index;              // the line segment that covered the rest
+};
+
+static bool line_covers_segment_iter(struct tg_segment seg, int index,
+    void *udata)
+{
+    struct line_covers_segment_iter_ctx *ctx = udata;
+    if (segment_covers_segment_exact(seg, ctx->rest)) {
+        ctx->covers = true;
+        ctx->index = index;
+        return false;
+    }
+    if (!point_on_segment_exact(ctx->rest.a, seg)) {
+        return true;
+    }
+    // The segment starts the rest but ends before rest.b. Keep the endpoint
+    // that reaches the furthest along rest. Both points must be exactly on
+    // the segments: once the walk moves through a vertex that is only nearly
+    // on them, the following segments can cover the rest by construction.
+    struct tg_point pts[2] = { seg.a, seg.b };
+    for (int i = 0; i < 2; i++) {
+        if (point_on_segment_exact(pts[i], ctx->rest) &&
+            tg_segment_covers_point((struct tg_segment){ ctx->rest.a, pts[i] },
+                ctx->next))
+        {
+            ctx->next = pts[i];
+            ctx->next_index = index;
+        }
+    }
+    return true;
+}
+
+// line_covers_segment returns true if every point of seg is on the line,
+// possibly spanning multiple line segments. index is the line segment to try
+// first. On success, index is set to the line segment that covers the end of
+// seg.
+static bool line_covers_segment(const struct tg_line *line,
+    struct tg_segment seg, int *index)
+{
+    int nsegs = tg_line_num_segments(line);
+    struct line_covers_segment_iter_ctx ctx = { .rest = seg,
+        .next_index = *index };
+    for (bool first = true; ; first = false) {
+        ctx.next = ctx.rest.a;
+        // Check the segments next to the last one before searching, so that
+        // a run of segments along seg does not search the whole line at each
+        // vertex. Skip zero-length segments, so that repeated vertices do not
+        // hide the neighbor. On the first step also check the last segment
+        // itself: it covered the end of the previous segment of the other
+        // line. After that it ends at rest.a and cannot reach further.
+        int last = ctx.next_index;
+        int step = first ? 1 : 2;
+        for (int k = last-1; last >= 0 && k <= last+1 && !ctx.covers;
+            k += step)
+        {
+            int away = k < last ? -1 : 1;
+            for (int probe = k; probe >= 0 && probe < nsegs; probe += away) {
+                struct tg_segment s = tg_line_segment_at(line, probe);
+                if (probe == last || !pteq(s.a, s.b)) {
+                    line_covers_segment_iter(s, probe, &ctx);
+                    break;
+                }
+            }
+        }
+        if (!ctx.covers && pteq(ctx.next, ctx.rest.a)) {
+            tg_line_search(line, (struct tg_rect){ ctx.rest.a, ctx.rest.a },
+                line_covers_segment_iter, &ctx);
+        }
+        if (ctx.covers) {
+            *index = ctx.index;
+            return true;
+        }
+        if (pteq(ctx.next, ctx.rest.a)) {
+            return false;
+        }
+        // Every step moves rest.a to a line vertex closer to rest.b.
+        ctx.rest.a = ctx.next;
+    }
+}
+
 /// Tests whether a line contains another line
 /// @see LineFuncs
 bool tg_line_covers_line(const struct tg_line *a, const struct tg_line *b) {
@@ -3586,38 +3680,30 @@ bool tg_line_covers_line(const struct tg_line *a, const struct tg_line *b) {
     if (!tg_rect_covers_rect(tg_line_rect(a), tg_line_rect(b))) {
         return false;
     }
-    // locate the first "other" segment that contains the first "line" segment.
     int ansegs = tg_line_num_segments(a);
-    int j = -1;
-    for (int k = 0; k < ansegs; k++) {
-        if (tg_segment_covers_segment(tg_line_segment_at(a, k),
-            tg_line_segment_at(b, 0)))
-        {
-            j = k;
-            break;
-        }
-    }
-    if (j == -1) {
-        return false;
-    }
     int bnsegs = tg_line_num_segments(b);
-    for (int i = 1; i < bnsegs && j < ansegs; i++) {
-        struct tg_segment aseg = tg_line_segment_at(a, j);
+    int j = 0;
+    for (int i = 0; i < bnsegs; i++) {
         struct tg_segment bseg = tg_line_segment_at(b, i);
-        if (tg_segment_covers_segment(aseg, bseg)) {
+        // Fast path for b following a, forward or reversed, one segment at a
+        // time.
+        if (segment_covers_segment_exact(tg_line_segment_at(a, j), bseg)) {
             continue;
         }
-        if (pteq(bseg.a, aseg.a)) {
-            // reverse it
-            if (j == 0) {
-                return false;
-            }
-            j--;
-            i--;
-        } else if (pteq(bseg.a, aseg.b)) {
-            // forward it
+        if (j+1 < ansegs &&
+            segment_covers_segment_exact(tg_line_segment_at(a, j+1), bseg))
+        {
             j++;
-            i--;
+            continue;
+        }
+        if (j > 0 &&
+            segment_covers_segment_exact(tg_line_segment_at(a, j-1), bseg))
+        {
+            j--;
+            continue;
+        }
+        if (!line_covers_segment(a, bseg, &j)) {
+            return false;
         }
     }
     return true;

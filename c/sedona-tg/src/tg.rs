@@ -399,6 +399,140 @@ mod test {
         test_predicate::<Touches>("POLYGON ((0 0, 5 0, 0 5, 0 0))", "POINT (1 1)", false);
     }
 
+    /// Evaluates the predicate on another thread so that a predicate that never
+    /// returns fails the test instead of hanging the test run.
+    fn test_predicate_finishes<Op: BinaryPredicate + 'static>(
+        lhs: &'static str,
+        rhs: &'static str,
+        expected: bool,
+    ) {
+        const PREDICATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let lhs_geom = Geom::parse_wkt(lhs, Default::default()).unwrap();
+            let rhs_geom = Geom::parse_wkt(rhs, Default::default()).unwrap();
+            sender
+                .send(Op::evaluate(&lhs_geom, &rhs_geom).unwrap())
+                .unwrap();
+        });
+        let result = receiver
+            .recv_timeout(PREDICATE_TIMEOUT)
+            .unwrap_or_else(|_| panic!("{lhs} {:?} {rhs} did not finish", Op::default()));
+        assert_eq!(result, expected, "{lhs} {:?} {rhs}", Op::default());
+    }
+
+    #[test]
+    fn line_covers_line() {
+        // b follows a for one segment, then turns back inside a's bounds
+        test_predicate_finishes::<Covers>(
+            "LINESTRING (0 0, 1 0, 1 1)",
+            "LINESTRING (0 0, 1 0, 0.5 0.5)",
+            false,
+        );
+        test_predicate_finishes::<Equals>(
+            "LINESTRING (0 0, 1 0, 0.5 0.5)",
+            "LINESTRING (0 0, 1 0, 1 1)",
+            false,
+        );
+        test_predicate_finishes::<Covers>(
+            "LINESTRING (0 0, 2 0, 2 2, 0 0)",
+            "LINESTRING (0 0, 2 0, 1 1)",
+            false,
+        );
+
+        // b continues past the end of a
+        test_predicate::<Covers>(
+            "LINESTRING (0 0, 1 0, 1 1)",
+            "LINESTRING (0 0, 1 0, 1 1, 0 1, 0 0)",
+            false,
+        );
+        test_predicate::<Equals>(
+            "LINESTRING (0 0, 1 0, 1 1)",
+            "LINESTRING (0 0, 1 0, 1 1, 0 1, 0 0)",
+            false,
+        );
+        test_predicate::<Covers>(
+            "LINESTRING (0 0, 2 0, 2 2, 0 0)",
+            "LINESTRING (0 0, 1 0, 1 1)",
+            false,
+        );
+
+        // a bends at a vertex that is off b by less than double precision
+        let bent = "LINESTRING (0 0, 100000000 99999999, 200000001 199999999)";
+        let straight = "LINESTRING (0 0, 200000001 199999999)";
+        test_predicate::<Covers>(bent, straight, false);
+        test_predicate::<Equals>(bent, straight, false);
+
+        // b ends just off a segment of a, after a vertex of a that is on b
+        let a = "LINESTRING (-200000001 -199999999, 100000000 99999999, 200000000 199999999)";
+        test_predicate::<Covers>(
+            a,
+            "LINESTRING (200000000 199999999, 99999999 99999998)",
+            false,
+        );
+        test_predicate::<Covers>(
+            a,
+            "LINESTRING (99999999 99999998, 200000000 199999999)",
+            false,
+        );
+
+        // a and b are single segments that are nearly, but not exactly, collinear
+        for (lhs, rhs) in [
+            (
+                "LINESTRING (0 0, 300000004 300000002)",
+                "LINESTRING (0 0, 300000001 299999999)",
+            ),
+            (
+                "LINESTRING (0 0, 0 0, 300000004 300000002)",
+                "LINESTRING (0 0, 0 0, 300000001 299999999)",
+            ),
+        ] {
+            test_predicate::<Covers>(lhs, rhs, false);
+            test_predicate::<Covers>(rhs, lhs, false);
+        }
+
+        // b's vertices fall inside segments of a, forward and reversed, and
+        // b leaves a by a little at one end; a with and without every vertex
+        // repeated
+        for a in [
+            "LINESTRING (0 0, 1 0, 2 0, 3 0, 4 0, 5 0, 6 0, 7 0, 8 0)",
+            "LINESTRING (0 0, 0 0, 1 0, 1 0, 2 0, 2 0, 3 0, 3 0, 4 0, 4 0, 5 0, 5 0, 6 0, 6 0, 7 0, 7 0, 8 0, 8 0)",
+        ] {
+            for (b, expected) in [
+                ("LINESTRING (0.5 0, 2.5 0, 4.5 0, 6.5 0)", true),
+                ("LINESTRING (6.5 0, 4.5 0, 2.5 0, 0.5 0)", true),
+                ("LINESTRING (0.5 0, 2.5 0, 4.5 0, 6.5 0.000001)", false),
+                ("LINESTRING (6.5 0.000001, 4.5 0, 2.5 0, 0.5 0)", false),
+            ] {
+                test_predicate::<Covers>(a, b, expected);
+            }
+        }
+
+        // b retraces a, is a reversed a, spans several segments of a, starts
+        // a closed a at another vertex, or follows a self-crossing a
+        test_predicate::<Covers>(
+            "LINESTRING (0 0, 1 0)",
+            "LINESTRING (0 0, 1 0, 0.5 0)",
+            true,
+        );
+        test_predicate::<Equals>(
+            "LINESTRING (0 0, 1 0, 1 1)",
+            "LINESTRING (1 1, 1 0, 0 0)",
+            true,
+        );
+        test_predicate::<Covers>("LINESTRING (0 0, 1 0, 2 0)", "LINESTRING (0 0, 2 0)", true);
+        test_predicate::<Equals>(
+            "LINESTRING (0 0, 1 0, 1 1, 0 1, 0 0)",
+            "LINESTRING (1 0, 1 1, 0 1, 0 0, 1 0)",
+            true,
+        );
+        test_predicate::<Covers>(
+            "LINESTRING (0 0, 2 0, 1 -1, 1 1)",
+            "LINESTRING (0 0, 1 0, 1 1)",
+            true,
+        );
+    }
+
     #[test]
     fn intersects() {
         let wkt1 = "POLYGON(\
