@@ -6354,7 +6354,8 @@ opened using GDAL/OGR are FlatGeoBuf, GeoPackage, Shapefile, GeoJSON, and many,
 many more. See <a href="https://gdal.org/en/stable/drivers/vector/index.html">https://gdal.org/en/stable/drivers/vector/index.html</a> for a list
 of available vector drivers.</p>
 <p>Like <code>read_parquet()</code>, globs and directories can be specified in addition to
-individual file paths. Paths ending in <code>.zip</code> are automatically prepended with
+individual file paths. A path ending in <code>.gdb</code> is opened as one File Geodatabase.
+Paths ending in <code>.zip</code> are automatically prepended with
 <code>/vsizip/</code> (i.e., are automatically unzipped by GDAL). HTTP(s) URLs are
 supported via <code>/vsicurl/</code>.</p>
 
@@ -6384,7 +6385,11 @@ pyogrio/GDAL. Supports pyogrio keyword arguments (e.g.,
 as GDAL driver-specific dataset open options. Additionally,
 <code>path_suffix</code> can append a subpath to the resolved
 GDAL source (e.g., <code>{"path_suffix": "data.gdb"}</code> for
-a GDB stored inside a .zip file).</p>
+a GDB stored inside a .zip file). For multiple File Geodatabase
+paths, set <code>extension="gdb"</code>. <code>list_single_object</code> can be
+<code>True</code> or <code>False</code> to override directory listing; <code>None</code>
+derives from the extension or <code>driver</code> value. <code>driver</code> is a
+routing hint; pyogrio auto-detects the actual GDAL driver.</p>
           </div>
         </li>
         <li class="doc-section-item field-body">
