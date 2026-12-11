@@ -29,7 +29,7 @@ use sedona_common::sedona_internal_err;
 use sedona_geometry::{
     bounding_box::BoundingBox,
     bounds::{WkbBounder2D, WkbBounder2DFactory, wkb_bounds_xy},
-    interval::{Interval, IntervalTrait},
+    interval::{Interval, IntervalTrait, WraparoundInterval},
     types::Edges,
 };
 use sedona_schema::{datatypes::SedonaType, schema::SedonaSchema};
@@ -156,11 +156,18 @@ impl SpatialFilter {
             return bbox.contains(bounds);
         }
 
-        let x = if bbox.x().lo() == -180.0 && bbox.x().hi() == 180.0 {
-            // Wrapped intervals split at infinity. All longitudes cover both halves.
-            Interval::full().into()
+        let x = bbox.x().expand_by(GEOGRAPHY_MARGIN_DEGREES);
+        // Padding a longitude interval can close its last gap or carry an
+        // endpoint across the antimeridian. Keep both spellings of ±180°.
+        let (west, east) = (x.lo(), x.hi());
+        let x = if east - west >= 360.0 {
+            WraparoundInterval::full()
+        } else if west <= -180.0 {
+            WraparoundInterval::new(west + 360.0, east)
+        } else if east >= 180.0 {
+            WraparoundInterval::new(west, east - 360.0)
         } else {
-            bbox.x().expand_by(GEOGRAPHY_MARGIN_DEGREES)
+            x
         };
         BoundingBox::xyzm(
             x,
@@ -931,6 +938,26 @@ mod test {
             SpatialFilter::Covers(column, literal_bounds, Edges::Spherical)
                 .evaluate(&TableGeoStatistics::from(GeoStatistics::unspecified()))
                 .unwrap()
+        );
+    }
+
+    #[rstest]
+    #[case((90.0, 180.0), (90.0, (-180.0_f64).next_up()), true)]
+    #[case((-180.0, -90.0), (180.0_f64.next_down(), -90.0), true)]
+    #[case((90.0, 180.0), (90.0, -179.0), false)]
+    #[case((-180.0, -90.0), (179.0, -90.0), false)]
+    #[case((170.0, -170.0), (0.0, 0.0), false)]
+    #[case(((-180.0_f64).next_up(), 180.0), (-180.0, 180.0), true)]
+    fn geography_containment_pads_across_antimeridian(
+        #[case] stored_x: (f64, f64),
+        #[case] literal_x: (f64, f64),
+        #[case] expected: bool,
+    ) {
+        let stats = GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy(stored_x, (0, 1))));
+        let literal = BoundingBox::xy(literal_x, (0, 1));
+        assert_eq!(
+            SpatialFilter::evaluate_covers_bbox(&stats, &literal, Edges::Spherical),
+            expected
         );
     }
 
