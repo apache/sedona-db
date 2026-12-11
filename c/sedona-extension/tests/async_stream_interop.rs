@@ -222,23 +222,28 @@ fn stream_keeps_producer_runtime_alive_after_plan_drop() {
     drop(runtime);
     drop(imported);
 
-    // Recover a temporary driver for this current-thread runtime. The task
-    // itself must own the runtime before and throughout stream consumption.
-    let runtime = weak.upgrade().expect("stream lost its producer runtime");
-    runtime.block_on(async {
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), consumer.next())
-                .await
-                .unwrap()
-                .is_none()
-        );
+    // The driver must own the producer runtime before and throughout stream consumption.
+    assert!(weak.upgrade().is_some(), "stream lost its producer runtime");
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let next = futures::executor::block_on(consumer.next());
+        let _ = done_tx.send(next);
     });
-    drop(consumer);
-    drop(runtime);
-    assert!(
-        weak.upgrade().is_none(),
-        "finished stream retained its runtime"
-    );
+    assert!(done_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("current-thread producer stream timed out")
+        .is_none());
+    reader.join().unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while weak.upgrade().is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "finished stream retained its runtime"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -262,17 +267,16 @@ fn dropping_stream_releases_retained_runtime() {
     let weak = Arc::downgrade(&runtime);
     drop(imported);
     drop(consumer);
-    runtime.block_on(async {
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while Arc::strong_count(&runtime) > 1 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("cancelled driver retained its runtime");
-    });
     drop(runtime);
-    assert!(weak.upgrade().is_none());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while weak.upgrade().is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cancelled driver retained its runtime"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 #[test]

@@ -15,15 +15,285 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use arrow_array::ffi::FFI_ArrowArray;
+use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::{Int64Array, RecordBatch, UInt64Array};
+use arrow_schema::ffi::FFI_ArrowSchema;
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::datasource::MemTable;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::Result;
+use sedona_extension::extension::{
+    SedonaCError, SedonaCExecutionPlan, SedonaCExecutionPlanArgs, SedonaCTableProvider,
+};
 use sedona_extension::runtime::RuntimeHandle;
 use sedona_extension::table_provider::{ExportedTableProvider, ImportedTableProvider};
+
+struct OwnedCountingExec {
+    inner: SedonaCExecutionPlan,
+    sync_calls: Arc<AtomicUsize>,
+    async_calls: Arc<AtomicUsize>,
+}
+
+impl OwnedCountingExec {
+    fn into_ffi(self) -> SedonaCExecutionPlan {
+        let has_execute = self.inner.execute.is_some();
+        let has_execute_async = self.inner.execute_async.is_some();
+        let boxed = Box::new(self);
+        SedonaCExecutionPlan {
+            get_schema: Some(owned_counting_get_schema),
+            get_property_schema: Some(owned_counting_get_property_schema),
+            get_property: Some(owned_counting_get_property),
+            with_property: Some(owned_counting_with_property),
+            execute: has_execute.then_some(owned_counting_execute),
+            execute_async: has_execute_async.then_some(owned_counting_execute_async),
+            reserved: null_mut(),
+            release: Some(owned_counting_release),
+            private_data: Box::into_raw(boxed) as *mut c_void,
+        }
+    }
+}
+
+unsafe extern "C" fn owned_counting_get_schema(
+    self_: *const SedonaCExecutionPlan,
+    out: *mut FFI_ArrowSchema,
+    err: *mut SedonaCError,
+) -> c_int {
+    let state = &*((*self_).private_data as *const OwnedCountingExec);
+    (state.inner.get_schema.unwrap())(&state.inner, out, err)
+}
+
+unsafe extern "C" fn owned_counting_get_property_schema(
+    self_: *const SedonaCExecutionPlan,
+    property: *const c_char,
+    out: *mut FFI_ArrowSchema,
+    err: *mut SedonaCError,
+) -> c_int {
+    let state = &*((*self_).private_data as *const OwnedCountingExec);
+    (state.inner.get_property_schema.unwrap())(&state.inner, property, out, err)
+}
+
+unsafe extern "C" fn owned_counting_get_property(
+    self_: *const SedonaCExecutionPlan,
+    property: *const c_char,
+    args: *mut SedonaCExecutionPlanArgs,
+    out: *mut FFI_ArrowArray,
+    err: *mut SedonaCError,
+) -> c_int {
+    let state = &*((*self_).private_data as *const OwnedCountingExec);
+    (state.inner.get_property.unwrap())(&state.inner, property, args, out, err)
+}
+
+unsafe extern "C" fn owned_counting_with_property(
+    self_: *const SedonaCExecutionPlan,
+    property: *const c_char,
+    args: *mut SedonaCExecutionPlanArgs,
+    out: *mut SedonaCExecutionPlan,
+    err: *mut SedonaCError,
+) -> c_int {
+    let state = &*((*self_).private_data as *const OwnedCountingExec);
+    let mut cloned = SedonaCExecutionPlan::default();
+    let code = (state.inner.with_property.unwrap())(&state.inner, property, args, &mut cloned, err);
+    if code == 0 && !property.is_null() && CStr::from_ptr(property).to_str() == Ok("clone") {
+        let wrapped = OwnedCountingExec {
+            inner: cloned,
+            sync_calls: state.sync_calls.clone(),
+            async_calls: state.async_calls.clone(),
+        }
+        .into_ffi();
+        std::ptr::write(out, wrapped);
+    } else if code == 0 {
+        std::ptr::write(out, cloned);
+    }
+    code
+}
+
+unsafe extern "C" fn owned_counting_execute(
+    self_: *const SedonaCExecutionPlan,
+    args: *mut SedonaCExecutionPlanArgs,
+    out: *mut FFI_ArrowArrayStream,
+    err: *mut SedonaCError,
+) -> c_int {
+    let state = &*((*self_).private_data as *const OwnedCountingExec);
+    state.sync_calls.fetch_add(1, Ordering::SeqCst);
+    (state.inner.execute.unwrap())(&state.inner, args, out, err)
+}
+
+unsafe extern "C" fn owned_counting_execute_async(
+    self_: *const SedonaCExecutionPlan,
+    args: *mut SedonaCExecutionPlanArgs,
+    out: *mut c_void,
+    err: *mut SedonaCError,
+) -> c_int {
+    let state = &*((*self_).private_data as *const OwnedCountingExec);
+    state.async_calls.fetch_add(1, Ordering::SeqCst);
+    (state.inner.execute_async.unwrap())(&state.inner, args, out, err)
+}
+
+unsafe extern "C" fn owned_counting_release(self_: *mut SedonaCExecutionPlan) {
+    if !(*self_).private_data.is_null() {
+        let _ = Box::from_raw((*self_).private_data as *mut OwnedCountingExec);
+        (*self_).private_data = null_mut();
+    }
+    (*self_).release = None;
+}
+
+struct BorrowedCountingExec {
+    inner: *const SedonaCExecutionPlan,
+    sync_calls: Arc<AtomicUsize>,
+    async_calls: Arc<AtomicUsize>,
+}
+
+unsafe extern "C" fn borrowed_counting_with_property(
+    self_: *const SedonaCExecutionPlan,
+    property: *const c_char,
+    args: *mut SedonaCExecutionPlanArgs,
+    out: *mut SedonaCExecutionPlan,
+    err: *mut SedonaCError,
+) -> c_int {
+    let state = &*((*self_).private_data as *const BorrowedCountingExec);
+    let inner = &*state.inner;
+    let mut cloned = SedonaCExecutionPlan::default();
+    let code = (inner.with_property.unwrap())(inner, property, args, &mut cloned, err);
+    if code == 0 && !property.is_null() && CStr::from_ptr(property).to_str() == Ok("clone") {
+        let wrapped = OwnedCountingExec {
+            inner: cloned,
+            sync_calls: state.sync_calls.clone(),
+            async_calls: state.async_calls.clone(),
+        }
+        .into_ffi();
+        std::ptr::write(out, wrapped);
+    } else if code == 0 {
+        std::ptr::write(out, cloned);
+    }
+    code
+}
+
+unsafe extern "C" fn borrowed_noop_release(self_: *mut SedonaCExecutionPlan) {
+    (*self_).release = None;
+}
+
+struct CountingInsertTableProvider {
+    inner: SedonaCTableProvider,
+    sync_calls: Arc<AtomicUsize>,
+    async_calls: Arc<AtomicUsize>,
+}
+
+fn wrap_insert_input_counter(
+    inner: SedonaCTableProvider,
+) -> (SedonaCTableProvider, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let sync_calls = Arc::new(AtomicUsize::new(0));
+    let async_calls = Arc::new(AtomicUsize::new(0));
+    let state = Box::new(CountingInsertTableProvider {
+        inner,
+        sync_calls: sync_calls.clone(),
+        async_calls: async_calls.clone(),
+    });
+    let wrapped = SedonaCTableProvider {
+        get_schema: Some(counting_provider_get_schema),
+        get_property_schema: Some(counting_provider_get_property_schema),
+        get_property: Some(counting_provider_get_property),
+        scan: Some(counting_provider_scan),
+        insert: Some(counting_provider_insert),
+        update: None,
+        delete_rows: None,
+        reserved: null_mut(),
+        release: Some(counting_provider_release),
+        private_data: Box::into_raw(state) as *mut c_void,
+    };
+    (wrapped, sync_calls, async_calls)
+}
+
+unsafe extern "C" fn counting_provider_get_schema(
+    self_: *const SedonaCTableProvider,
+    out: *mut FFI_ArrowSchema,
+    err: *mut SedonaCError,
+) -> c_int {
+    let state = &*((*self_).private_data as *const CountingInsertTableProvider);
+    (state.inner.get_schema.unwrap())(&state.inner, out, err)
+}
+
+unsafe extern "C" fn counting_provider_get_property_schema(
+    self_: *const SedonaCTableProvider,
+    property: *const c_char,
+    out: *mut FFI_ArrowSchema,
+    err: *mut SedonaCError,
+) -> c_int {
+    let state = &*((*self_).private_data as *const CountingInsertTableProvider);
+    (state.inner.get_property_schema.unwrap())(&state.inner, property, out, err)
+}
+
+unsafe extern "C" fn counting_provider_get_property(
+    self_: *const SedonaCTableProvider,
+    property: *const c_char,
+    args: *mut SedonaCExecutionPlanArgs,
+    out: *mut FFI_ArrowArray,
+    err: *mut SedonaCError,
+) -> c_int {
+    let state = &*((*self_).private_data as *const CountingInsertTableProvider);
+    (state.inner.get_property.unwrap())(&state.inner, property, args, out, err)
+}
+
+unsafe extern "C" fn counting_provider_scan(
+    self_: *const SedonaCTableProvider,
+    args: *mut SedonaCExecutionPlanArgs,
+    out: *mut SedonaCExecutionPlan,
+    err: *mut SedonaCError,
+) -> c_int {
+    let state = &*((*self_).private_data as *const CountingInsertTableProvider);
+    (state.inner.scan.unwrap())(&state.inner, args, out, err)
+}
+
+unsafe extern "C" fn counting_provider_insert(
+    self_: *const SedonaCTableProvider,
+    args: *mut SedonaCExecutionPlanArgs,
+    out: *mut SedonaCExecutionPlan,
+    err: *mut SedonaCError,
+) -> c_int {
+    let state = &*((*self_).private_data as *const CountingInsertTableProvider);
+    let args_ref = &*args;
+    let orig_input = *args_ref.exec_plans;
+    let mut borrowed_state = BorrowedCountingExec {
+        inner: orig_input,
+        sync_calls: state.sync_calls.clone(),
+        async_calls: state.async_calls.clone(),
+    };
+    let spy_input = SedonaCExecutionPlan {
+        get_schema: None,
+        get_property_schema: None,
+        get_property: None,
+        with_property: Some(borrowed_counting_with_property),
+        execute: None,
+        execute_async: None,
+        reserved: null_mut(),
+        release: Some(borrowed_noop_release),
+        private_data: (&mut borrowed_state as *mut BorrowedCountingExec).cast(),
+    };
+    let spy_ptrs = [&spy_input as *const SedonaCExecutionPlan];
+    let mut spy_args = SedonaCExecutionPlanArgs {
+        args: args_ref.args,
+        args_len: args_ref.args_len,
+        exec_plans: spy_ptrs.as_ptr(),
+        num_exec_plans: spy_ptrs.len(),
+        exprs: args_ref.exprs,
+        num_exprs: args_ref.num_exprs,
+        reserved: args_ref.reserved,
+    };
+    (state.inner.insert.unwrap())(&state.inner, &mut spy_args, out, err)
+}
+
+unsafe extern "C" fn counting_provider_release(self_: *mut SedonaCTableProvider) {
+    if !(*self_).private_data.is_null() {
+        let _ = Box::from_raw((*self_).private_data as *mut CountingInsertTableProvider);
+        (*self_).private_data = null_mut();
+    }
+    (*self_).release = None;
+}
 
 fn runtime() -> Arc<RuntimeHandle> {
     Arc::new(RuntimeHandle::new(
@@ -47,8 +317,9 @@ fn check_insert(select: &str, expected: &[i64], use_async: Option<bool>) -> Resu
             Arc::new(producer.state()),
             producer_runtime.clone(),
         );
-        let mut imported =
-            ImportedTableProvider::try_new(exported.into(), consumer_runtime.clone())?;
+        let (ffi_provider, input_sync_calls, input_async_calls) =
+            wrap_insert_input_counter(exported.into());
+        let mut imported = ImportedTableProvider::try_new(ffi_provider, consumer_runtime.clone())?;
         if let Some(use_async) = use_async {
             imported = imported.with_async_execution(use_async);
         }
@@ -104,6 +375,19 @@ fn check_insert(select: &str, expected: &[i64], use_async: Option<bool>) -> Resu
             })
             .collect();
         assert_eq!(actual, expected, "{select}, async={use_async:?}");
+        let sync_calls = input_sync_calls.load(Ordering::SeqCst);
+        let async_calls = input_async_calls.load(Ordering::SeqCst);
+        if use_async == Some(false) {
+            assert!(
+                sync_calls > 0 && async_calls == 0,
+                "sync INSERT should read input via sync execute only (sync={sync_calls}, async={async_calls}) for {select}"
+            );
+        } else {
+            assert!(
+                async_calls > 0 && sync_calls == 0,
+                "async/default INSERT should read input via execute_async only (sync={sync_calls}, async={async_calls}) for {select}"
+            );
+        }
         Ok(())
     })
 }
