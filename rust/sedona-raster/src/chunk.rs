@@ -40,6 +40,19 @@ use zarrs::metadata::v3::MetadataV3;
 
 use crate::error::RasterError;
 
+/// Codec name for bands read through GDAL. `chunk.uri` is the file; the
+/// configuration carries `band` (1-based, default 1).
+pub const GDAL_CODEC: &str = "sedona.gdal";
+
+/// The `codecs` JSON of a band read through GDAL: band `band` (1-based) of
+/// its chunk's file. The one spelling every producer writes, so equal bands
+/// get equal cache keys.
+pub fn gdal_codecs(band: i64) -> String {
+    let mut configuration = Map::new();
+    configuration.insert("band".to_string(), Value::from(band));
+    Codec::new(GDAL_CODEC, configuration).to_list_json()
+}
+
 /// A band's one chunk reference: the fields of Iceberg V4's `file` type,
 /// borrowed from the band row. `content_type` is not exposed: it is always
 /// null, since the band's `codecs` alone decide decoding.
@@ -464,6 +477,14 @@ mod tests {
         assert_eq!(codec.config_i64("level").unwrap(), Some(2));
         assert_eq!(codec.config_i64("missing").unwrap(), None);
         assert!(codec.config_str("level").is_err());
+    }
+
+    #[test]
+    fn gdal_codecs_is_the_one_spelling() {
+        assert_eq!(
+            gdal_codecs(2),
+            r#"[{"configuration":{"band":2},"name":"sedona.gdal"}]"#
+        );
     }
 
     #[test]

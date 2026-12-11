@@ -27,6 +27,7 @@
 //! loader transparently — they return whatever is in the `data` column
 //! verbatim, surfacing a clear error when the column is empty.
 
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use arrow_buffer::Buffer;
@@ -38,9 +39,12 @@ use datafusion_common::{Result as DFResult, config_err};
 use sedona_common::option::SedonaOptions;
 use sedona_schema::raster::BandDataType;
 
+use crate::chunk::parse_codecs;
 use crate::chunk_cache::{NoChunkCache, RasterChunkCache};
+use crate::chunk_codec::{ChunkCodec, ChunkIo, StandardCodecs};
 use crate::io_budget::RasterIoBudget;
 use crate::view_entries::ViewEntries;
+use datafusion_execution::object_store::ObjectStoreRegistry;
 
 /// Everything a backend needs to materialise a single OutDb band's bytes.
 ///
@@ -162,6 +166,8 @@ pub trait AsyncRasterLoader: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Default)]
 pub struct RasterLoaderRegistry {
     loaders: Vec<Arc<dyn AsyncRasterLoader>>,
+    /// Chunk codec implementations by the codec name they claim.
+    codecs: HashMap<String, Arc<dyn ChunkCodec>>,
 }
 
 impl RasterLoaderRegistry {
@@ -224,6 +230,30 @@ impl RasterLoaderRegistry {
     /// True if no loader is registered.
     pub fn is_empty(&self) -> bool {
         self.loaders.is_empty()
+    }
+
+    /// Register a [`ChunkCodec`] for the codec name it reports, replacing
+    /// any earlier one for that name.
+    pub fn register_codec(&mut self, codec: Arc<dyn ChunkCodec>) {
+        self.codecs.insert(codec.name().to_string(), codec);
+    }
+
+    /// The [`ChunkCodec`] that loads bands with these `codecs`: the one
+    /// registered for the name of the first codec, or [`StandardCodecs`]
+    /// when none is.
+    pub fn codec_for(&self, codecs: &str) -> Result<Arc<dyn ChunkCodec>, ArrowError> {
+        let parsed =
+            parse_codecs(codecs).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?;
+        let Some(first) = parsed.first() else {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "codecs '{codecs}' is an empty list"
+            )));
+        };
+        Ok(self
+            .codecs
+            .get(&first.name)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(StandardCodecs)))
     }
 }
 
@@ -313,6 +343,8 @@ pub struct RasterLoaderConfig {
     /// The session's [`RasterIoBudget`], shared with the session's GDAL
     /// loader and read by `RS_FromPath`.
     pub io_budget: RasterIoBudgetOption,
+    /// The session's object stores, which [`ChunkCodec`]s read through.
+    pub object_stores: ObjectStoresOption,
 }
 
 impl RasterLoaderConfig {
@@ -323,6 +355,7 @@ impl RasterLoaderConfig {
             registry: RasterLoaderRegistryOption::new(registry),
             cache: RasterChunkCacheOption::default(),
             io_budget: RasterIoBudgetOption::default(),
+            object_stores: ObjectStoresOption::default(),
         }
     }
 
@@ -347,6 +380,48 @@ impl RasterLoaderConfig {
     /// The session's I/O budget.
     pub fn io_budget(&self) -> RasterIoBudget {
         self.io_budget.0.clone()
+    }
+
+    /// Attach the session's object stores (its `RuntimeEnv`'s registry).
+    pub fn with_object_stores(mut self, stores: Arc<dyn ObjectStoreRegistry>) -> Self {
+        self.object_stores = ObjectStoresOption(Some(stores));
+        self
+    }
+
+    /// What [`ChunkCodec`]s read through: the session's object stores and
+    /// I/O budget, or `None` until object stores are attached.
+    pub fn chunk_io(&self) -> Option<ChunkIo> {
+        let stores = self.object_stores.0.as_ref()?;
+        Some(ChunkIo::new(Arc::clone(stores), self.io_budget()))
+    }
+}
+
+/// `ConfigField`-shaped handle to the session's object store registry, so
+/// it rides in the same `ConfigOptions` extension as the loader registry.
+/// Compares by identity; SQL cannot set it.
+#[derive(Debug, Clone, Default)]
+pub struct ObjectStoresOption(Option<Arc<dyn ObjectStoreRegistry>>);
+
+impl PartialEq for ObjectStoresOption {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl ConfigField for ObjectStoresOption {
+    fn visit<V: Visit>(&self, v: &mut V, key: &str, description: &'static str) {
+        match &self.0 {
+            Some(_) => v.some(key, "ObjectStoreRegistry", description),
+            None => v.none(key, description),
+        }
+    }
+
+    fn set(&mut self, key: &str, _value: &str) -> DFResult<()> {
+        config_err!("Can't set {key} from SQL")
     }
 }
 
@@ -474,6 +549,16 @@ impl ConfigField for RasterLoaderConfig {
             v,
             &io_budget_key,
             "Session budget of blocking raster file operations in flight",
+        );
+        let object_stores_key = if key_prefix.is_empty() {
+            "object_stores".to_string()
+        } else {
+            format!("{key_prefix}.object_stores")
+        };
+        self.object_stores.visit(
+            v,
+            &object_stores_key,
+            "Session object stores that raster chunk codecs read through",
         );
     }
 
