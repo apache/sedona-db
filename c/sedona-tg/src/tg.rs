@@ -492,15 +492,20 @@ mod test {
         }
 
         // b's vertices fall inside segments of a, forward and reversed, and
-        // b leaves a by a little at its last vertex
-        let a = "LINESTRING (0 0, 1 0, 2 0, 3 0, 4 0, 5 0, 6 0, 7 0, 8 0)";
-        for (b, expected) in [
-            ("LINESTRING (0.5 0, 2.5 0, 4.5 0, 6.5 0)", true),
-            ("LINESTRING (6.5 0, 4.5 0, 2.5 0, 0.5 0)", true),
-            ("LINESTRING (0.5 0, 2.5 0, 4.5 0, 6.5 0.000001)", false),
-            ("LINESTRING (6.5 0.000001, 4.5 0, 2.5 0, 0.5 0)", false),
+        // b leaves a by a little at one end; a with and without every vertex
+        // repeated
+        for a in [
+            "LINESTRING (0 0, 1 0, 2 0, 3 0, 4 0, 5 0, 6 0, 7 0, 8 0)",
+            "LINESTRING (0 0, 0 0, 1 0, 1 0, 2 0, 2 0, 3 0, 3 0, 4 0, 4 0, 5 0, 5 0, 6 0, 6 0, 7 0, 7 0, 8 0, 8 0)",
         ] {
-            test_predicate::<Covers>(a, b, expected);
+            for (b, expected) in [
+                ("LINESTRING (0.5 0, 2.5 0, 4.5 0, 6.5 0)", true),
+                ("LINESTRING (6.5 0, 4.5 0, 2.5 0, 0.5 0)", true),
+                ("LINESTRING (0.5 0, 2.5 0, 4.5 0, 6.5 0.000001)", false),
+                ("LINESTRING (6.5 0.000001, 4.5 0, 2.5 0, 0.5 0)", false),
+            ] {
+                test_predicate::<Covers>(a, b, expected);
+            }
         }
 
         // b retraces a, is a reversed a, spans several segments of a, starts
