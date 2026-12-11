@@ -37,8 +37,10 @@ arrow-buffer = { workspace = true, features = ["pool"] }
 async-trait = { workspace = true }
 datafusion-common = { workspace = true }
 lru = { workspace = true }
+twox-hash = { workspace = true }
 sedona-common = { workspace = true }
 sedona-schema = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

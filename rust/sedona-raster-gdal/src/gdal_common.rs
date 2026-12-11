@@ -26,7 +26,11 @@ use sedona_gdal::raster::types::GdalDataType;
 use sedona_raster::geo_transform::GeoTransform;
 
 use object_store::path::Path as ObjectStorePath;
-use sedona_raster::traits::{NdBuffer, RasterRef, is_spatial_dim_pair, nodata_f64_to_bytes};
+use sedona_raster::chunk::{Codec, GDAL_CODEC, parse_single_codec};
+use sedona_raster::error::RasterError;
+use sedona_raster::traits::{
+    BandRef, NdBuffer, RasterRef, is_spatial_dim_pair, nodata_f64_to_bytes,
+};
 use sedona_schema::raster::BandDataType;
 use url::Url;
 
@@ -592,6 +596,60 @@ pub(crate) fn gdal_path_from_object_store_location(
     Ok(url.into())
 }
 
+/// The 1-based band a `sedona.gdal` codec selects: its `band`
+/// configuration, defaulting to 1.
+pub(crate) fn gdal_codec_band(codec: &Codec) -> std::result::Result<u32, RasterError> {
+    if codec.name != GDAL_CODEC {
+        return Err(RasterError::Invalid(format!(
+            "codec '{}' is not readable by GDAL (expected '{GDAL_CODEC}')",
+            codec.name
+        )));
+    }
+    match codec.config_i64("band")? {
+        None => Ok(1),
+        Some(band) => u32::try_from(band)
+            .ok()
+            .filter(|&band| band >= 1)
+            .ok_or_else(|| {
+                RasterError::Invalid(format!(
+                    "'{GDAL_CODEC}' band must be in 1..={}, got {band}",
+                    u32::MAX
+                ))
+            }),
+    }
+}
+
+/// The file and 1-based band GDAL reads an out-db band from: its
+/// `chunk.uri` and its `sedona.gdal` codec's band. Errors for a band whose
+/// chunk GDAL cannot open directly (a byte range, inline bytes, or another
+/// codec).
+pub(crate) fn gdal_band_source(
+    band: &dyn BandRef,
+) -> std::result::Result<(&str, u32), RasterError> {
+    let chunk = band
+        .chunk()
+        .ok_or_else(|| RasterError::Invalid("out-db band has no chunk to read".to_string()))?;
+    let uri = match chunk {
+        sedona_raster::chunk::BandChunk {
+            uri: Some(uri),
+            offset: None,
+            size: None,
+            inline: None,
+            ..
+        } => uri,
+        _ => {
+            return Err(RasterError::Invalid(
+                "GDAL reads whole files only; this band's chunk is a byte range or inline"
+                    .to_string(),
+            ));
+        }
+    };
+    let codecs = band
+        .codecs()
+        .ok_or_else(|| RasterError::Invalid(format!("out-db band ({uri}) has no codecs")))?;
+    Ok((uri, gdal_codec_band(&parse_single_codec(codecs)?)?))
+}
+
 /// Normalize out-db raster URLs to GDAL VSI paths.
 ///
 /// Supported translations:
@@ -710,6 +768,7 @@ fn strip_scheme_prefix<'a>(value: &'a str, scheme_prefix: &str) -> Option<&'a st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sedona_raster::chunk::{BandChunk, gdal_codecs};
 
     use crate::utils::Grid;
     use sedona_raster::array::RasterStructArray;
@@ -1153,7 +1212,8 @@ mod tests {
         builder
             .start_band(StartBandArgs {
                 nodata: Some(&[0u8]),
-                outdb_uri: Some("/tmp/test.tif#band=1"),
+                chunk: Some(BandChunk::whole_object("/tmp/test.tif")),
+                codecs: Some(&gdal_codecs(1)),
                 ..StartBandArgs::new(&["y", "x"], &[1, 1], BandDataType::UInt8)
             })
             .unwrap();

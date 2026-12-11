@@ -36,6 +36,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use sedona_raster::chunk::{Codec, parse_single_codec};
 use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoadRequest};
 use sedona_raster::view_entries::ViewEntries;
 use sedona_raster_zarr::ZarrLoader;
@@ -78,10 +79,20 @@ fn build_store(dir: &TempDir) {
     }
 }
 
+/// The `sedona.zarr` codec for chunk `(0, j)` of array `band{a}`, as the
+/// Zarr reader writes it.
+fn chunk_codec(a: usize, j: u64) -> Codec {
+    parse_single_codec(&format!(
+        r#"[{{"configuration":{{"array":"band{a}","chunk":[0,{j}]}},"name":"sedona.zarr"}}]"#
+    ))
+    .unwrap()
+}
+
 /// Owned request data, so callers can be spawned as tasks and rebuild the
 /// borrowed `RasterLoadRequest`s per call.
 struct Owned {
-    uris: Vec<String>,
+    store_uri: String,
+    codecs: Vec<Codec>,
     shape: [i64; 2],
     view: ViewEntries,
 }
@@ -90,9 +101,10 @@ impl Owned {
     fn new(store_uri: &str) -> Self {
         let shape = [CHUNK_SIDE as i64, CHUNK_SIDE as i64];
         Self {
-            uris: (0..ARRAYS)
+            store_uri: store_uri.to_string(),
+            codecs: (0..ARRAYS)
                 .flat_map(|a| (0..CHUNKS_PER_ARRAY).map(move |j| (a, j)))
-                .map(|(a, j)| format!("{store_uri}#array=band{a}&chunk=0,{j}"))
+                .map(|(a, j)| chunk_codec(a, j))
                 .collect(),
             view: ViewEntries::identity_for_shape(&shape),
             shape,
@@ -100,10 +112,11 @@ impl Owned {
     }
 
     async fn load(&self, loader: &ZarrLoader, range: std::ops::Range<usize>) {
-        let reqs: Vec<RasterLoadRequest> = self.uris[range]
+        let reqs: Vec<RasterLoadRequest> = self.codecs[range]
             .iter()
-            .map(|uri| RasterLoadRequest {
-                uri,
+            .map(|codec| RasterLoadRequest {
+                uri: &self.store_uri,
+                codec,
                 dim_names: &["y", "x"],
                 source_shape: &self.shape,
                 view: &self.view,
@@ -119,7 +132,7 @@ impl Owned {
 /// one loader, so they share its budget like partitions share the
 /// registered loader.
 async fn load_all(owned: &Arc<Owned>, loader: &ZarrLoader, callers: usize) {
-    let per_caller = owned.uris.len() / callers;
+    let per_caller = owned.codecs.len() / callers;
     let tasks: Vec<_> = (0..callers)
         .map(|c| {
             let owned = Arc::clone(owned);

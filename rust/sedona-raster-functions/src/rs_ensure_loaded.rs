@@ -19,7 +19,7 @@
 //! the pixel bytes of any OutDb bands in the input raster column.
 //!
 //! Walks every input row, identifies bands whose `data` column is empty
-//! (the schema-OutDb discriminator), groups them by `outdb_format`,
+//! (the schema-OutDb discriminator), groups them by codec name,
 //! dispatches each via the [`RasterLoaderRegistry`] held on `SedonaContext`,
 //! and assembles an output `RecordBatch` of the same row count whose
 //! `data` columns are populated with the loaded bytes. InDb bands pass
@@ -44,7 +44,7 @@ use arrow_array::{Array, ArrayRef, StructArray};
 use arrow_buffer::Buffer;
 use arrow_schema::{DataType, FieldRef};
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::{Result, plan_err};
+use datafusion_common::{Result, exec_datafusion_err, plan_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
@@ -52,12 +52,13 @@ use sedona_common::option::SedonaOptions;
 use sedona_common::{sedona_internal_datafusion_err, sedona_internal_err};
 use sedona_raster::array::RasterStructArray;
 use sedona_raster::builder::{RasterBuilder, RasterOverrides};
+use sedona_raster::chunk::{Codec, parse_single_codec};
 use sedona_raster::chunk_cache::{CachedChunk, ChunkKey, NoChunkCache, RasterChunkCache};
 use sedona_raster::raster_loader::{
     AsyncRasterLoader, RasterLoadRequest, RasterLoadResult, RasterLoaderConfig,
     RasterLoaderRegistry, io_budget_from_config,
 };
-use sedona_raster::traits::{BandOverrides, Override, RasterRef};
+use sedona_raster::traits::{BandOverrides, BandRef, Override, RasterRef};
 use sedona_raster::view_entries::ViewEntries;
 use sedona_schema::raster::BandDataType;
 use tokio::runtime::{Builder, Handle, Runtime, RuntimeFlavor};
@@ -241,15 +242,39 @@ fn registry_handle_from_config(
         })
 }
 
+/// The `chunk.uri` and `codecs` an OutDb band is loaded from. A loader reads
+/// a whole object, so a byte-range or inline chunk errors, as does a chunk
+/// without codecs to decode it. Reading byte ranges and inline bytes in the
+/// core is tracked in <https://github.com/apache/sedona-db/issues/1598>.
+fn loadable_pointer(band: &dyn BandRef) -> std::result::Result<(&str, &str), String> {
+    let Some(chunk) = band.chunk() else {
+        return Err("has no data and no chunk to load it from".to_string());
+    };
+    if chunk.inline.is_some() || chunk.offset.is_some() || chunk.size.is_some() {
+        return Err(
+            "has a byte-range or inline chunk, which cannot be loaded yet \
+             (https://github.com/apache/sedona-db/issues/1598)"
+                .to_string(),
+        );
+    }
+    let Some(uri) = chunk.uri else {
+        return Err("has a chunk with no uri".to_string());
+    };
+    let Some(codecs) = band.codecs() else {
+        return Err(format!("has a chunk ({uri}) but no codecs to decode it"));
+    };
+    Ok((uri, codecs))
+}
+
 fn lookup_loader(
     registry: &Arc<RwLock<RasterLoaderRegistry>>,
-    format: Option<&str>,
+    codec: &str,
 ) -> Result<Arc<dyn AsyncRasterLoader>> {
     let guard = registry.read().map_err(|e| {
         sedona_internal_datafusion_err!("raster loader registry lock poisoned: {e}")
     })?;
-    // The registry owns format resolution + the missing-loader diagnostic.
-    guard.get_or_error(format)
+    // The registry owns codec resolution + the missing-loader diagnostic.
+    guard.get_or_error(codec)
 }
 
 /// The session's chunk cache, with `sedona.raster.cache_max_bytes` applied
@@ -362,7 +387,7 @@ impl ScalarUDFImpl for RsEnsureLoaded {
         let output = block_on_loader_runtime(async move {
             ensure_loaded(
                 &input_array,
-                |format| lookup_loader(&registry, format),
+                |codec| lookup_loader(&registry, codec),
                 cache.as_ref(),
             )
             .await
@@ -388,15 +413,18 @@ enum BandBytes {
 /// `await` (keeping the future straightforwardly `Send`) and borrowed by
 /// the [`RasterLoadRequest`] slice for the duration of the loader call.
 struct LoadRequestPlan {
+    /// The band's cache key, kept for storing the result.
+    key: ChunkKey,
     uri: String,
+    codec: Codec,
     dim_names: Vec<String>,
     source_shape: Vec<i64>,
     view: ViewEntries,
     data_type: BandDataType,
 }
 
-/// One bundled `load()` call: every OutDb band of the batch whose
-/// `outdb_format` resolved to `loader`, in `(raster_idx, band_idx)` order.
+/// One bundled `load()` call: every OutDb band of the batch whose codec
+/// resolved to `loader`, in `(raster_idx, band_idx)` order.
 struct LoaderGroup {
     loader: Arc<dyn AsyncRasterLoader>,
     requests: Vec<LoadRequestPlan>,
@@ -434,11 +462,11 @@ fn source_order_dim_names(visible: &[&str], view: &ViewEntries) -> Vec<String> {
 /// Three passes:
 ///
 /// 1. **Plan.** Walk every raster/band. An OutDb band is first looked up
-///    in `cache` by `(outdb_uri, data_type)`; a hit needs no loader. A
-///    miss is assigned to a loader group — one group per distinct
-///    `outdb_format` (a batch can mix `None` → GDAL, `"zarr"`, and
-///    extension loaders), each format resolved through `lookup` once per
-///    call — unless an identical request (same key, source shape and
+///    in `cache` by a digest of `(chunk.uri, codecs, data_type)`; a hit
+///    needs no loader. A miss is assigned to a loader group — one group
+///    per distinct codec name (a batch can mix `sedona.gdal`,
+///    `sedona.zarr`, and extension loaders), each name resolved through
+///    `lookup` once per call — unless an identical request (same key, source shape and
 ///    view) is already planned, in which case it shares that slot.
 /// 2. **Load.** Issue **one** [`AsyncRasterLoader::load`] per group carrying
 ///    every request for that loader. Backends that batch (one blocking
@@ -461,7 +489,7 @@ async fn ensure_loaded<F>(
     cache: &dyn RasterChunkCache,
 ) -> Result<ArrayRef>
 where
-    F: FnMut(Option<&str>) -> Result<Arc<dyn AsyncRasterLoader>>,
+    F: FnMut(&str) -> Result<Arc<dyn AsyncRasterLoader>>,
 {
     let input_struct = input_array
         .as_any()
@@ -478,11 +506,10 @@ where
     // ---- Pass 1: plan -------------------------------------------------
     let mut bands_by_raster: Vec<Option<Vec<BandBytes>>> = Vec::with_capacity(rasters.len());
     let mut groups: Vec<LoaderGroup> = Vec::new();
-    // Each distinct `outdb_format` is resolved through the registry once per
-    // call, and groups are keyed on the *resolved loader*: two formats that
-    // resolve to the same backend (e.g. `None` and "geotiff" both landing on
-    // the GDAL catch-all) share one `load()`.
-    let mut loader_by_format: HashMap<Option<String>, Arc<dyn AsyncRasterLoader>> = HashMap::new();
+    // Each distinct codec name is resolved through the registry once per
+    // call, and groups are keyed on the *resolved loader*: two codecs that
+    // resolve to the same backend share one `load()`.
+    let mut loader_by_codec: HashMap<String, Arc<dyn AsyncRasterLoader>> = HashMap::new();
     let mut group_by_loader: HashMap<usize, usize> = HashMap::new();
     // Requests already planned in this batch, by cache key. A later band
     // naming the same bytes shares the first's slot instead of asking the
@@ -515,19 +542,10 @@ where
                 continue;
             }
 
-            let uri = band.outdb_uri().ok_or_else(|| {
-                sedona_internal_datafusion_err!(
-                    "RS_EnsureLoaded: OutDb band ({raster_idx},{band_idx}) has empty data \
-                     but no outdb_uri set"
-                )
+            let (uri, codecs) = loadable_pointer(band.as_ref()).map_err(|e| {
+                exec_datafusion_err!("RS_EnsureLoaded: band ({raster_idx},{band_idx}) {e}")
             })?;
-            // `outdb_format` may be unset (None) — e.g. RS_FromPath emits
-            // null and relies on the catch-all GDAL loader. The registry
-            // resolves None against each loader's `supports_format`.
-            let key = ChunkKey {
-                uri: uri.to_string(),
-                data_type: band.data_type(),
-            };
+            let key = ChunkKey::new(uri, Some(codecs), band.data_type());
             let dim_names = source_order_dim_names(&band.dim_names(), band.view());
             if let Some(chunk) = cache.get(&key) {
                 // A stale entry whose layout no longer matches the band's
@@ -548,12 +566,14 @@ where
                 }
             }
 
-            let outdb_format = band.outdb_format().map(str::to_string);
-            let loader = match loader_by_format.get(&outdb_format) {
+            let codec = parse_single_codec(codecs).map_err(|e| {
+                exec_datafusion_err!("RS_EnsureLoaded: band ({raster_idx},{band_idx}): {e}")
+            })?;
+            let loader = match loader_by_codec.get(&codec.name) {
                 Some(loader) => Arc::clone(loader),
                 None => {
-                    let loader = lookup(outdb_format.as_deref())?;
-                    loader_by_format.insert(outdb_format, Arc::clone(&loader));
+                    let loader = lookup(&codec.name)?;
+                    loader_by_codec.insert(codec.name.clone(), Arc::clone(&loader));
                     loader
                 }
             };
@@ -570,7 +590,9 @@ where
             planned.entry(key).or_insert((group, pos));
             bands.push(BandBytes::OutDb { group, pos });
             requests.push(LoadRequestPlan {
+                key,
                 uri: uri.to_string(),
+                codec,
                 dim_names,
                 // Raw source extent plus the band's view: a loader may honour
                 // the view and return only the visible region, or ignore it
@@ -600,6 +622,7 @@ where
             .zip(&dim_name_refs)
             .map(|(plan, dim_names)| RasterLoadRequest {
                 uri: &plan.uri,
+                codec: &plan.codec,
                 dim_names,
                 source_shape: &plan.source_shape,
                 view: &plan.view,
@@ -789,7 +812,7 @@ fn expected_bytes(shape: &[i64], data_type: BandDataType) -> Option<usize> {
 /// result whose layout differs from its request (a loader that resolved
 /// the view) is not the full source and is left alone; so is one whose
 /// byte count is wrong, which pass 3 then reports. All of a load's
-/// results go in as one batch so the cache scans its idle bytes once.
+/// results go in as one batch, so the cache takes its lock once per load.
 fn cache_results(
     cache: &dyn RasterChunkCache,
     requests: &[LoadRequestPlan],
@@ -806,10 +829,7 @@ fn cache_results(
         let bytes = std::mem::replace(&mut result.bytes, Buffer::from_vec(Vec::<u8>::new()));
         positions.push(pos);
         entries.push((
-            ChunkKey {
-                uri: plan.uri.clone(),
-                data_type: plan.data_type,
-            },
+            plan.key,
             CachedChunk {
                 bytes,
                 source_shape: result.source_shape.clone(),
@@ -826,7 +846,8 @@ fn cache_results(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sedona_raster::chunk_cache::{ChunkCacheStats, InMemoryChunkCache};
+    use sedona_raster::chunk::BandChunk;
+    use sedona_raster::chunk_cache::{ChunkCacheStats, ENTRY_OVERHEAD, InMemoryChunkCache};
     use sedona_raster::view_entries::ViewEntry;
     use std::sync::Mutex;
 
@@ -853,7 +874,7 @@ mod tests {
         fn name(&self) -> &str {
             "recording"
         }
-        fn supports_format(&self, _format: Option<&str>) -> bool {
+        fn supports_codec(&self, _codec: &str) -> bool {
             true
         }
         async fn load(
@@ -880,7 +901,8 @@ mod tests {
 
     /// Build a 1-row raster with one OutDb band ready for the loader to
     /// materialise.
-    fn build_outdb_input(uri: &str, format: &str, source_shape: &[i64]) -> StructArray {
+    fn build_outdb_input(uri: &str, codec: &str, source_shape: &[i64]) -> StructArray {
+        let codecs = format!(r#"["{codec}"]"#);
         let mut b = RasterBuilder::new(1);
         b.start_raster_nd(
             &[0.0, 1.0, 0.0, 0.0, 0.0, -1.0],
@@ -891,8 +913,8 @@ mod tests {
         .unwrap();
         b.start_band(StartBandArgs {
             name: Some("band0"),
-            outdb_uri: Some(uri),
-            outdb_format: Some(format),
+            chunk: Some(BandChunk::whole_object(uri)),
+            codecs: Some(&codecs),
             ..StartBandArgs::new(&["y", "x"], source_shape, BandDataType::UInt8)
         })
         .unwrap();
@@ -904,7 +926,7 @@ mod tests {
     }
 
     /// Build a 1-row raster with one InDb band — bytes are inline,
-    /// `outdb_uri`/`outdb_format` are null.
+    /// `chunk`/`codecs` are null.
     fn build_indb_input(source_shape: &[i64], data: &[u8]) -> StructArray {
         let mut b = RasterBuilder::new(1);
         b.start_raster_nd(
@@ -1003,9 +1025,12 @@ mod tests {
             band.nd_buffer().unwrap().as_contiguous().unwrap(),
             &[0, 1, 2, 3, 4, 5]
         );
-        // outdb_uri / outdb_format are preserved as provenance.
-        assert_eq!(band.outdb_uri(), Some("file:///tmp/foo.tif"));
-        assert_eq!(band.outdb_format(), Some("mock"));
+        // chunk / codecs are preserved as provenance.
+        assert_eq!(
+            band.chunk(),
+            Some(BandChunk::whole_object("file:///tmp/foo.tif"))
+        );
+        assert_eq!(band.codecs(), Some(r#"["mock"]"#));
 
         // Loader saw one request.
         let seen = loader.seen.lock().unwrap();
@@ -1102,7 +1127,7 @@ mod tests {
             fn name(&self) -> &str {
                 "stable"
             }
-            fn supports_format(&self, _format: Option<&str>) -> bool {
+            fn supports_codec(&self, _codec: &str) -> bool {
                 true
             }
             async fn load(
@@ -1184,7 +1209,7 @@ mod tests {
             fn name(&self) -> &str {
                 "short"
             }
-            fn supports_format(&self, _format: Option<&str>) -> bool {
+            fn supports_codec(&self, _codec: &str) -> bool {
                 true
             }
             async fn load(
@@ -1246,8 +1271,10 @@ mod tests {
         b.start_band(StartBandArgs {
             name: Some("band0"),
             view: Some(&view),
-            outdb_uri: data.is_none().then_some("file:///tmp/foo.tif"),
-            outdb_format: data.is_none().then_some("mock"),
+            chunk: data
+                .is_none()
+                .then(|| BandChunk::whole_object("file:///tmp/foo.tif")),
+            codecs: data.is_none().then_some(r#"["mock"]"#),
             ..StartBandArgs::new(&["y", "x"], &[4, 8], BandDataType::UInt8)
         })
         .unwrap();
@@ -1305,7 +1332,7 @@ mod tests {
             fn name(&self) -> &str {
                 "resolving"
             }
-            fn supports_format(&self, _format: Option<&str>) -> bool {
+            fn supports_codec(&self, _codec: &str) -> bool {
                 true
             }
             async fn load(
@@ -1400,8 +1427,8 @@ mod tests {
             .unwrap();
         b.start_band(StartBandArgs {
             name: Some("band0"),
-            outdb_uri: Some("file:///tmp/foo.tif"),
-            outdb_format: Some("mock"),
+            chunk: Some(BandChunk::whole_object("file:///tmp/foo.tif")),
+            codecs: Some(r#"["mock"]"#),
             ..StartBandArgs::new(&["y", "x"], &[2, 3], BandDataType::UInt8)
         })
         .unwrap();
@@ -1458,8 +1485,8 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
-        fn supports_format(&self, format: Option<&str>) -> bool {
-            format.is_some_and(|f| self.formats.iter().any(|x| x == f))
+        fn supports_codec(&self, codec: &str) -> bool {
+            self.formats.iter().any(|x| x == codec)
         }
         async fn load(
             &self,
@@ -1519,10 +1546,11 @@ mod tests {
                         b.band_data_writer().append_value(pixels);
                     }
                     BandSpec::OutDb { uri, format } => {
+                        let codecs = format!(r#"["{format}"]"#);
                         b.start_band(StartBandArgs {
                             name: Some(&name),
-                            outdb_uri: Some(uri),
-                            outdb_format: Some(format),
+                            chunk: Some(BandChunk::whole_object(uri)),
+                            codecs: Some(&codecs),
                             ..base
                         })
                         .unwrap();
@@ -1678,7 +1706,7 @@ mod tests {
             fn name(&self) -> &str {
                 "extra"
             }
-            fn supports_format(&self, _format: Option<&str>) -> bool {
+            fn supports_codec(&self, _codec: &str) -> bool {
                 true
             }
             async fn load(
@@ -1719,7 +1747,7 @@ mod tests {
             fn name(&self) -> &str {
                 "failing"
             }
-            fn supports_format(&self, _format: Option<&str>) -> bool {
+            fn supports_codec(&self, _codec: &str) -> bool {
                 true
             }
             async fn load(
@@ -1777,8 +1805,8 @@ mod tests {
             .unwrap();
         b.start_band(StartBandArgs {
             view: Some(&view),
-            outdb_uri: Some("file:///tmp/cube.zarr"),
-            outdb_format: Some("mock"),
+            chunk: Some(BandChunk::whole_object("file:///tmp/cube.zarr")),
+            codecs: Some(r#"["mock"]"#),
             ..StartBandArgs::new(&["t", "y", "x"], &[3, 1, 8], BandDataType::UInt8)
         })
         .unwrap();
@@ -1794,7 +1822,7 @@ mod tests {
             fn name(&self) -> &str {
                 "identity-view"
             }
-            fn supports_format(&self, _format: Option<&str>) -> bool {
+            fn supports_codec(&self, _codec: &str) -> bool {
                 true
             }
             async fn load(
@@ -1851,8 +1879,8 @@ mod tests {
             .unwrap();
         b.start_band(StartBandArgs {
             view: Some(&transposed),
-            outdb_uri: Some("file:///tmp/foo.tif"),
-            outdb_format: Some("mock"),
+            chunk: Some(BandChunk::whole_object("file:///tmp/foo.tif")),
+            codecs: Some(r#"["mock"]"#),
             ..StartBandArgs::new(&["x", "y"], &[4, 8], BandDataType::UInt8)
         })
         .unwrap();
@@ -1976,8 +2004,8 @@ mod tests {
             .unwrap();
             b.start_band(StartBandArgs {
                 name: Some("band0"),
-                outdb_uri: Some(uri),
-                outdb_format: Some("mock"),
+                chunk: Some(BandChunk::whole_object(uri)),
+                codecs: Some(r#"["mock"]"#),
                 ..StartBandArgs::new(&["y", "x"], source_shape, dtype)
             })
             .unwrap();
@@ -2025,10 +2053,11 @@ mod tests {
         let stats = cache.stats();
         assert_eq!((stats.inserts, stats.hits, stats.misses), (1, 1, 1));
         // Both outputs still hold the block, so it is shared, not idle.
-        assert_eq!((stats.shared_bytes, stats.idle_bytes), (32, 0));
+        let weight = 32 + ENTRY_OVERHEAD;
+        assert_eq!((stats.shared_bytes, stats.idle_bytes), (weight, 0));
         drop(first);
         drop(second);
-        assert_eq!(cache.stats().idle_bytes, 32);
+        assert_eq!(cache.stats().idle_bytes, weight);
     }
 
     #[tokio::test]
@@ -2090,8 +2119,8 @@ mod tests {
             b.start_band(StartBandArgs {
                 name: Some("band0"),
                 view: Some(view),
-                outdb_uri: Some("mock://v"),
-                outdb_format: Some("mock"),
+                chunk: Some(BandChunk::whole_object("mock://v")),
+                codecs: Some(r#"["mock"]"#),
                 ..StartBandArgs::new(&["y", "x"], &[4, 8], BandDataType::UInt8)
             })
             .unwrap();
@@ -2165,7 +2194,7 @@ mod tests {
             fn name(&self) -> &str {
                 "resolving"
             }
-            fn supports_format(&self, _format: Option<&str>) -> bool {
+            fn supports_codec(&self, _codec: &str) -> bool {
                 true
             }
             async fn load(
@@ -2349,7 +2378,7 @@ mod tests {
             fn name(&self) -> &str {
                 "gated"
             }
-            fn supports_format(&self, _format: Option<&str>) -> bool {
+            fn supports_codec(&self, _codec: &str) -> bool {
                 true
             }
             async fn load(
@@ -2435,7 +2464,7 @@ mod tests {
             fn name(&self) -> &str {
                 "failing"
             }
-            fn supports_format(&self, _format: Option<&str>) -> bool {
+            fn supports_codec(&self, _codec: &str) -> bool {
                 true
             }
             async fn load(

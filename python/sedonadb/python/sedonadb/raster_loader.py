@@ -17,7 +17,7 @@
 
 """Raster loader interface for Python-backed raster data sources."""
 
-from typing import Any, Optional, Sequence, Union
+from typing import Any, Sequence, Union
 
 from sedonadb._lib import (
     PyRasterLoadRequest,
@@ -99,15 +99,15 @@ class RasterLoader:
         """
         raise NotImplementedError()
 
-    def supports_format(self, format: Optional[str]) -> bool:
-        """Check whether this loader handles the given format.
+    def supports_codec(self, codec: str) -> bool:
+        """Check whether this loader handles bands with the given codec.
 
         Args:
-            format: The format string from the OutDb URI (e.g., "zarr", "gdal"),
-                or `None` for a catch-all loader.
+            codec: The name of a band's codec (e.g., "sedona.zarr",
+                "sedona.gdal").
 
         Returns:
-            `True` if this loader can handle the format, `False` otherwise.
+            `True` if this loader can handle the codec, `False` otherwise.
         """
         raise NotImplementedError()
 
@@ -122,7 +122,11 @@ class RasterLoader:
 
         Args:
             requests: A sequence of request objects, each with:
-                - `uri`: The source URI for the raster data
+                - `uri`: The source URI for the raster data (the band's
+                  `chunk.uri`)
+                - `codec_name`: The name of the band's codec
+                - `codec_configuration`: The codec's configuration, a `dict`
+                - `codecs`: The band's codecs as a JSON list
                 - `dim_names`: Dimension names
                 - `source_shape`: The shape of the source array
                 - `view`: A sequence of view entries describing the slice
@@ -144,6 +148,6 @@ class RasterLoader:
         """
         return py_raster_loader(
             self.name,
-            self.supports_format,
+            self.supports_codec,
             self.load,
         )

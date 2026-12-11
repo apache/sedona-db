@@ -101,6 +101,7 @@ pub fn estimated_row_bytes(rasters: &RasterStructArray<'_>) -> Result<Vec<u64>, 
 mod tests {
     use super::*;
     use crate::builder::{RasterBuilder, StartBandArgs};
+    use crate::chunk::BandChunk;
     use crate::view_entries::{ViewEntries, ViewEntry};
     use arrow_array::StructArray;
 
@@ -126,8 +127,8 @@ mod tests {
         let outdb = matches!(storage, Storage::OutDb);
         b.start_band(StartBandArgs {
             view,
-            outdb_uri: outdb.then_some("mock://band"),
-            outdb_format: outdb.then_some("mock"),
+            chunk: outdb.then_some("mock://band").map(BandChunk::whole_object),
+            codecs: outdb.then_some(r#"["mock"]"#),
             ..StartBandArgs::new(&["y", "x"], source_shape, data_type)
         })
         .unwrap();
@@ -217,8 +218,8 @@ mod tests {
             .unwrap();
         for dt in [BandDataType::UInt8, BandDataType::Int16] {
             b.start_band(StartBandArgs {
-                outdb_uri: Some("mock://band"),
-                outdb_format: Some("mock"),
+                chunk: Some(BandChunk::whole_object("mock://band")),
+                codecs: Some(r#"["mock"]"#),
                 ..StartBandArgs::new(&["y", "x"], &[2, 3], dt)
             })
             .unwrap();
@@ -248,8 +249,8 @@ mod tests {
             .unwrap();
         for dt in [BandDataType::UInt8, BandDataType::Float64] {
             b.start_band(StartBandArgs {
-                outdb_uri: Some("mock://band"),
-                outdb_format: Some("mock"),
+                chunk: Some(BandChunk::whole_object("mock://band")),
+                codecs: Some(r#"["mock"]"#),
                 ..StartBandArgs::new(&["y", "x"], &[2, 3], dt)
             })
             .unwrap();

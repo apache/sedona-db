@@ -204,13 +204,12 @@ impl PyZarrRasterLoader {
         self.loader.name()
     }
 
-    /// Check if this loader supports a given format.
+    /// Check if this loader supports a given codec name.
     ///
-    /// Returns True only for "zarr" format; None and other formats
-    /// fall through to GDAL.
-    fn supports_format(&self, format: Option<&str>) -> bool {
+    /// Returns True only for "sedona.zarr".
+    fn supports_codec(&self, codec: &str) -> bool {
         use sedona_raster::raster_loader::AsyncRasterLoader;
-        self.loader.supports_format(format)
+        self.loader.supports_codec(codec)
     }
 
     /// Hit and miss counters for the handles kept across `load` calls: the
@@ -231,6 +230,7 @@ impl PyZarrRasterLoader {
     ///
     /// Takes a list of request objects with attributes:
     /// - uri: str
+    /// - codecs: str (a JSON list holding one `sedona.zarr` codec)
     /// - dim_names: list[str]
     /// - source_shape: list[int]
     /// - view: list[ViewEntry-like]
@@ -249,6 +249,9 @@ impl PyZarrRasterLoader {
         let mut owned_requests: Vec<OwnedLoadRequest> = Vec::with_capacity(requests.len());
         for req in &requests {
             let uri: String = req.getattr("uri")?.extract()?;
+            let codecs: String = req.getattr("codecs")?.extract()?;
+            let codec = sedona_raster::chunk::parse_single_codec(&codecs)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
             let dim_names: Vec<String> = req.getattr("dim_names")?.extract()?;
             let source_shape: Vec<i64> = req.getattr("source_shape")?.extract()?;
 
@@ -288,6 +291,7 @@ impl PyZarrRasterLoader {
 
             owned_requests.push(OwnedLoadRequest {
                 uri,
+                codec,
                 dim_names,
                 source_shape,
                 view: ViewEntries::new(view),
@@ -307,6 +311,7 @@ impl PyZarrRasterLoader {
                 .map(
                     |(req, dim_refs)| sedona_raster::raster_loader::RasterLoadRequest {
                         uri: &req.uri,
+                        codec: &req.codec,
                         dim_names: dim_refs,
                         source_shape: &req.source_shape,
                         view: &req.view,
@@ -359,6 +364,7 @@ impl PyZarrRasterLoader {
 /// Owned version of RasterLoadRequest for temporary storage.
 struct OwnedLoadRequest {
     uri: String,
+    codec: sedona_raster::chunk::Codec,
     dim_names: Vec<String>,
     source_shape: Vec<i64>,
     view: ViewEntries,

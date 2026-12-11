@@ -43,6 +43,7 @@ use datafusion_common::ScalarValue;
 use datafusion_expr::{Expr, Literal};
 use sedona_raster::array::RasterStructArray;
 use sedona_raster::builder::{RasterBuilder, StartBandArgs};
+use sedona_raster::chunk::{gdal_codecs, BandChunk};
 use sedona_raster::traits::is_spatial_dim_pair;
 use sedona_schema::crs::lnglat;
 use sedona_schema::raster::BandDataType;
@@ -142,8 +143,9 @@ struct BandSpec {
     /// `None` means "fill with sequential values at build time". OutDb bands
     /// set `Some(vec![])` — the empty-`data` OutDb convention.
     data: Option<Vec<u8>>,
-    outdb_uri: Option<String>,
-    outdb_format: Option<String>,
+    /// The OutDb band's `chunk.uri`.
+    chunk_uri: Option<String>,
+    codecs: Option<String>,
 }
 
 /// A compact, declarative raster fixture.
@@ -297,15 +299,22 @@ impl RasterSpec {
         self
     }
 
-    /// Make the most recently added band OutDb: its bytes live at `uri`
-    /// (using the SedonaDB `<url>#band=N` convention where applicable) and
-    /// its `data` buffer is the empty OutDb sentinel.
-    pub fn outdb(mut self, uri: &str, format: Option<&str>) -> Self {
+    /// Make the most recently added band OutDb: its bytes are the whole
+    /// object at `uri`, decoded by the `codecs` JSON list, and its `data`
+    /// buffer is the empty OutDb sentinel.
+    pub fn outdb(mut self, uri: &str, codecs: Option<&str>) -> Self {
         let band = self.last_band_mut("outdb");
-        band.outdb_uri = Some(uri.to_string());
-        band.outdb_format = format.map(|f| f.to_string());
+        band.chunk_uri = Some(uri.to_string());
+        band.codecs = codecs.map(|c| c.to_string());
         band.data = Some(Vec::new());
         self
+    }
+
+    /// [`Self::outdb`] for a band read through GDAL: band `band` (1-based)
+    /// of the file at `uri`.
+    pub fn outdb_gdal(self, uri: &str, band: i64) -> Self {
+        let codecs = gdal_codecs(band);
+        self.outdb(uri, Some(&codecs))
     }
 
     /// Build a one-row raster `StructArray` from this spec.
@@ -334,8 +343,8 @@ impl RasterSpec {
             data_type,
             nodata: None,
             data,
-            outdb_uri: None,
-            outdb_format: None,
+            chunk_uri: None,
+            codecs: None,
         });
         self
     }
@@ -382,8 +391,8 @@ impl RasterSpec {
                 .start_band(StartBandArgs {
                     name: band.name.as_deref(),
                     nodata: band.nodata.as_deref(),
-                    outdb_uri: band.outdb_uri.as_deref(),
-                    outdb_format: band.outdb_format.as_deref(),
+                    codecs: band.codecs.as_deref(),
+                    chunk: band.chunk_uri.as_deref().map(BandChunk::whole_object),
                     ..StartBandArgs::new(&dims, &band.shape, band.data_type)
                 })
                 .expect("start band");
@@ -646,13 +655,20 @@ mod tests {
     fn outdb_band() {
         let raster = RasterSpec::d2(4, 4)
             .band(BandDataType::Float32)
-            .outdb("s3://bucket/raster.tif#band=2", None)
+            .outdb_gdal("s3://bucket/raster.tif", 2)
             .build();
         let array = RasterStructArray::try_new(&raster).unwrap();
         let raster_ref = array.get(0).unwrap();
         let band = raster_ref.band(0).unwrap();
         assert!(!band.is_indb());
-        assert_eq!(band.outdb_uri(), Some("s3://bucket/raster.tif#band=2"));
+        assert_eq!(
+            band.chunk(),
+            Some(BandChunk::whole_object("s3://bucket/raster.tif"))
+        );
+        assert_eq!(
+            band.codecs(),
+            Some(r#"[{"configuration":{"band":2},"name":"sedona.gdal"}]"#)
+        );
     }
 
     #[test]
