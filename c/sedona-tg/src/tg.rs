@@ -245,6 +245,9 @@ impl BinaryPredicate for CoveredBy {
 pub struct Touches {}
 impl BinaryPredicate for Touches {
     fn evaluate(lhs: &Geom, rhs: &Geom) -> Result<bool, TgError> {
+        if !unsafe { tg_geom_touches_supported(lhs.inner, rhs.inner) } {
+            return Err(TgError::UnsupportedTouchesPredicate);
+        }
         Ok(unsafe { tg_geom_touches(lhs.inner, rhs.inner) })
     }
 }
@@ -631,6 +634,22 @@ mod test {
             CoveredBy::evaluate(&line, &collection),
             Err(TgError::UnsupportedContainmentPredicate)
         ));
+    }
+
+    #[test]
+    fn touches_at_shared_collection_endpoint() {
+        let lines = Geom::parse_wkt(
+            "GEOMETRYCOLLECTION (LINESTRING (0 0, 1 0), LINESTRING (1 0, 2 0))",
+            IndexType::Natural,
+        )
+        .unwrap();
+        let shared = Geom::parse_wkt("POINT (1 0)", IndexType::Natural).unwrap();
+        for (lhs, rhs) in [(&lines, &shared), (&shared, &lines)] {
+            assert!(matches!(
+                Touches::evaluate(lhs, rhs),
+                Err(TgError::UnsupportedTouchesPredicate)
+            ));
+        }
     }
 
     #[test]

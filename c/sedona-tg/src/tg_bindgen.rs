@@ -58,6 +58,7 @@ unsafe extern "C" {
     pub fn tg_geom_within(a: *const tg_geom, b: *const tg_geom) -> bool;
     pub fn tg_geom_covers(a: *const tg_geom, b: *const tg_geom) -> bool;
     pub fn tg_geom_coveredby(a: *const tg_geom, b: *const tg_geom) -> bool;
+    pub fn tg_geom_touches_supported(a: *const tg_geom, b: *const tg_geom) -> bool;
     pub fn tg_geom_touches(a: *const tg_geom, b: *const tg_geom) -> bool;
     pub fn tg_env_set_allocator(
         malloc: Option<unsafe extern "C" fn(arg1: usize) -> *mut c_void>,

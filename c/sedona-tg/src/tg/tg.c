@@ -138,6 +138,8 @@ TG_EXTERN int tg_geom_fullrect(const struct tg_geom *geom, double min[4],
     double max[4]);
 TG_EXTERN bool tg_geom_containment_predicates_supported(const struct tg_geom *a,
     const struct tg_geom *b);
+TG_EXTERN bool tg_geom_touches_supported(const struct tg_geom *a,
+    const struct tg_geom *b);
 TG_EXTERN bool tg_geom_equals(const struct tg_geom *a, const struct tg_geom *b);
 TG_EXTERN bool tg_geom_intersects(const struct tg_geom *a,
     const struct tg_geom *b);
@@ -5696,7 +5698,7 @@ const struct tg_geom *tg_geom_geometry_at(const struct tg_geom *geom,
     return NULL;
 }
 
-static bool geom_foreach(const struct tg_geom *geom,
+static bool geom_foreach(const struct tg_geom *geom, bool recursive,
     bool(*iter)(const struct tg_geom *geom, void *udata),
     void *udata)
 {
@@ -5711,7 +5713,12 @@ static bool geom_foreach(const struct tg_geom *geom,
         case TG_GEOMETRYCOLLECTION:
             if (geom->multi) {
                 for (int i = 0; i < geom->multi->ngeoms; i++) {
-                    if (!iter(geom->multi->geoms[i], udata)) return false;
+                    const struct tg_geom *child = geom->multi->geoms[i];
+                    if (recursive && child && child->head.type >= TG_MULTIPOINT) {
+                        if (!geom_foreach(child, true, iter, udata)) return false;
+                    } else if (!iter(child, udata)) {
+                        return false;
+                    }
                 }
             }
             return true;
@@ -5731,64 +5738,47 @@ void tg_geom_foreach(const struct tg_geom *geom,
     bool(*iter)(const struct tg_geom *geom, void *udata),
     void *udata)
 {
-    geom_foreach(geom, iter, udata);
+    geom_foreach(geom, false, iter, udata);
 }
 
-struct predicates_supported_pair_ctx {
+struct predicates_supported_ctx {
+    const struct tg_geom *collection;
     const struct tg_geom *target;
     const struct tg_geom *first;
-    bool intersects;
+    bool recursive;
 };
 
 static bool predicates_supported_pair_iter(const struct tg_geom *second,
     void *udata)
 {
-    struct predicates_supported_pair_ctx *ctx = udata;
-    if (second != ctx->first &&
-        tg_geom_intersects(ctx->first, second) &&
-        tg_geom_intersects(second, ctx->target))
-    {
-        ctx->intersects = true;
-        return false;
-    }
-    return true;
+    struct predicates_supported_ctx *ctx = udata;
+    return second == ctx->first ||
+        !tg_geom_intersects(ctx->first, second) ||
+        !tg_geom_intersects(second, ctx->target);
 }
-
-struct predicates_supported_collection_ctx {
-    const struct tg_geom *collection;
-    const struct tg_geom *target;
-    bool supported;
-};
 
 static bool predicates_supported_collection_iter(const struct tg_geom *first,
     void *udata)
 {
-    struct predicates_supported_collection_ctx *ctx = udata;
+    struct predicates_supported_ctx *ctx = udata;
     if (!tg_geom_intersects(first, ctx->target)) {
         return true;
     }
-    struct predicates_supported_pair_ctx pair = {
-        .target = ctx->target,
-        .first = first,
-    };
-    tg_geom_foreach(ctx->collection, predicates_supported_pair_iter, &pair);
-    if (pair.intersects) {
-        ctx->supported = false;
-        return false;
-    }
-    return true;
+    ctx->first = first;
+    return geom_foreach(ctx->collection, ctx->recursive,
+        predicates_supported_pair_iter, ctx);
 }
 
 static bool geom_predicates_supported_one(const struct tg_geom *collection,
-    const struct tg_geom *target)
+    const struct tg_geom *target, bool recursive)
 {
-    struct predicates_supported_collection_ctx ctx = {
+    struct predicates_supported_ctx ctx = {
         .collection = collection,
         .target = target,
-        .supported = true,
+        .recursive = recursive,
     };
-    tg_geom_foreach(collection, predicates_supported_collection_iter, &ctx);
-    return ctx.supported;
+    return geom_foreach(collection, recursive,
+        predicates_supported_collection_iter, &ctx);
 }
 
 /// Tests whether contains and covered-by predicates are supported for the two
@@ -5803,14 +5793,27 @@ bool tg_geom_containment_predicates_supported(const struct tg_geom *a,
     bool a_is_collection = a->head.type >= TG_MULTIPOINT;
     bool b_is_collection = b->head.type >= TG_MULTIPOINT;
     if (a_is_collection && tg_geom_de9im_dims(b) > 0 &&
-        !geom_predicates_supported_one(a, b)) {
+        !geom_predicates_supported_one(a, b, false)) {
         return false;
     }
     if (b_is_collection && tg_geom_de9im_dims(a) > 0 &&
-        !geom_predicates_supported_one(b, a)) {
+        !geom_predicates_supported_one(b, a, false)) {
         return false;
     }
     return true;
+}
+
+/// A shared boundary can become interior even when the target is a point.
+bool tg_geom_touches_supported(const struct tg_geom *a,
+    const struct tg_geom *b)
+{
+    if (!a || !b || tg_geom_error(a) || tg_geom_error(b)) {
+        return false;
+    }
+    return (a->head.type < TG_MULTIPOINT ||
+            geom_predicates_supported_one(a, b, true)) &&
+        (b->head.type < TG_MULTIPOINT ||
+            geom_predicates_supported_one(b, a, true));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
