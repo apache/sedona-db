@@ -27,7 +27,7 @@
 //! loader transparently — they return whatever is in the `data` column
 //! verbatim, surfacing a clear error when the column is empty.
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use arrow_buffer::Buffer;
 use arrow_schema::ArrowError;
@@ -334,19 +334,41 @@ impl RasterLoaderConfig {
 
     /// The session's chunk cache.
     pub fn cache(&self) -> Arc<dyn RasterChunkCache> {
-        Arc::clone(&self.cache.0)
+        Arc::clone(&self.cache.handle)
     }
 
     /// Attach the session's I/O budget. Pass the same budget to every
     /// blocking raster I/O user of the session (the GDAL loader).
     pub fn with_io_budget(mut self, budget: RasterIoBudget) -> Self {
-        self.io_budget = RasterIoBudgetOption(budget);
+        self.io_budget = RasterIoBudgetOption {
+            handle: budget,
+            revision: AppliedRevision::default(),
+        };
         self
     }
 
     /// The session's I/O budget.
     pub fn io_budget(&self) -> RasterIoBudget {
-        self.io_budget.0.clone()
+        self.io_budget.handle.clone()
+    }
+}
+
+/// Shared by all query snapshots of one budget or cache. Each resource
+/// tracks its own revision because a header open only uses the I/O budget.
+#[derive(Debug, Clone, Default)]
+struct AppliedRevision(Arc<Mutex<u64>>);
+
+impl AppliedRevision {
+    fn apply(&self, revision: u64, resize: impl FnOnce()) {
+        // Serialize the check and the resize: otherwise an older query
+        // could finish resizing after a newer one has published its limit.
+        let mut applied = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Equal revisions still allow direct Rust updates to the public
+        // option fields, which do not go through SQL SET.
+        if revision >= *applied {
+            resize();
+            *applied = revision;
+        }
     }
 }
 
@@ -355,14 +377,41 @@ impl RasterLoaderConfig {
 /// session carries no [`RasterLoaderConfig`] (a bare DataFusion context).
 /// Every user of the budget calls this before taking a permit.
 pub fn io_budget_from_config(config: &ConfigOptions) -> Option<RasterIoBudget> {
-    let budget = config.extensions.get::<RasterLoaderConfig>()?.io_budget();
+    let loader = config.extensions.get::<RasterLoaderConfig>()?;
+    let budget = loader.io_budget();
     if let Some(opts) = config.extensions.get::<SedonaOptions>() {
-        let limit = opts.raster.io_concurrency.max(1);
-        if budget.limit() != limit {
-            budget.set_limit(limit);
-        }
+        loader
+            .io_budget
+            .revision
+            .apply(opts.raster_io_revision(), || {
+                let limit = opts.raster.io_concurrency.max(1);
+                if budget.limit() != limit {
+                    budget.set_limit(limit);
+                }
+            });
     }
     Some(budget)
+}
+
+/// Apply the session's cache budget on the next load. A bare DataFusion
+/// context or a loader without an attached cache gets a [`NoChunkCache`].
+pub fn chunk_cache_from_config(config: &ConfigOptions) -> Arc<dyn RasterChunkCache> {
+    let Some(loader) = config.extensions.get::<RasterLoaderConfig>() else {
+        return Arc::new(NoChunkCache);
+    };
+    let cache = loader.cache();
+    if let Some(opts) = config.extensions.get::<SedonaOptions>() {
+        loader
+            .cache
+            .revision
+            .apply(opts.raster_cache_revision(), || {
+                let budget = opts.raster.cache_max_bytes;
+                if cache.max_bytes() != budget {
+                    cache.set_max_bytes(budget);
+                }
+            });
+    }
+    cache
 }
 
 /// `ConfigField`-shaped handle to the session's [`RasterIoBudget`], so it
@@ -370,11 +419,14 @@ pub fn io_budget_from_config(config: &ConfigOptions) -> Option<RasterIoBudget> {
 /// Compares by identity; SQL cannot set it (the limit is
 /// `sedona.raster.io_concurrency`, applied by [`io_budget_from_config`]).
 #[derive(Debug, Clone, Default)]
-pub struct RasterIoBudgetOption(RasterIoBudget);
+pub struct RasterIoBudgetOption {
+    handle: RasterIoBudget,
+    revision: AppliedRevision,
+}
 
 impl PartialEq for RasterIoBudgetOption {
     fn eq(&self, other: &Self) -> bool {
-        self.0.ptr_eq(&other.0)
+        self.handle.ptr_eq(&other.handle)
     }
 }
 
@@ -384,8 +436,8 @@ impl ConfigField for RasterIoBudgetOption {
             key,
             format!(
                 "RasterIoBudget {{ limit: {}, in_use: {} }}",
-                self.0.limit(),
-                self.0.in_use()
+                self.handle.limit(),
+                self.handle.in_use()
             ),
             description,
         )
@@ -402,36 +454,42 @@ impl ConfigField for RasterIoBudgetOption {
 /// Compares by identity; SQL cannot set it (the budget is
 /// `sedona.raster.cache_max_bytes`, applied to the cache at dispatch time).
 #[derive(Debug, Clone)]
-pub struct RasterChunkCacheOption(Arc<dyn RasterChunkCache>);
+pub struct RasterChunkCacheOption {
+    handle: Arc<dyn RasterChunkCache>,
+    revision: AppliedRevision,
+}
 
 impl RasterChunkCacheOption {
     /// Wrap the session's cache.
     pub fn new(cache: Arc<dyn RasterChunkCache>) -> Self {
-        Self(cache)
+        Self {
+            handle: cache,
+            revision: AppliedRevision::default(),
+        }
     }
 }
 
 impl Default for RasterChunkCacheOption {
     fn default() -> Self {
-        Self(Arc::new(NoChunkCache))
+        Self::new(Arc::new(NoChunkCache))
     }
 }
 
 impl PartialEq for RasterChunkCacheOption {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.handle, &other.handle)
     }
 }
 
 impl ConfigField for RasterChunkCacheOption {
     fn visit<V: Visit>(&self, v: &mut V, key: &str, description: &'static str) {
-        let stats = self.0.stats();
+        let stats = self.handle.stats();
         v.some(
             key,
             format!(
                 "RasterChunkCache {{ max_bytes: {}, entries: {}, idle_bytes: {}, \
                  shared_bytes: {} }}",
-                self.0.max_bytes(),
+                self.handle.max_bytes(),
                 stats.entries,
                 stats.idle_bytes,
                 stats.shared_bytes
@@ -709,6 +767,26 @@ mod tests {
         // Caller (RS_EnsureLoaded) sees None and can build a diagnostic
         // listing the registered loaders.
         assert!(r.get(Some("nonexistent")).is_none());
+    }
+
+    #[test]
+    fn stale_snapshot_cannot_restore_io_concurrency() {
+        let mut config = ConfigOptions::new();
+        config.extensions.insert(SedonaOptions::default());
+        config.extensions.insert(RasterLoaderConfig::default());
+        let mut older = config.clone();
+
+        config.set("sedona.raster.io_concurrency", "1").unwrap();
+        let budget = io_budget_from_config(&config).unwrap();
+        assert_eq!(budget.limit(), 1);
+
+        // The next batch of an already planned query uses its old options.
+        assert_eq!(io_budget_from_config(&older).unwrap().limit(), 1);
+
+        // Changing another setting on that copy does not refresh its I/O limit.
+        older.set("sedona.raster.cache_max_bytes", "0").unwrap();
+        io_budget_from_config(&older).unwrap();
+        assert_eq!(budget.limit(), 1);
     }
 
     #[test]

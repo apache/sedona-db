@@ -17,6 +17,7 @@
 use std::fmt::Display;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use datafusion_common::Result;
 use datafusion_common::config::{
@@ -326,6 +327,18 @@ config_namespace! {
     }
 }
 
+impl SedonaOptions {
+    /// Revision of `raster.io_concurrency` in this query's config snapshot.
+    pub fn raster_io_revision(&self) -> u64 {
+        self.runtime.raster_io_revision
+    }
+
+    /// Revision of `raster.cache_max_bytes` in this query's config snapshot.
+    pub fn raster_cache_revision(&self) -> u64 {
+        self.runtime.raster_cache_revision
+    }
+}
+
 impl ConfigExtension for SedonaOptions {
     const PREFIX: &'static str = "sedona";
 }
@@ -344,7 +357,18 @@ impl ExtensionOptions for SedonaOptions {
     }
 
     fn set(&mut self, key: &str, value: &str) -> Result<()> {
-        <Self as ConfigField>::set(self, key, value)
+        <Self as ConfigField>::set(self, key, value)?;
+
+        // Give each successful SET a distinct revision even when callers
+        // modify copies of the same options. Only the order matters here.
+        static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+        let revision = match key {
+            "raster.io_concurrency" => &mut self.runtime.raster_io_revision,
+            "raster.cache_max_bytes" => &mut self.runtime.raster_cache_revision,
+            _ => return Ok(()),
+        };
+        *revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     fn entries(&self) -> Vec<ConfigEntry> {
@@ -556,6 +580,9 @@ impl ConfigField for TgIndexType {
 pub struct SedonaRuntime {
     crs_engine: Arc<dyn CrsEngine + Send + Sync>,
     bounder_factory: WkbBounder2DFactory,
+    // Copied with the snapshot, outside the SQL-visible raster options.
+    raster_io_revision: u64,
+    raster_cache_revision: u64,
 }
 
 impl SedonaRuntime {
@@ -593,6 +620,8 @@ impl Default for SedonaRuntime {
         Self {
             crs_engine: Arc::new(DefaultCrsEngine {}),
             bounder_factory: WkbBounder2DFactory::default(),
+            raster_io_revision: 0,
+            raster_cache_revision: 0,
         }
     }
 }
