@@ -58,3 +58,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 [[bench]]
 harness = false
 name = "native-raster-functions"
+
+[[bench]]
+harness = false
+name = "summary-stats-count"

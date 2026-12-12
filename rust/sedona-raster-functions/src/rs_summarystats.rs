@@ -48,7 +48,7 @@ use sedona_raster::traits::{NdBuffer, RasterRef, nodata_bytes_to_f64_lossless};
 use sedona_schema::{datatypes::SedonaType, matchers::ArgMatcher};
 
 use crate::executor::RasterExecutor;
-use crate::pixel_scan::{NodataMatcher, scan_pixels, spatial_2d_buffer};
+use crate::pixel_scan::{NodataMatcher, pixel_count, scan_pixels, spatial_2d_buffer};
 use crate::rs_ensure_loaded::NEEDS_PIXELS_METADATA_KEY;
 use crate::sampling::{int32_array_arg, resolve_band};
 
@@ -321,6 +321,9 @@ impl BandValues<'_> {
 
     /// The number of values, counted without decoding any of them.
     fn count(&self) -> Result<usize> {
+        if self.nodata.is_none() {
+            return pixel_count(self.func, &self.buffer);
+        }
         let mut count = 0;
         scan_pixels(self.func, &self.buffer, |_, _, pixel| {
             if !self.is_nodata(pixel) {
