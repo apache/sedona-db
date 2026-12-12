@@ -25,7 +25,9 @@ use std::{
 
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_schema::{ffi::FFI_ArrowSchema, Schema, SchemaRef};
-use datafusion_common::{exec_err, tree_node::TreeNodeRecursion, Result, Statistics};
+use datafusion_common::{
+    config::ConfigOptions, exec_err, tree_node::TreeNodeRecursion, Result, Statistics,
+};
 use datafusion_execution::TaskContext;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_plan::{
@@ -35,7 +37,9 @@ use datafusion_physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     SendableRecordBatchStream, StatisticsArgs,
 };
-use sedona_common::{sedona_internal_datafusion_err, sedona_internal_err};
+use sedona_common::{
+    sedona_internal_datafusion_err, sedona_internal_err, FfiOptions, SedonaOptions,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::export_sendable_record_batch_stream::drive_stream_to_handler;
@@ -45,10 +49,21 @@ use crate::import_sendable_record_batch_stream::ImportedAsyncDeviceStream;
 use crate::metrics::SerializableExecutionPlanMetricsSet;
 use crate::runtime::RuntimeHandle;
 use crate::set_ffi_error;
-use crate::streaming::{ffi_stream_to_sendable, CancelChecker, StreamingRecordBatchReader};
+use crate::streaming::{
+    ffi_stream_to_sendable, wrap_stream_with_cancel_checker, CancelChecker,
+    StreamingRecordBatchReader,
+};
 use crate::utils::{
     cstr_from_ptr_or_empty, get_plan_property, get_plan_string_property, PropertyValue, ERRNO_OK,
 };
+
+pub(crate) fn use_async_execution(config: &ConfigOptions) -> bool {
+    config
+        .extensions
+        .get::<SedonaOptions>()
+        .map(|options| options.ffi.use_async)
+        .unwrap_or_else(|| FfiOptions::default().use_async)
+}
 
 /// Wrapper around an [ExecutionPlan] that can be exported across FFI.
 ///
@@ -59,6 +74,7 @@ pub struct ExportedExecutionPlan {
     plan: Arc<dyn ExecutionPlan>,
     task_context: Arc<TaskContext>,
     runtime: Arc<RuntimeHandle>,
+    use_async: bool,
 }
 
 impl Debug for ExportedExecutionPlan {
@@ -83,7 +99,18 @@ impl ExportedExecutionPlan {
             plan,
             task_context,
             runtime,
+            use_async: true,
         }
+    }
+
+    /// Select whether to expose the Arrow async-device stream callback on the
+    /// exported FFI execution plan (and any plans cloned from it).
+    ///
+    /// Async execution is enabled by default. Pass `false` to omit
+    /// `execute_async` so consumers fall back to synchronous `execute`.
+    pub fn with_async_execution(mut self, use_async: bool) -> Self {
+        self.use_async = use_async;
+        self
     }
 
     fn schema(&self) -> SchemaRef {
@@ -146,6 +173,9 @@ impl ExportedExecutionPlan {
 
 impl From<ExportedExecutionPlan> for SedonaCExecutionPlan {
     fn from(value: ExportedExecutionPlan) -> Self {
+        let execute_async = value
+            .use_async
+            .then_some(c_exec_plan_execute_async as unsafe extern "C" fn(_, _, _, _) -> _);
         let boxed = Box::new(value);
         Self {
             get_schema: Some(c_exec_plan_get_schema),
@@ -153,7 +183,7 @@ impl From<ExportedExecutionPlan> for SedonaCExecutionPlan {
             get_property: Some(c_exec_plan_get_property),
             with_property: Some(c_exec_plan_with_property),
             execute: Some(c_exec_plan_execute),
-            execute_async: Some(c_exec_plan_execute_async),
+            execute_async,
             reserved: null_mut(),
             release: Some(c_exec_plan_release),
             private_data: Box::into_raw(boxed) as *mut c_void,
@@ -369,10 +399,22 @@ unsafe extern "C" fn c_exec_plan_execute_async(
             // A returned stream may outlive the exported plan and context.
             // Keep their runtime alive until the driver has released the handler.
             let runtime = plan.runtime.clone();
-            plan.runtime.spawn(async move {
-                let _runtime = runtime;
-                driver.await;
-            });
+            let needs_driver_thread =
+                runtime.handle().runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread;
+            if needs_driver_thread {
+                // A current-thread producer runtime has no background worker
+                // threads of its own. Spawn the driver so multiple partitions can make
+                // progress concurrently, then drive it to completion on an OS thread.
+                let task = runtime.spawn(driver);
+                std::thread::spawn(move || {
+                    let _ = runtime.block_on(task);
+                });
+            } else {
+                plan.runtime.spawn(async move {
+                    let _runtime = runtime;
+                    driver.await;
+                });
+            }
             ERRNO_OK
         }
         Err(e) => {
@@ -459,7 +501,7 @@ impl ImportedSedonaCExec {
             name,
             cancel_checker: None,
             check_interval: None,
-            use_async: false,
+            use_async: true,
         })
     }
 
@@ -506,10 +548,11 @@ impl ImportedSedonaCExec {
         self
     }
 
-    /// Select the Arrow async-device stream callback for execution.
+    /// Select whether to prefer the Arrow async-device stream callback for execution.
     ///
-    /// Synchronous execution remains the default for compatibility. When this
-    /// is enabled, `execute_async` must be implemented by the imported plan.
+    /// Async execution is enabled by default and falls back to synchronous
+    /// `execute` if `execute_async` is unavailable (`None` or returns `ENOTSUP`).
+    /// Pass `false` to force synchronous execution.
     pub fn with_async_execution(mut self, use_async: bool) -> Self {
         self.use_async = use_async;
         self
@@ -594,7 +637,7 @@ impl ExecutionPlan for ImportedSedonaCExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let args = ExecuteArgs { partition };
         let args_bytes = serde_json::to_vec(&args).map_err(|e| {
@@ -611,35 +654,47 @@ impl ExecutionPlan for ImportedSedonaCExec {
             reserved: null_mut(),
         };
 
-        let mut err = SedonaCError::default();
+        let cancel_checker: Option<CancelChecker> = self.cancel_checker.as_ref().map(|c| {
+            let c = c.clone();
+            Box::new(move || c()) as CancelChecker
+        });
 
-        if self.use_async {
-            let Some(execute_async) = self.inner.execute_async else {
-                return sedona_internal_err!("SedonaCExecutionPlan does not have execute_async");
-            };
-            let (stream, handler) =
-                ImportedAsyncDeviceStream::new_with_schema(2, self.schema.clone());
-            let code = unsafe {
-                execute_async(
-                    &self.inner,
-                    &mut ffi_args,
-                    handler.as_ptr().cast(),
-                    &mut err,
-                )
-            };
-            if code != ERRNO_OK {
-                return exec_err!("Failed to execute plan asynchronously: {}", err);
+        // Catalogs and R can import plans without a session. Honor the executing
+        // session as well as any explicit sync override on the plan.
+        if self.use_async && use_async_execution(context.session_config().options()) {
+            if let Some(execute_async) = self.inner.execute_async {
+                let (stream, handler) =
+                    ImportedAsyncDeviceStream::new_with_schema(2, self.schema.clone());
+                let mut err = SedonaCError::default();
+                let code = unsafe {
+                    execute_async(
+                        &self.inner,
+                        &mut ffi_args,
+                        handler.as_ptr().cast(),
+                        &mut err,
+                    )
+                };
+                if code == ERRNO_OK {
+                    // From this point the producer owns the handler and releases it
+                    // after end-of-stream, error, or cancellation.
+                    let _ = handler.into_raw();
+                    return Ok(wrap_stream_with_cancel_checker(
+                        stream.into_sendable(),
+                        cancel_checker,
+                        self.check_interval,
+                    ));
+                }
+                if code != libc::ENOTSUP {
+                    return exec_err!("Failed to execute plan asynchronously: {}", err);
+                }
             }
-            // From this point the producer owns the handler and releases it
-            // after end-of-stream, error, or cancellation.
-            let _ = handler.into_raw();
-            return Ok(stream.into_sendable());
         }
 
         let Some(execute) = self.inner.execute else {
             return sedona_internal_err!("SedonaCExecutionPlan does not have execute");
         };
         let mut ffi_stream = FFI_ArrowArrayStream::empty();
+        let mut err = SedonaCError::default();
 
         let code = unsafe { execute(&self.inner, &mut ffi_args, &mut ffi_stream, &mut err) };
 
@@ -648,11 +703,6 @@ impl ExecutionPlan for ImportedSedonaCExec {
         }
 
         // Convert FFI stream to SendableRecordBatchStream
-        // Clone the Arc and wrap in a new Box for this execution
-        let cancel_checker: Option<CancelChecker> = self.cancel_checker.as_ref().map(|c| {
-            let c = c.clone();
-            Box::new(move || c()) as CancelChecker
-        });
         unsafe { ffi_stream_to_sendable(&mut ffi_stream, cancel_checker, self.check_interval) }
     }
 
@@ -749,7 +799,6 @@ mod tests {
     use arrow_schema::{DataType, Field};
     use datafusion::physical_optimizer::{limit_pushdown::LimitPushdown, PhysicalOptimizerRule};
     use datafusion_common::assert_batches_eq;
-    use datafusion_common::config::ConfigOptions;
     use datafusion_physical_plan::{
         limit::GlobalLimitExec,
         metrics::{ExecutionPlanMetricsSet, MetricBuilder},
@@ -1164,8 +1213,9 @@ ImportedSedonaCExec
     }
 
     #[test]
-    fn test_execution_plan_roundtrip_execute() {
+    fn test_execution_plan_roundtrip_execute_sync() {
         let (imported, task_ctx, runtime) = setup_imported_plan();
+        let imported = imported.with_async_execution(false);
 
         runtime.block_on(async {
             // Execute partition 0
@@ -1211,9 +1261,17 @@ ImportedSedonaCExec
     }
 
     #[test]
-    fn test_execution_plan_roundtrip_execute_async() {
-        let (imported, task_ctx, runtime) = setup_imported_plan();
-        let imported = imported.with_async_execution(true);
+    fn test_execution_plan_default_uses_async() {
+        let dummy = Arc::new(DummyExec::new());
+        let runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+        let exported = ExportedExecutionPlan::new(dummy, task_ctx.clone(), runtime.clone());
+        let mut ffi_plan: SedonaCExecutionPlan = exported.into();
+        // Disable the synchronous callback to prove default execution uses execute_async.
+        ffi_plan.execute = None;
+
+        let imported = ImportedSedonaCExec::try_new(ffi_plan).unwrap();
+        assert!(imported.use_async);
 
         runtime.block_on(async {
             let stream = imported.execute(2, task_ctx).unwrap();
@@ -1240,6 +1298,118 @@ ImportedSedonaCExec
     }
 
     #[test]
+    fn test_execution_plan_falls_back_to_sync_when_execute_async_is_none() {
+        let dummy = Arc::new(DummyExec::new());
+        let runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+        let exported = ExportedExecutionPlan::new(dummy, task_ctx.clone(), runtime.clone());
+        let mut ffi_plan: SedonaCExecutionPlan = exported.into();
+        ffi_plan.execute_async = None;
+
+        let imported = ImportedSedonaCExec::try_new(ffi_plan).unwrap();
+        assert!(imported.use_async);
+
+        runtime.block_on(async {
+            let stream = imported.execute(0, task_ctx).unwrap();
+            let batches = stream
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+
+            assert_batches_eq!(
+                [
+                    "+----+-------+",
+                    "| id | value |",
+                    "+----+-------+",
+                    "| 1  | 100   |",
+                    "| 2  | 200   |",
+                    "| 3  | 300   |",
+                    "+----+-------+",
+                ],
+                &batches
+            );
+        });
+    }
+
+    #[test]
+    fn test_execution_plan_falls_back_to_sync_when_execute_async_returns_enotsup() {
+        unsafe extern "C" fn execute_async_enotsup(
+            _self_: *const SedonaCExecutionPlan,
+            _args: *mut SedonaCExecutionPlanArgs,
+            _out: *mut c_void,
+            err: *mut SedonaCError,
+        ) -> c_int {
+            set_ffi_error!(err, "async execution not supported");
+            libc::ENOTSUP
+        }
+
+        let dummy = Arc::new(DummyExec::new());
+        let runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+        let exported = ExportedExecutionPlan::new(dummy, task_ctx.clone(), runtime.clone());
+        let mut ffi_plan: SedonaCExecutionPlan = exported.into();
+        ffi_plan.execute_async = Some(execute_async_enotsup);
+
+        let imported = ImportedSedonaCExec::try_new(ffi_plan).unwrap();
+        assert!(imported.use_async);
+
+        runtime.block_on(async {
+            let stream = imported.execute(1, task_ctx).unwrap();
+            let batches = stream
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+
+            assert_batches_eq!(
+                [
+                    "+----+-------+",
+                    "| id | value |",
+                    "+----+-------+",
+                    "| 11 | 100   |",
+                    "| 12 | 200   |",
+                    "| 13 | 300   |",
+                    "+----+-------+",
+                ],
+                &batches
+            );
+        });
+    }
+
+    #[test]
+    fn test_execution_plan_propagates_non_enotsup_execute_async_error() {
+        unsafe extern "C" fn execute_async_einval(
+            _self_: *const SedonaCExecutionPlan,
+            _args: *mut SedonaCExecutionPlanArgs,
+            _out: *mut c_void,
+            err: *mut SedonaCError,
+        ) -> c_int {
+            set_ffi_error!(err, "async boom");
+            libc::EINVAL
+        }
+
+        let dummy = Arc::new(DummyExec::new());
+        let runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+        let exported = ExportedExecutionPlan::new(dummy, task_ctx.clone(), runtime.clone());
+        let mut ffi_plan: SedonaCExecutionPlan = exported.into();
+        ffi_plan.execute_async = Some(execute_async_einval);
+
+        let imported = ImportedSedonaCExec::try_new(ffi_plan).unwrap();
+        let err = imported
+            .execute(0, task_ctx)
+            .err()
+            .expect("non-ENOTSUP async error should not fall back to sync");
+        assert!(
+            err.to_string().contains("async boom"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn test_async_execution_does_not_use_the_blocking_pool() {
         let runtime = Arc::new(RuntimeHandle::new(
             tokio::runtime::Builder::new_current_thread()
@@ -1254,9 +1424,7 @@ ImportedSedonaCExec
             task_ctx.clone(),
             runtime.clone(),
         );
-        let imported = ImportedSedonaCExec::try_new(exported.into())
-            .unwrap()
-            .with_async_execution(true);
+        let imported = ImportedSedonaCExec::try_new(exported.into()).unwrap();
 
         // Occupy the runtime's only blocking worker. The async FFI driver must
         // still start and complete on the current-thread scheduler.
@@ -1303,5 +1471,193 @@ ImportedSedonaCExec
             completed,
             "async FFI execution waited for the blocking pool"
         );
+    }
+
+    #[test]
+    fn test_async_execution_drives_separate_current_thread_producer() {
+        let producer_runtime = test_runtime();
+        let consumer_runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+        let exported = ExportedExecutionPlan::new(
+            Arc::new(DummyExec::new()),
+            task_ctx.clone(),
+            producer_runtime,
+        );
+        let imported = Arc::new(ImportedSedonaCExec::try_new(exported.into()).unwrap());
+
+        let batches = consumer_runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                datafusion_physical_plan::collect(imported, task_ctx),
+            )
+            .await
+            .expect("separate current-thread producer timed out")
+            .unwrap()
+        });
+
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2, 3, 11, 12, 13, 21, 22, 23]);
+    }
+
+    #[test]
+    fn test_async_execution_drives_current_thread_producer_from_plain_thread() {
+        let producer_runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+        let dummy = Arc::new(DummyExec::new());
+        let schema = dummy.schema();
+        let exported = ExportedExecutionPlan::new(dummy, task_ctx, producer_runtime);
+        let ffi_plan: SedonaCExecutionPlan = exported.into();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "plain C-like caller must not have a current Tokio handle"
+            );
+
+            let args = ExecuteArgs { partition: 0 };
+            let args_bytes = serde_json::to_vec(&args).unwrap();
+            let mut ffi_args = SedonaCExecutionPlanArgs {
+                args: args_bytes.as_ptr(),
+                args_len: args_bytes.len(),
+                exec_plans: std::ptr::null(),
+                num_exec_plans: 0,
+                exprs: std::ptr::null(),
+                num_exprs: 0,
+                reserved: null_mut(),
+            };
+            let (stream, handler) = ImportedAsyncDeviceStream::new_with_schema(2, schema);
+            let mut err = SedonaCError::default();
+            let execute_async = ffi_plan.execute_async.unwrap();
+            let code = unsafe {
+                execute_async(&ffi_plan, &mut ffi_args, handler.as_ptr().cast(), &mut err)
+            };
+            assert_eq!(code, ERRNO_OK, "execute_async failed: {err}");
+            let _ = handler.into_raw();
+
+            let batches = futures::executor::block_on(async move {
+                stream
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .collect::<Result<Vec<_>>>()
+            });
+            let _ = tx.send(batches);
+        });
+
+        let batches = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("plain-thread caller timed out waiting for current-thread producer")
+            .unwrap();
+        caller.join().unwrap();
+
+        assert_batches_eq!(
+            [
+                "+----+-------+",
+                "| id | value |",
+                "+----+-------+",
+                "| 1  | 100   |",
+                "| 2  | 200   |",
+                "| 3  | 300   |",
+                "+----+-------+",
+            ],
+            &batches
+        );
+    }
+
+    #[test]
+    fn test_async_execution_honors_cancel_checker() {
+        let dummy = Arc::new(DummyExec::new());
+        let runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+        let exported = ExportedExecutionPlan::new(dummy, task_ctx.clone(), runtime.clone());
+        let mut ffi_plan: SedonaCExecutionPlan = exported.into();
+        // Disable sync callback so this test strictly exercises the default async path.
+        ffi_plan.execute = None;
+
+        let imported = ImportedSedonaCExec::try_new(ffi_plan)
+            .unwrap()
+            .with_cancel_checker(|| true);
+        assert!(imported.use_async);
+
+        runtime.block_on(async {
+            let stream = imported.execute(0, task_ctx).unwrap();
+            let results: Vec<Result<RecordBatch>> = stream.collect().await;
+            assert_eq!(results.len(), 1, "expected a single cancellation error");
+            let err = results[0]
+                .as_ref()
+                .expect_err("always-cancel checker must cancel default async stream");
+            assert!(
+                err.to_string().contains("cancelled"),
+                "expected cancellation error, got: {err}"
+            );
+        });
+    }
+
+    #[test]
+    fn test_async_execution_honors_check_interval() {
+        let dummy = Arc::new(DummyExec::new());
+        let runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+
+        // Long interval: fast stream finishes before the interval elapses, so
+        // the cancel checker is not invoked.
+        let exported_fast =
+            ExportedExecutionPlan::new(dummy.clone(), task_ctx.clone(), runtime.clone());
+        let mut ffi_fast: SedonaCExecutionPlan = exported_fast.into();
+        ffi_fast.execute = None;
+        let imported_fast = ImportedSedonaCExec::try_new(ffi_fast)
+            .unwrap()
+            .with_cancel_checker(|| true)
+            .with_check_interval(Duration::from_secs(60));
+
+        runtime.block_on(async {
+            let stream = imported_fast.execute(0, task_ctx.clone()).unwrap();
+            let batches = stream
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].num_rows(), 3);
+        });
+
+        // Short interval: once the interval elapses, the cancel checker fires
+        // and cancels the async stream.
+        let exported_elapsed = ExportedExecutionPlan::new(dummy, task_ctx.clone(), runtime.clone());
+        let mut ffi_elapsed: SedonaCExecutionPlan = exported_elapsed.into();
+        ffi_elapsed.execute = None;
+        let imported_elapsed = ImportedSedonaCExec::try_new(ffi_elapsed)
+            .unwrap()
+            .with_cancel_checker(|| true)
+            .with_check_interval(Duration::from_millis(10));
+
+        runtime.block_on(async {
+            let stream = imported_elapsed.execute(0, task_ctx).unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            let results: Vec<Result<RecordBatch>> = stream.collect().await;
+            assert_eq!(results.len(), 1, "expected a single cancellation error");
+            let err = results[0]
+                .as_ref()
+                .expect_err("checker should cancel async stream after check_interval elapses");
+            assert!(
+                err.to_string().contains("cancelled"),
+                "expected cancellation error, got: {err}"
+            );
+        });
     }
 }

@@ -2526,4 +2526,72 @@ mod tests {
         assert_eq!(ctx.raster_chunk_cache().stats().entries, 0);
         assert_eq!(ctx.ctx.runtime_env().memory_pool.reserved(), 0);
     }
+
+    #[tokio::test]
+    async fn test_ffi_use_async_default_and_sql_override() {
+        use sedona_common::option::SedonaOptions;
+
+        let ctx = SedonaContext::new_local_interactive().await.unwrap();
+        let show_default = ctx
+            .sql("SHOW sedona.ffi.use_async")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_batches_eq!(
+            [
+                "+----------------------+-------+",
+                "| name                 | value |",
+                "+----------------------+-------+",
+                "| sedona.ffi.use_async | true  |",
+                "+----------------------+-------+",
+            ],
+            &show_default
+        );
+        assert!(
+            ctx.ctx
+                .state()
+                .config_options()
+                .extensions
+                .get::<SedonaOptions>()
+                .unwrap()
+                .ffi
+                .use_async
+        );
+
+        ctx.sql("SET sedona.ffi.use_async TO false")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let show_override = ctx
+            .sql("SHOW sedona.ffi.use_async")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_batches_eq!(
+            [
+                "+----------------------+-------+",
+                "| name                 | value |",
+                "+----------------------+-------+",
+                "| sedona.ffi.use_async | false |",
+                "+----------------------+-------+",
+            ],
+            &show_override
+        );
+        assert!(
+            !ctx.ctx
+                .state()
+                .config_options()
+                .extensions
+                .get::<SedonaOptions>()
+                .unwrap()
+                .ffi
+                .use_async
+        );
+    }
 }
