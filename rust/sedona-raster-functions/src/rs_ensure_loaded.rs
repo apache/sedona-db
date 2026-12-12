@@ -48,14 +48,13 @@ use datafusion_common::{Result, plan_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sedona_common::option::SedonaOptions;
 use sedona_common::{sedona_internal_datafusion_err, sedona_internal_err};
 use sedona_raster::array::RasterStructArray;
 use sedona_raster::builder::{RasterBuilder, RasterOverrides};
-use sedona_raster::chunk_cache::{CachedChunk, ChunkKey, NoChunkCache, RasterChunkCache};
+use sedona_raster::chunk_cache::{CachedChunk, ChunkKey, RasterChunkCache};
 use sedona_raster::raster_loader::{
     AsyncRasterLoader, RasterLoadRequest, RasterLoadResult, RasterLoaderConfig,
-    RasterLoaderRegistry, io_budget_from_config,
+    RasterLoaderRegistry, chunk_cache_from_config, io_budget_from_config,
 };
 use sedona_raster::traits::{BandOverrides, Override, RasterRef};
 use sedona_raster::view_entries::ViewEntries;
@@ -250,26 +249,6 @@ fn lookup_loader(
     })?;
     // The registry owns format resolution + the missing-loader diagnostic.
     guard.get_or_error(format)
-}
-
-/// The session's chunk cache, with `sedona.raster.cache_max_bytes` applied
-/// so a `SET` takes effect on the next call. A session without one (a bare
-/// DataFusion context, or a loader config built without a cache) gets a
-/// [`NoChunkCache`], so the load path never branches on it.
-fn chunk_cache_from_config(config: &ConfigOptions) -> Arc<dyn RasterChunkCache> {
-    let cache: Arc<dyn RasterChunkCache> = match config.extensions.get::<RasterLoaderConfig>() {
-        Some(loader_config) => loader_config.cache(),
-        None => Arc::new(NoChunkCache),
-    };
-    if let Some(opts) = config.extensions.get::<SedonaOptions>() {
-        let budget = opts.raster.cache_max_bytes;
-        if cache.max_bytes() != budget {
-            cache.set_max_bytes(budget);
-        }
-    }
-    // No trim before a load: the cache evicts as batches release their
-    // buffers, so the budget already holds here.
-    cache
 }
 
 // One RsEnsureLoaded per session by construction — equality and hash
@@ -826,7 +805,8 @@ fn cache_results(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sedona_raster::chunk_cache::{ChunkCacheStats, InMemoryChunkCache};
+    use sedona_common::option::SedonaOptions;
+    use sedona_raster::chunk_cache::{ChunkCacheStats, InMemoryChunkCache, NoChunkCache};
     use sedona_raster::view_entries::ViewEntry;
     use std::sync::Mutex;
 
@@ -2198,6 +2178,28 @@ mod tests {
         }
         assert_eq!(*loader.calls.lock().unwrap(), 2);
         assert_eq!(cache.stats().inserts, 0);
+    }
+
+    #[test]
+    fn stale_snapshot_cannot_reenable_chunk_cache() {
+        let mut config = ConfigOptions::new();
+        config.extensions.insert(SedonaOptions::default());
+        let cache = Arc::new(InMemoryChunkCache::new(1024));
+        config
+            .extensions
+            .insert(RasterLoaderConfig::default().with_cache(cache.clone()));
+        let older = config.clone();
+
+        config.set("sedona.raster.cache_max_bytes", "0").unwrap();
+        assert_eq!(chunk_cache_from_config(&config).max_bytes(), 0);
+        assert_eq!(chunk_cache_from_config(&older).max_bytes(), 0);
+        assert_eq!(cache.max_bytes(), 0);
+
+        // A later SET can still re-enable the cache.
+        let disabled = config.clone();
+        config.set("sedona.raster.cache_max_bytes", "1024").unwrap();
+        assert_eq!(chunk_cache_from_config(&config).max_bytes(), 1024);
+        assert_eq!(chunk_cache_from_config(&disabled).max_bytes(), 1024);
     }
 
     #[test]
