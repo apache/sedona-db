@@ -35,16 +35,24 @@ arrow-schema = { workspace = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true, features = ["pool"] }
 async-trait = { workspace = true }
+bytes = { workspace = true }
 datafusion-common = { workspace = true }
+datafusion-execution = { workspace = true }
+futures = { workspace = true }
 lru = { workspace = true }
+object_store = { workspace = true }
 sedona-common = { workspace = true }
 sedona-schema = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+url = { workspace = true }
+zarrs = { workspace = true, features = ["blosc", "crc32c", "gzip", "sharding", "transpose", "zlib", "zstd"] }
 
 [dev-dependencies]
 sedona-testing = { workspace = true }
 approx = { workspace = true }
 arrow-data = { workspace = true }
 arrow-ipc = { workspace = true }
-futures = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

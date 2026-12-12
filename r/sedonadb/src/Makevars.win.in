@@ -83,6 +83,11 @@ PKG_CONFIG_SYSROOT_DIR = /x86_64-w64-mingw32.static.posix/
 # also incompatible with aws-lc-sys.
 CFLAGS_TWEAKED = $(filter-out -O%,$(CFLAGS)) -Wno-pedantic
 
+OBJCOPY = objcopy
+BLOSC_PTHREAD_SYMBOLS = pthread_create pthread_cond_init pthread_cond_destroy \
+	pthread_cond_wait pthread_cond_signal pthread_cond_broadcast
+BLOSC_PTHREAD_RENAMES = $(foreach sym,$(BLOSC_PTHREAD_SYMBOLS),--redefine-sym $(sym)=sedonadb_blosc_$(sym))
+
 all: $(SHLIB) copy_native_data clean_intermediate
 
 $(SHLIB): $(STATLIB)
@@ -127,6 +132,19 @@ $(STATLIB):
 	  export CFLAGS="$(CFLAGS_TWEAKED)" && \
 	  export RUSTFLAGS="$(RUSTFLAGS)" && \
 	  cargo build --target $(TARGET) --lib --profile $(PROFILE) $(FEATURE_FLAGS) --manifest-path ./rust/Cargo.toml --target-dir $(TARGET_DIR)
+
+	# c-blosc (built for zarrs' blosc codec) compiles its own Windows pthread
+	# shim into blosc.o under the winpthread names, so the DLL link sees two
+	# definitions of each. Rename the shim's symbols in that one object.
+	# Renaming them across the archive, or allowing multiple definitions, would
+	# point other libraries' pthread calls at the shim's incompatible types.
+	member=$$($(AR) t $(STATLIB) | grep -- '-blosc\.o$$' | head -n 1); \
+	if [ -n "$$member" ]; then \
+	  cd $(LIBDIR) && \
+	  $(AR) x libsedonadbr.a $$member && \
+	  $(OBJCOPY) $(BLOSC_PTHREAD_RENAMES) $$member && \
+	  $(AR) rs libsedonadbr.a $$member; \
+	fi
 
 clean_intermediate: $(SHLIB)
 	rm -f $(STATLIB)

@@ -263,7 +263,7 @@ struct GdalWindow {
     height: usize,
 }
 
-struct OwnedGdalLoadRequest {
+pub(crate) struct OwnedGdalLoadRequest {
     uri: String,
     /// `uri` without its `#band=N` fragment: the file to open.
     path: String,
@@ -277,9 +277,41 @@ struct OwnedGdalLoadRequest {
     result_view: ViewEntries,
 }
 
+/// The layout half of a read: the band's dims, shape, view and pixel type.
+pub(crate) struct ReadShape<'a> {
+    pub(crate) dim_names: &'a [&'a str],
+    pub(crate) source_shape: &'a [i64],
+    pub(crate) view: &'a ViewEntries,
+    pub(crate) data_type: BandDataType,
+}
+
+impl<'a> ReadShape<'a> {
+    fn of(req: &'a RasterLoadRequest<'a>) -> Self {
+        Self {
+            dim_names: req.dim_names,
+            source_shape: req.source_shape,
+            view: req.view,
+            data_type: req.data_type,
+        }
+    }
+}
+
 impl GdalLoader {
     /// Validate one request and return the information we'll queue onto the worker
     fn validate_one(&self, req: &RasterLoadRequest) -> Result<OwnedGdalLoadRequest, ArrowError> {
+        let (path, band) = split_outdb_band_fragment(req.uri)
+            .map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
+        Self::validate_read(req.uri, path, band as usize, &ReadShape::of(req))
+    }
+
+    /// Check one read of `band` (1-based) of the file GDAL opens at `path`
+    /// and work out the window to read. `uri` names the band in errors.
+    pub(crate) fn validate_read(
+        uri: &str,
+        path: String,
+        band: usize,
+        req: &ReadShape<'_>,
+    ) -> Result<OwnedGdalLoadRequest, ArrowError> {
         // Validate request shape synchronously, before spawning a blocking
         // task — these are programming errors, no point queueing them
         // onto a worker.
@@ -365,13 +397,10 @@ impl GdalLoader {
             )));
         }
 
-        let (path, band) = split_outdb_band_fragment(req.uri)
-            .map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
-
         Ok(OwnedGdalLoadRequest {
-            uri: req.uri.to_string(),
+            uri: uri.to_string(),
             path,
-            band: band as usize,
+            band,
             window,
             expected_bytes: expected_bytes_u64 as usize,
             byte_size,
@@ -381,7 +410,7 @@ impl GdalLoader {
         })
     }
 
-    async fn load_all(
+    pub(crate) async fn load_all(
         &self,
         reqs: Vec<OwnedGdalLoadRequest>,
     ) -> Result<Vec<RasterLoadResult>, ArrowError> {

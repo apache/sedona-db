@@ -4937,7 +4937,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9120690fafc389a67ba3803df527d0ec9cbbc9cc45e4cc20b332996dfb672425"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -6229,14 +6229,21 @@ dependencies = [
  "arrow-ipc",
  "arrow-schema",
  "async-trait",
+ "bytes",
  "datafusion-common",
+ "datafusion-execution",
  "futures",
  "lru 0.19.0",
+ "object_store",
  "sedona-common",
  "sedona-schema",
  "sedona-testing",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "url",
+ "zarrs",
 ]
 
 [[package]]
@@ -6280,6 +6287,7 @@ dependencies = [
  "datafusion-common",
  "datafusion-common-runtime",
  "datafusion-datasource",
+ "datafusion-execution",
  "datafusion-expr",
  "datafusion-physical-expr",
  "datafusion-physical-plan",
@@ -8126,9 +8134,9 @@ dependencies = [
 
 [[package]]
 name = "zarrs"
-version = "0.23.12"
+version = "0.23.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "251f4ec1a9e60ca9c693ade9b29a0b981a61e68ea3e2ae85fa9da31bcdca5dbe"
+checksum = "fbd6697e73e803a80f182036563038ccfaf7fca1b71fc510cce65daaa45478f8"
 dependencies = [
  "async-generic",
  "async-lock",

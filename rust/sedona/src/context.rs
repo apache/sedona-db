@@ -92,6 +92,7 @@ use sedona_query_planner::{
     raster_materialization::RasterMaterializationRule,
 };
 use sedona_raster::chunk_cache::{InMemoryChunkCache, RasterChunkCache};
+use sedona_raster::chunk_codec::ChunkCodec;
 use sedona_raster::io_budget::RasterIoBudget;
 use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoaderConfig, RasterLoaderRegistry};
 
@@ -377,6 +378,9 @@ impl SedonaContext {
 
         // Work around https://github.com/apache/datafusion/issues/24933:
         // physical scalar subqueries discard Arrow field metadata.
+        // Read before the session state is locked below: `runtime_env()`
+        // takes that lock itself.
+        let object_stores = Arc::clone(&out.ctx.runtime_env().object_store_registry);
         let state_ref = out.ctx.state_ref();
         let mut state = state_ref.write();
         state
@@ -438,7 +442,8 @@ impl SedonaContext {
         extensions.insert(
             RasterLoaderConfig::from_handle(Arc::clone(&out.raster_loader_registry))
                 .with_cache(Arc::clone(&out.raster_chunk_cache))
-                .with_io_budget(out.raster_io_budget.clone()),
+                .with_io_budget(out.raster_io_budget.clone())
+                .with_object_stores(object_stores),
         );
         drop(state);
 
@@ -462,6 +467,7 @@ impl SedonaContext {
         out.register_raster_loader(Arc::new(
             sedona_raster_gdal::GdalLoader::new().with_budget(out.raster_io_budget.clone()),
         ));
+        out.register_chunk_codec(Arc::new(sedona_raster_gdal::GdalCodec::new()));
 
         // Register table functions
         out.ctx.register_udtf(
@@ -540,6 +546,15 @@ impl SedonaContext {
         // session-state writes elsewhere.
         if let Ok(mut guard) = self.raster_loader_registry.write() {
             guard.register(loader);
+        }
+    }
+
+    /// Register a [`ChunkCodec`] for the codec name it reports. Bands whose
+    /// `codecs` start with that name load through it; a later registration
+    /// for the same name replaces an earlier one.
+    pub fn register_chunk_codec(&self, codec: Arc<dyn ChunkCodec>) {
+        if let Ok(mut guard) = self.raster_loader_registry.write() {
+            guard.register_codec(codec);
         }
     }
 
