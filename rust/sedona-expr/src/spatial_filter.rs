@@ -157,25 +157,21 @@ impl SpatialFilter {
         }
 
         let x = bbox.x().expand_by(GEOGRAPHY_MARGIN_DEGREES);
-        // Padding a longitude interval can close its last gap or carry an
-        // endpoint across the antimeridian. Keep both spellings of ±180°.
+        let y = bbox.y().expand_by(GEOGRAPHY_MARGIN_DEGREES);
         let (west, east) = (x.lo(), x.hi());
-        let x = if east - west >= 360.0 {
+        // Writers can record a pole at a single longitude. Apply polar closure
+        // to the padded bounds so they cover every longitude at either pole.
+        let x = if y.intersects_value(90.0) || y.intersects_value(-90.0) || east - west >= 360.0 {
             WraparoundInterval::full()
         } else if west <= -180.0 {
+            // Padding may carry an endpoint across the antimeridian.
             WraparoundInterval::new(west + 360.0, east)
         } else if east >= 180.0 {
             WraparoundInterval::new(west, east - 360.0)
         } else {
             x
         };
-        BoundingBox::xyzm(
-            x,
-            bbox.y().expand_by(GEOGRAPHY_MARGIN_DEGREES),
-            *bbox.z(),
-            *bbox.m(),
-        )
-        .contains(bounds)
+        BoundingBox::xyzm(x, y, *bbox.z(), *bbox.m()).contains(bounds)
     }
 
     fn evaluate_has_z(column_stats: &GeoStatistics) -> bool {
@@ -959,6 +955,30 @@ mod test {
             SpatialFilter::evaluate_covers_bbox(&stats, &literal, Edges::Spherical),
             expected
         );
+    }
+
+    #[rstest]
+    fn geography_containment_accepts_narrow_pole_statistics(#[values(-90.0, 90.0)] pole: f64) {
+        let stats =
+            GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy((50, 50), (pole, pole))));
+        let literal = BoundingBox::xy((-180, 180), (pole, pole));
+        assert!(SpatialFilter::evaluate_covers_bbox(
+            &stats,
+            &literal,
+            Edges::Spherical
+        ));
+        assert!(!SpatialFilter::evaluate_covers_bbox(
+            &stats,
+            &literal,
+            Edges::Planar
+        ));
+
+        let opposite = BoundingBox::xy((-180, 180), (-pole, -pole));
+        assert!(!SpatialFilter::evaluate_covers_bbox(
+            &stats,
+            &opposite,
+            Edges::Spherical
+        ));
     }
 
     #[test]
