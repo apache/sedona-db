@@ -2207,16 +2207,7 @@ def test_st_geohash_precision_wider_than_i64(precision_sql):
 
 @pytest.mark.parametrize("lat", [100, 91, 270, -91, -100])
 def test_st_geohash_geography_rejects_out_of_range_latitude(lat):
-    # s2geography bounds a geography with an S2LatLngRect, whose latitudes are
-    # constrained to [-90, 90] by construction, so an out-of-range latitude is
-    # clamped inside S2 before the domain check can see it. Without the raw
-    # planar bound taken alongside it, every latitude here encoded as the pole:
-    # POINT (50 100), POINT (50 91) and POINT (50 270) all returned
-    # 'vpgxczbzuryp', which is the hash of the genuine POINT (50 90).
-    #
-    # Only reachable in a build with the s2geography feature; the Rust unit
-    # tests substitute the planar bounder, which does no clamping and so cannot
-    # exercise this at all.
+    # Validate the original latitude before S2 can clamp it to a pole.
     if "s2geography" not in sedonadb.__features__:
         pytest.skip("Geography bounds require a build with feature s2geography")
 
@@ -2227,11 +2218,8 @@ def test_st_geohash_geography_rejects_out_of_range_latitude(lat):
 
 
 def test_st_geohash_geography_keeps_the_poles_and_wrapping():
-    # The other side of the check above: latitudes that really are in range
-    # still encode, including the poles themselves, and longitude wrapping is
-    # untouched. Longitude deliberately keeps using the spherical bounds --
-    # S2 normalizes it into [-180, 180], which is the same wrapping applied to
-    # a geometry -- so 190 and -170 agree.
+    # A polar point keeps its input longitude even though its spherical bounds
+    # cover every longitude. Out-of-range longitudes still wrap as usual.
     if "s2geography" not in sedonadb.__features__:
         pytest.skip("Geography bounds require a build with feature s2geography")
 
@@ -2243,14 +2231,18 @@ def test_st_geohash_geography_keeps_the_poles_and_wrapping():
         "SELECT ST_GeoHash(ST_GeogFromText('POINT (50 -90)'), 12)", "j0581b0bh2n0"
     )
     eng.assert_query_result(
+        "SELECT ST_GeoHash(ST_GeogFromText('POINT (50 90)')) = "
+        "ST_GeoHash(ST_Point(50, 90))",
+        True,
+    )
+    eng.assert_query_result(
         "SELECT ST_GeoHash(ST_GeogFromText('POINT (190 50)'), 12)", "b0zh7w1z0gs3"
     )
     eng.assert_query_result(
         "SELECT ST_GeoHash(ST_GeogFromText('POINT (-170 50)'), 12)", "b0zh7w1z0gs3"
     )
 
-    # A non-point geography takes the same path through its bounding box: this
-    # linestring reaches latitude 100, so it is rejected rather than clamped.
+    # Non-points hash the center of their spherical bounds after validation.
     eng.assert_query_result(
         "SELECT ST_GeoHash(ST_GeogFromText('LINESTRING (50 80, 60 100)'), 12)", None
     )

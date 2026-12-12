@@ -28,8 +28,9 @@ use geo_traits::Dimensions;
 use sedona_common::sedona_internal_err;
 use sedona_geometry::{
     bounding_box::BoundingBox,
-    bounds::WkbBounder2DFactory,
-    interval::{Interval, IntervalTrait},
+    bounds::{WkbBounder2D, WkbBounder2DFactory, wkb_bounds_xy},
+    interval::{Interval, IntervalTrait, WraparoundInterval},
+    types::Edges,
 };
 use sedona_schema::{datatypes::SedonaType, schema::SedonaSchema};
 
@@ -38,6 +39,10 @@ use crate::{
     statistics::GeoStatistics,
     utils::{ParsedDistancePredicate, parse_distance_predicate},
 };
+
+// s2geography pads literal bounds by two radian epsilons (about 2.5e-14
+// degrees), while file statistics may retain the original coordinates.
+const GEOGRAPHY_MARGIN_DEGREES: f64 = 1e-13;
 
 /// Simplified parsed spatial filter
 ///
@@ -52,7 +57,7 @@ pub enum SpatialFilter {
     /// ST_Intersects(\<column\>, \<literal\>) or ST_Intersects(\<literal\>, \<column\>)
     Intersects(Column, BoundingBox),
     /// ST_Covers(\<column\>, \<literal\>) or ST_Covers(\<literal\>, \<column\>)
-    Covers(Column, BoundingBox),
+    Covers(Column, BoundingBox, Edges),
     /// ST_HasZ(\<column\>)
     HasZ(Column),
     /// Logical AND
@@ -78,7 +83,7 @@ impl SpatialFilter {
     pub fn filter_bbox(&self, column_name: &str) -> BoundingBox {
         match self {
             SpatialFilter::Intersects(column, bounding_box)
-            | SpatialFilter::Covers(column, bounding_box) => {
+            | SpatialFilter::Covers(column, bounding_box, _) => {
                 if column.name() == column_name {
                     return bounding_box.clone();
                 }
@@ -118,9 +123,11 @@ impl SpatialFilter {
                 table_stats.get(column)?,
                 bounds,
             )),
-            SpatialFilter::Covers(column, bounds) => {
-                Ok(Self::evaluate_covers_bbox(table_stats.get(column)?, bounds))
-            }
+            SpatialFilter::Covers(column, bounds, edges) => Ok(Self::evaluate_covers_bbox(
+                table_stats.get(column)?,
+                bounds,
+                *edges,
+            )),
             SpatialFilter::HasZ(column) => Ok(Self::evaluate_has_z(table_stats.get(column)?)),
             SpatialFilter::And(lhs, rhs) => Self::evaluate_and(lhs, rhs, table_stats),
             SpatialFilter::Or(lhs, rhs) => Self::evaluate_or(lhs, rhs, table_stats),
@@ -137,12 +144,34 @@ impl SpatialFilter {
         }
     }
 
-    fn evaluate_covers_bbox(column_stats: &GeoStatistics, bounds: &BoundingBox) -> bool {
-        if let Some(bbox) = column_stats.bbox() {
-            bbox.contains(bounds)
-        } else {
-            true
+    fn evaluate_covers_bbox(
+        column_stats: &GeoStatistics,
+        bounds: &BoundingBox,
+        edges: Edges,
+    ) -> bool {
+        let Some(bbox) = column_stats.bbox() else {
+            return true;
+        };
+        if edges != Edges::Spherical {
+            return bbox.contains(bounds);
         }
+
+        let x = bbox.x().expand_by(GEOGRAPHY_MARGIN_DEGREES);
+        let y = bbox.y().expand_by(GEOGRAPHY_MARGIN_DEGREES);
+        let (west, east) = (x.lo(), x.hi());
+        // Writers can record a pole at a single longitude. Apply polar closure
+        // to the padded bounds so they cover every longitude at either pole.
+        let x = if y.intersects_value(90.0) || y.intersects_value(-90.0) || east - west >= 360.0 {
+            WraparoundInterval::full()
+        } else if west <= -180.0 {
+            // Padding may carry an endpoint across the antimeridian.
+            WraparoundInterval::new(west + 360.0, east)
+        } else if east >= 180.0 {
+            WraparoundInterval::new(west, east - 360.0)
+        } else {
+            x
+        };
+        BoundingBox::xyzm(x, y, *bbox.z(), *bbox.m()).contains(bounds)
     }
 
     fn evaluate_has_z(column_stats: &GeoStatistics) -> bool {
@@ -283,15 +312,7 @@ impl SpatialFilterFactory {
                 match (&args[0], &args[1]) {
                     (ArgRef::Col(column), ArgRef::Lit(literal))
                     | (ArgRef::Lit(literal), ArgRef::Col(column)) => {
-                        if !self.is_prunable_geospatial_literal(literal) {
-                            return Ok(Some(SpatialFilter::Unknown));
-                        }
-                        match self.literal_bounds(literal, None) {
-                            Ok(literal_bounds) => {
-                                Ok(Some(SpatialFilter::Covers(column.clone(), literal_bounds)))
-                            }
-                            Err(e) => Err(DataFusionError::External(Box::new(e))),
-                        }
+                        self.containment_filter(column.clone(), literal).map(Some)
                     }
                     // Not between a literal and a column
                     _ => Ok(Some(SpatialFilter::Unknown)),
@@ -318,15 +339,7 @@ impl SpatialFilterFactory {
                     }
                     (ArgRef::Lit(literal), ArgRef::Col(column)) => {
                         // literal within/covered_by column -> Covers filter
-                        if !self.is_prunable_geospatial_literal(literal) {
-                            return Ok(Some(SpatialFilter::Unknown));
-                        }
-                        match self.literal_bounds(literal, None) {
-                            Ok(literal_bounds) => {
-                                Ok(Some(SpatialFilter::Covers(column.clone(), literal_bounds)))
-                            }
-                            Err(e) => Err(DataFusionError::External(Box::new(e))),
-                        }
+                        self.containment_filter(column.clone(), literal).map(Some)
                     }
                     // Not between a literal and a column
                     _ => Ok(Some(SpatialFilter::Unknown)),
@@ -341,15 +354,7 @@ impl SpatialFilterFactory {
                     (ArgRef::Col(column), ArgRef::Lit(literal)) => {
                         // column contains/covers literal -> Covers filter
                         // (column's bbox must fully cover literal's bbox)
-                        if !self.is_prunable_geospatial_literal(literal) {
-                            return Ok(Some(SpatialFilter::Unknown));
-                        }
-                        match self.literal_bounds(literal, None) {
-                            Ok(literal_bounds) => {
-                                Ok(Some(SpatialFilter::Covers(column.clone(), literal_bounds)))
-                            }
-                            Err(e) => Err(DataFusionError::External(Box::new(e))),
-                        }
+                        self.containment_filter(column.clone(), literal).map(Some)
                     }
                     (ArgRef::Lit(literal), ArgRef::Col(column)) => {
                         // literal contains/covers column -> Intersects filter
@@ -450,6 +455,64 @@ impl SpatialFilterFactory {
         }
     }
 
+    // Planar edges stay within their endpoints' XY bounds. Spherical edges can
+    // reach a higher latitude or cross the antimeridian, and their bounds are
+    // padded for roundoff. Containment therefore needs the literal's edge type.
+    // DataFusion's logical and physical protobuf codecs preserve the WKB bytes
+    // but drop the literal's Arrow extension metadata, which carries that type.
+    // In that case we can still test for intersection with the vertex bounds.
+    fn containment_filter(&self, column: Column, literal: &Literal) -> Result<SpatialFilter> {
+        let field = literal.return_field(&Schema::empty())?;
+        if field.extension_type_name().is_none() {
+            return Ok(Self::untyped_containment_filter(column, literal.value()));
+        }
+
+        let Ok(
+            SedonaType::Wkb(edges, _)
+            | SedonaType::WkbLarge(edges, _)
+            | SedonaType::WkbView(edges, _),
+        ) = SedonaType::from_storage_field(&field)
+        else {
+            return Ok(SpatialFilter::Unknown);
+        };
+        let Some(bounder) = self.bounder_factory.bounder_for_edge_type(edges) else {
+            return Ok(SpatialFilter::Unknown);
+        };
+        let bounds = Self::bound_literal(literal, bounder, None)?;
+        Ok(SpatialFilter::Covers(column, bounds, edges))
+    }
+
+    fn untyped_containment_filter(column: Column, value: &ScalarValue) -> SpatialFilter {
+        let (ScalarValue::Binary(Some(bytes))
+        | ScalarValue::LargeBinary(Some(bytes))
+        | ScalarValue::BinaryView(Some(bytes))) = value
+        else {
+            return SpatialFilter::Unknown;
+        };
+        let Ok(vertices) = wkb_bounds_xy(bytes) else {
+            return SpatialFilter::Unknown;
+        };
+        if vertices.is_empty() {
+            return SpatialFilter::Unknown;
+        }
+
+        // A geometry covering a nonempty literal must cover its vertices under
+        // either edge model. Their XY box suffices for an intersection test.
+        let mut bounds = vertices.expand_by(GEOGRAPHY_MARGIN_DEGREES);
+        if vertices.y().lo() < -90.0 || vertices.y().hi() > 90.0 {
+            // Keep both the original coordinates and any normalized geography.
+            bounds.update_box(&BoundingBox::xy((-180, 180), (-90, 90)));
+        } else if bounds.y().lo() <= -90.0
+            || bounds.y().hi() >= 90.0
+            || bounds.x().lo() <= -180.0
+            || bounds.x().hi() >= 180.0
+        {
+            // A pole or a wrapped longitude can have a different X in the file.
+            bounds.update_box(&BoundingBox::xy((-180, 180), *vertices.y()));
+        }
+        SpatialFilter::Intersects(column, bounds)
+    }
+
     /// Compute bounding box for a literal geometry/geography value
     ///
     /// Optionally expand the bounds by a given distance (in meters for geography).
@@ -468,10 +531,18 @@ impl SpatialFilterFactory {
             }
         };
 
-        let Some(mut bounder) = self.bounder_factory.bounder_for_edge_type(edges) else {
+        let Some(bounder) = self.bounder_factory.bounder_for_edge_type(edges) else {
             return sedona_internal_err!("Can't resolve bounder for edge type {edges:?}");
         };
 
+        Self::bound_literal(literal, bounder, distance)
+    }
+
+    fn bound_literal(
+        literal: &Literal,
+        mut bounder: Box<dyn WkbBounder2D>,
+        distance: Option<f64>,
+    ) -> Result<BoundingBox> {
         let wkb_bytes = match literal.value() {
             ScalarValue::Binary(maybe_vec)
             | ScalarValue::LargeBinary(maybe_vec)
@@ -482,10 +553,8 @@ impl SpatialFilterFactory {
                     return Ok(BoundingBox::empty());
                 }
             }
-            _ => {
-                return sedona_internal_err!(
-                    "Unexpected scalar type in filter expression ({sedona_type:?})"
-                );
+            value => {
+                return sedona_internal_err!("Expected a WKB literal, got {}", value.data_type());
             }
         };
 
@@ -691,7 +760,9 @@ mod test {
         ScalarUDF, Signature, SimpleScalarUDF, Volatility, expr::ScalarFunction,
     };
     use rstest::rstest;
-    use sedona_geometry::{bounding_box::BoundingBox, interval::Interval};
+    use sedona_geometry::{
+        bounding_box::BoundingBox, bounds::WkbGeometryBounder, interval::Interval, types::Edges,
+    };
     use sedona_schema::datatypes::{WKB_GEOGRAPHY, WKB_GEOMETRY};
     use sedona_testing::create::create_scalar;
 
@@ -799,20 +870,229 @@ mod test {
 
         // Covers should return true when column bbox is fully contained in literal bounds
         assert!(
-            SpatialFilter::Covers(col0.clone(), bounds.clone())
+            SpatialFilter::Covers(col0.clone(), bounds.clone(), Edges::Planar)
                 .evaluate(&stats_no_info)
                 .unwrap()
         );
         assert!(
-            SpatialFilter::Covers(col0.clone(), bounds.clone())
+            SpatialFilter::Covers(col0.clone(), bounds.clone(), Edges::Planar)
                 .evaluate(&stats_covered)
                 .unwrap()
         );
         assert!(
-            !SpatialFilter::Covers(col0.clone(), bounds.clone())
+            !SpatialFilter::Covers(col0.clone(), bounds.clone(), Edges::Planar)
                 .evaluate(&stats_not_covered)
                 .unwrap()
         );
+
+        // A fixed margin in geometry units would hide this nearby miss.
+        let tiny_bounds = BoundingBox::xy((0.0, 1e-15), (0.0, 1e-15));
+        let tiny_stats = TableGeoStatistics::from(
+            GeoStatistics::unspecified()
+                .with_bbox(Some(BoundingBox::xy((3e-15, 3e-15), (3e-15, 3e-15)))),
+        );
+        assert!(
+            !SpatialFilter::Covers(col0, tiny_bounds, Edges::Planar)
+                .evaluate(&tiny_stats)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn predicate_covers_expands_statistics() {
+        let column = Column::new("col0", 0);
+        let literal_bounds =
+            BoundingBox::xy((3.0 - 3e-14, 3.0 + 3e-14), (3.0 - 3e-14, 3.0 + 3e-14));
+        let tight_stats = TableGeoStatistics::from(
+            GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy((3.0, 3.0), (3.0, 3.0)))),
+        );
+        let distant_stats = TableGeoStatistics::from(
+            GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy((4.0, 4.0), (4.0, 4.0)))),
+        );
+
+        assert!(
+            SpatialFilter::Covers(column.clone(), literal_bounds.clone(), Edges::Spherical)
+                .evaluate(&tight_stats)
+                .unwrap()
+        );
+        assert!(
+            !SpatialFilter::Covers(column.clone(), literal_bounds.clone(), Edges::Spherical)
+                .evaluate(&distant_stats)
+                .unwrap()
+        );
+        let wrapped_stats = TableGeoStatistics::from(
+            GeoStatistics::unspecified()
+                .with_bbox(Some(BoundingBox::xy((170.0, -170.0), (3.0, 3.0)))),
+        );
+        let antimeridian_bounds = BoundingBox::xy((179.0 - 3e-14, 179.0 + 3e-14), (3.0, 3.0));
+        assert!(
+            SpatialFilter::Covers(column.clone(), antimeridian_bounds, Edges::Spherical)
+                .evaluate(&wrapped_stats)
+                .unwrap()
+        );
+        assert!(
+            SpatialFilter::Covers(column, literal_bounds, Edges::Spherical)
+                .evaluate(&TableGeoStatistics::from(GeoStatistics::unspecified()))
+                .unwrap()
+        );
+    }
+
+    #[rstest]
+    #[case((90.0, 180.0), (90.0, (-180.0_f64).next_up()), true)]
+    #[case((-180.0, -90.0), (180.0_f64.next_down(), -90.0), true)]
+    #[case((90.0, 180.0), (90.0, -179.0), false)]
+    #[case((-180.0, -90.0), (179.0, -90.0), false)]
+    #[case((170.0, -170.0), (0.0, 0.0), false)]
+    #[case(((-180.0_f64).next_up(), 180.0), (-180.0, 180.0), true)]
+    fn geography_containment_pads_across_antimeridian(
+        #[case] stored_x: (f64, f64),
+        #[case] literal_x: (f64, f64),
+        #[case] expected: bool,
+    ) {
+        let stats = GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy(stored_x, (0, 1))));
+        let literal = BoundingBox::xy(literal_x, (0, 1));
+        assert_eq!(
+            SpatialFilter::evaluate_covers_bbox(&stats, &literal, Edges::Spherical),
+            expected
+        );
+    }
+
+    #[rstest]
+    fn geography_containment_accepts_narrow_pole_statistics(#[values(-90.0, 90.0)] pole: f64) {
+        let stats =
+            GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy((50, 50), (pole, pole))));
+        let literal = BoundingBox::xy((-180, 180), (pole, pole));
+        assert!(SpatialFilter::evaluate_covers_bbox(
+            &stats,
+            &literal,
+            Edges::Spherical
+        ));
+        assert!(!SpatialFilter::evaluate_covers_bbox(
+            &stats,
+            &literal,
+            Edges::Planar
+        ));
+
+        let opposite = BoundingBox::xy((-180, 180), (-pole, -pole));
+        assert!(!SpatialFilter::evaluate_covers_bbox(
+            &stats,
+            &opposite,
+            Edges::Spherical
+        ));
+    }
+
+    #[test]
+    fn geography_containment_predicates_use_covers() {
+        // A planar bounder is sufficient here to exercise geography type dispatch.
+        let factory = SpatialFilterFactory::default().with_bounder_factory(
+            WkbBounder2DFactory::default()
+                .with_bounder(Edges::Spherical, Arc::new(WkbGeometryBounder::default())),
+        );
+        let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new("geography", 0));
+        let field = WKB_GEOGRAPHY.to_storage_field("", true).unwrap();
+        let literal: Arc<dyn PhysicalExpr> = Arc::new(Literal::new_with_metadata(
+            create_scalar(Some("POINT (3 3)"), &WKB_GEOGRAPHY),
+            Some(field.metadata().into()),
+        ));
+
+        for (name, reversed) in [
+            ("st_equals", false),
+            ("st_equals", true),
+            ("st_contains", false),
+            ("st_covers", false),
+            ("st_within", true),
+            ("st_covered_by", true),
+            ("st_coveredby", true),
+        ] {
+            let args = if reversed {
+                vec![literal.clone(), column.clone()]
+            } else {
+                vec![column.clone(), literal.clone()]
+            };
+            let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+                name,
+                Arc::new(create_dummy_spatial_function(name, 2)),
+                args,
+                Arc::new(Field::new("", DataType::Boolean, true)),
+                Arc::new(ConfigOptions::default()),
+            ));
+            assert!(
+                matches!(
+                    factory.try_from_expr(&expr).unwrap(),
+                    SpatialFilter::Covers(_, _, Edges::Spherical)
+                ),
+                "{name} with reversed={reversed} should use containment pruning"
+            );
+        }
+    }
+
+    #[rstest]
+    #[case("st_equals", false)]
+    #[case("st_equals", true)]
+    #[case("st_contains", false)]
+    #[case("st_covers", false)]
+    #[case("st_within", true)]
+    #[case("st_covered_by", true)]
+    #[case("st_coveredby", true)]
+    fn containment_without_literal_metadata(#[case] name: &str, #[case] reversed: bool) {
+        let column = datafusion_expr::col("g");
+        let literal = Expr::Literal(
+            create_scalar(Some("LINESTRING (179 0, 180 0)"), &WKB_GEOGRAPHY),
+            None,
+        );
+        let args = if reversed {
+            vec![literal, column]
+        } else {
+            vec![column, literal]
+        };
+        let expr = Expr::ScalarFunction(ScalarFunction {
+            func: Arc::new(create_dummy_spatial_function(name, 2)),
+            args,
+        });
+        let factory = SpatialFilterFactory::default();
+        let filter = factory.try_from_logical_expr(&expr).unwrap();
+        assert!(matches!(filter, SpatialFilter::Intersects(_, _)));
+
+        // An overlapping group can survive even if it only contains one endpoint,
+        // expressed on the opposite side of the antimeridian.
+        let stats = |y| {
+            TableGeoStatistics::from(
+                GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy((-180, -180), (y, y)))),
+            )
+        };
+        assert!(filter.evaluate(&stats(0)).unwrap());
+        assert!(!filter.evaluate(&stats(40)).unwrap());
+    }
+
+    #[test]
+    fn untyped_literal_bounds_keep_equivalent_coordinates() {
+        use sedona_schema::datatypes::{WKB_LARGE_GEOMETRY, WKB_VIEW_GEOGRAPHY};
+
+        for (wkt, storage, x, y) in [
+            ("POINT (50 90)", WKB_VIEW_GEOGRAPHY, -40, 90),
+            ("POINT (350 20)", WKB_LARGE_GEOMETRY, -10, 20),
+            ("POINT (10 100)", WKB_GEOMETRY, 10, 100),
+        ] {
+            let value = create_scalar(Some(wkt), &storage);
+            let filter =
+                SpatialFilterFactory::untyped_containment_filter(Column::new("g", 0), &value);
+            assert!(matches!(filter, SpatialFilter::Intersects(_, _)));
+            let stats =
+                GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy((x, x), (y, y))));
+            assert!(filter.evaluate(&TableGeoStatistics::from(stats)).unwrap());
+        }
+
+        for value in [
+            ScalarValue::Null,
+            ScalarValue::Binary(None),
+            ScalarValue::Binary(Some(vec![])),
+            create_scalar(Some("POINT EMPTY"), &WKB_GEOMETRY),
+        ] {
+            assert!(matches!(
+                SpatialFilterFactory::untyped_containment_filter(Column::new("g", 0), &value),
+                SpatialFilter::Unknown
+            ));
+        }
     }
 
     #[test]
@@ -1056,7 +1336,7 @@ mod test {
         ));
         let predicate = factory.try_from_expr(&expr).unwrap();
         assert!(
-            matches!(predicate, SpatialFilter::Covers(_, _)),
+            matches!(predicate, SpatialFilter::Covers(_, _, Edges::Planar)),
             "Function {func_name} should produce Covers filter"
         );
 
@@ -1070,7 +1350,10 @@ mod test {
         ));
         let predicate_reversed = factory.try_from_expr(&expr_reversed).unwrap();
         assert!(
-            matches!(predicate_reversed, SpatialFilter::Covers(_, _)),
+            matches!(
+                predicate_reversed,
+                SpatialFilter::Covers(_, _, Edges::Planar)
+            ),
             "Function {func_name} with reversed args should produce Covers filter"
         );
     }
@@ -1112,7 +1395,7 @@ mod test {
         ));
         let predicate_reversed = factory.try_from_expr(&expr_reversed).unwrap();
         assert!(
-            matches!(predicate_reversed, SpatialFilter::Covers(_, _)),
+            matches!(predicate_reversed, SpatialFilter::Covers(_, _, _)),
             "Function {func_name} with reversed args should produce Covers filter"
         );
     }
@@ -1141,7 +1424,7 @@ mod test {
         ));
         let predicate = factory.try_from_expr(&expr).unwrap();
         assert!(
-            matches!(predicate, SpatialFilter::Covers(_, _)),
+            matches!(predicate, SpatialFilter::Covers(_, _, _)),
             "Function {func_name} should produce CoveredBy filter"
         );
 
@@ -1571,7 +1854,8 @@ mod test {
         );
 
         assert_eq!(
-            SpatialFilter::Covers(col_zero.clone(), bbox_02.clone()).filter_bbox("foofy"),
+            SpatialFilter::Covers(col_zero.clone(), bbox_02.clone(), Edges::Planar)
+                .filter_bbox("foofy"),
             bbox_02
         );
 

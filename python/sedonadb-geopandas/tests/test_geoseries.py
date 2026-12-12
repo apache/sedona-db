@@ -1459,7 +1459,7 @@ def test_envelope_of_a_flat_box_is_a_polygon():
     assert got == [None if g is None else g.wkt for g in gs.envelope]
 
 
-def test_geography_envelope_of_a_flat_box_is_a_planar_polygon():
+def test_geography_envelope_of_a_meridian_is_a_planar_polygon():
     gdf = sgpd.GeoDataFrame(
         sgpd.default_context().sql(
             "SELECT ST_GeogFromWKT('LINESTRING (10 0, 10 20)') AS g"
@@ -1469,8 +1469,10 @@ def test_geography_envelope_of_a_flat_box_is_a_planar_polygon():
     envelope = gdf.geometry.envelope
     assert not envelope._is_geography()
     (value,) = envelope.to_pandas().tolist()
-    assert value.geom_type == "Polygon" and value.area == 0
-    assert value.bounds == pytest.approx((10, 0, 10, 20))
+    # S2 rounds the bounds outward, giving the meridian a small positive width.
+    assert value.geom_type == "Polygon"
+    assert value.covers(shapely.LineString([(10, 0), (10, 20)]))
+    assert value.bounds == pytest.approx((10, 0, 10, 20), abs=1e-12)
 
 
 @pytest.mark.parametrize(

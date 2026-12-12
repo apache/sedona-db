@@ -28,7 +28,7 @@ use datafusion_common::{
     exec_err, plan_err,
 };
 use datafusion_expr::{ColumnarValue, Volatility};
-use geo_traits::{GeometryTrait, GeometryType};
+use geo_traits::{CoordTrait, GeometryTrait, GeometryType, PointTrait};
 use sedona_common::{option::SedonaOptions, sedona_internal_datafusion_err, sedona_internal_err};
 use sedona_expr::{
     item_crs::parse_item_crs_arg_type,
@@ -231,10 +231,8 @@ fn bounder_for_arg_type(
 /// the pole. Bounding the same bytes in the plane recovers what the input
 /// actually said, so the domain check sees the original value.
 ///
-/// Only the latitude check uses this. The centre still comes from the spherical
-/// bounds, which is the point of bounding a geography on the sphere. Longitude
-/// needs no such care: S2 normalizes it into [-180, 180], which is the same
-/// wrapping this function applies to a geometry.
+/// Non-points use these bounds to validate the input latitudes before hashing
+/// the center of their spherical bounds.
 ///
 /// Returns `None` for a planar argument, whose bounder does no clamping and can
 /// be range-checked directly.
@@ -609,10 +607,8 @@ fn append_point_geohash(
 
 /// Compute the geohash of a geometry
 ///
-/// Follows Apache Sedona's GeometryGeoHashEncoder.calculate(): the point that
-/// is hashed is the center of the geometry's bounding box. Unlike Sedona's Java
-/// implementation (where an empty geometry yields JTS' "null envelope" and thus
-/// an accidental hash of (-0.5, -0.5)), empty geometries return null here.
+/// Hashes a point's coordinates or the center of a non-point geometry's
+/// bounding box. Empty geometries return null.
 ///
 /// Out-of-range coordinates yield null rather than an error, matching Apache
 /// Sedona (GeometryGeoHashEncoder.calculate returns null) rather than PostGIS'
@@ -636,6 +632,22 @@ fn invoke_scalar(
     raw_bounder: &mut Option<Box<dyn WkbBounder2D>>,
     wrap: LongitudeWrap,
 ) -> Result<Option<String>> {
+    // A polar point's spherical bounds include every longitude. Hash its
+    // coordinates directly so the supplied longitude survives polar closure.
+    if let GeometryType::Point(point) = geom.as_type() {
+        let Some(coord) = point.coord() else {
+            return Ok(None);
+        };
+        let (lon, lat) = coord.x_y();
+        if !(-90.0..=90.0).contains(&lat) || !lon.is_finite() {
+            return Ok(None);
+        }
+        if wrap == LongitudeWrap::Disabled && !(-180.0..=180.0).contains(&lon) {
+            return Ok(None);
+        }
+        return Ok(Some(geohash_encode(wrap_longitude(lon), lat, precision)));
+    }
+
     bounder.clear();
     bounder
         .update_wkb_bytes(geom.buf())
