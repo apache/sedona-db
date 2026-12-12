@@ -20,27 +20,34 @@ use crate::evaluated_batch::evaluated_batch_stream::external::ExternalEvaluatedB
 use crate::evaluated_batch::evaluated_batch_stream::{
     EvaluatedBatchStream, SendableEvaluatedBatchStream,
 };
-use crate::index::BuildPartition;
-use crate::index::spatial_index::SpatialIndexRef;
+use crate::index::memory_plan::{leveling_increments, try_grow_reservation};
+use crate::index::spatial_index::{SpatialIndex, SpatialIndexRef};
 use crate::index::spatial_index_builder::SpatialJoinBuildMetrics;
+use crate::index::{BuildPartition, QueryResultMetrics};
 use crate::join_provider::SpatialJoinProvider;
 use crate::partitioning::stream_repartitioner::{SpilledPartition, SpilledPartitions};
+use crate::refine::execution_mode_without_build_preparation;
 use crate::utils::disposable_async_cell::DisposableAsyncCell;
 use crate::{partitioning::SpatialPartition, spatial_predicate::SpatialPredicate};
+use arrow::array::BooleanBufferBuilder;
+use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
+use async_trait::async_trait;
 use datafusion_common::{DataFusionError, Result, SharedResult};
 use datafusion_common_runtime::JoinSet;
 use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_expr::JoinType;
 use futures::{Stream, StreamExt};
 use parking_lot::Mutex;
-use sedona_common::{SpatialJoinOptions, sedona_internal_err};
-use std::ops::DerefMut;
+use sedona_common::{ExecutionMode, SpatialJoinOptions, sedona_internal_err};
+use sedona_expr::statistics::GeoStatistics;
+use std::ops::{DerefMut, Range};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::Receiver;
+use wkb::reader::Wkb;
 
 pub(crate) struct PartitionedIndexProvider {
     schema: SchemaRef,
@@ -60,7 +67,112 @@ pub(crate) struct PartitionedIndexProvider {
 
     /// The memory reserved in the build side collection phase. We'll hold them until
     /// we don't need to build spatial indexes.
-    _reservations: Vec<MemoryReservation>,
+    reservations: Vec<Arc<MemoryReservation>>,
+
+    /// Whether the index of each spatial partition whose refiner may prepare its build
+    /// geometries grows `reservations` by their memory until it is dropped: when the build
+    /// side is split into spatial partitions and the memory plan did not count it.
+    reserves_prepared_build_memory: bool,
+}
+
+/// The memory of the build geometries that the refiner of an index prepares, by which
+/// reservations of the build side have grown. Each shrinks by its part again when this is
+/// dropped.
+struct PreparedBuildMemory {
+    grown: Vec<(Arc<MemoryReservation>, usize)>,
+}
+
+impl Drop for PreparedBuildMemory {
+    fn drop(&mut self) {
+        for (reservation, size) in &self.grown {
+            reservation.shrink(*size);
+        }
+    }
+}
+
+/// An index whose refiner prepares build geometries, which holds their memory until it is
+/// dropped. The fields are dropped in order: the index, with the prepared build geometries,
+/// before their memory is released.
+struct IndexWithPreparedBuildMemory {
+    index: SpatialIndexRef,
+    _prepared_build_memory: PreparedBuildMemory,
+}
+
+#[async_trait]
+impl SpatialIndex for IndexWithPreparedBuildMemory {
+    fn schema(&self) -> SchemaRef {
+        self.index.schema()
+    }
+
+    fn num_indexed_batches(&self) -> usize {
+        self.index.num_indexed_batches()
+    }
+
+    fn get_indexed_batch(&self, batch_idx: usize) -> &RecordBatch {
+        self.index.get_indexed_batch(batch_idx)
+    }
+
+    fn query_knn(
+        &self,
+        probe_wkb: &Wkb,
+        k: u32,
+        use_spheroid: bool,
+        include_tie_breakers: bool,
+        build_batch_positions: &mut Vec<(i32, i32)>,
+        distances: Option<&mut Vec<f64>>,
+    ) -> Result<QueryResultMetrics> {
+        self.index.query_knn(
+            probe_wkb,
+            k,
+            use_spheroid,
+            include_tie_breakers,
+            build_batch_positions,
+            distances,
+        )
+    }
+
+    async fn query_batch(
+        &self,
+        evaluated_batch: &Arc<EvaluatedBatch>,
+        range: Range<usize>,
+        max_result_size: usize,
+        build_batch_positions: &mut Vec<(i32, i32)>,
+        probe_indices: &mut Vec<u32>,
+    ) -> Result<(QueryResultMetrics, usize)> {
+        self.index
+            .query_batch(
+                evaluated_batch,
+                range,
+                max_result_size,
+                build_batch_positions,
+                probe_indices,
+            )
+            .await
+    }
+
+    fn need_more_probe_stats(&self) -> bool {
+        self.index.need_more_probe_stats()
+    }
+
+    fn merge_probe_stats(&self, stats: GeoStatistics) {
+        self.index.merge_probe_stats(stats)
+    }
+
+    fn visited_build_side(&self) -> Option<&Mutex<Vec<BooleanBufferBuilder>>> {
+        self.index.visited_build_side()
+    }
+
+    fn report_probe_completed(&self) -> bool {
+        self.index.report_probe_completed()
+    }
+
+    fn get_refiner_mem_usage(&self) -> usize {
+        self.index.get_refiner_mem_usage()
+    }
+
+    fn get_actual_execution_mode(&self) -> ExecutionMode {
+        self.index.get_actual_execution_mode()
+    }
 }
 
 pub(crate) enum BuildSideData {
@@ -69,6 +181,11 @@ pub(crate) enum BuildSideData {
 }
 
 impl PartitionedIndexProvider {
+    /// Creates a provider of an index for each spatial partition of `partitioned_spill_files`.
+    ///
+    /// If `plan_counts_prepared_build_memory` is false, because the memory plan did not count
+    /// the build geometries that the refiners prepare, the index of each spatial partition
+    /// grows `reservations`, those of the build side, by their memory before it is built.
     #[allow(clippy::too_many_arguments)]
     pub fn new_multi_partition(
         schema: SchemaRef,
@@ -80,6 +197,7 @@ impl PartitionedIndexProvider {
         metrics: SpatialJoinBuildMetrics,
         join_provider: Arc<dyn SpatialJoinProvider>,
         reservations: Vec<MemoryReservation>,
+        plan_counts_prepared_build_memory: bool,
     ) -> Self {
         let num_partitions = partitioned_spill_files.num_regular_partitions();
         let index_cells = (0..num_partitions)
@@ -96,7 +214,8 @@ impl PartitionedIndexProvider {
             data: BuildSideData::MultiPartition(Mutex::new(partitioned_spill_files)),
             index_cells,
             join_provider,
-            _reservations: reservations,
+            reservations: reservations.into_iter().map(Arc::new).collect(),
+            reserves_prepared_build_memory: !plan_counts_prepared_build_memory,
         }
     }
 
@@ -113,7 +232,7 @@ impl PartitionedIndexProvider {
     ) -> Self {
         let reservations = build_partitions
             .iter_mut()
-            .map(|p| p.reservation.take())
+            .map(|p| Arc::new(p.reservation.take()))
             .collect();
         let index_cells = vec![DisposableAsyncCell::new()];
         Self {
@@ -126,7 +245,8 @@ impl PartitionedIndexProvider {
             data: BuildSideData::SinglePartition(Mutex::new(Some(build_partitions))),
             index_cells,
             join_provider,
-            _reservations: reservations,
+            reservations,
+            reserves_prepared_build_memory: false,
         }
     }
 
@@ -244,7 +364,7 @@ impl PartitionedIndexProvider {
                     }
                 };
                 Some(
-                    self.build_index_for_spilled_partition(spilled_partition)
+                    self.build_index_for_spilled_partition(partition_id, spilled_partition)
                         .await,
                 )
             }
@@ -303,19 +423,24 @@ impl PartitionedIndexProvider {
 
     async fn build_index_for_spilled_partition(
         &self,
+        partition_id: u32,
         spilled_partition: SpilledPartition,
     ) -> Result<SpatialIndexRef> {
+        let (spill_files, geo_statistics, _) = spilled_partition.into_inner();
+        // Released when the index is dropped, or if it is not built, as when building it fails
+        // or is cancelled
+        let (options, prepared_build_memory) =
+            self.reserve_prepared_build_memory(partition_id, &geo_statistics);
         let mut builder = self.join_provider.try_new_spatial_index_builder(
             Arc::clone(&self.schema),
             self.spatial_predicate.clone(),
-            self.options.clone(),
+            options,
             self.join_type,
             self.probe_threads_count,
             self.metrics.clone(),
         )?;
 
         // Spawn tasks to load indexed batches from spilled files concurrently
-        let (spill_files, geo_statistics, _) = spilled_partition.into_inner();
         let mut join_set: JoinSet<Result<(), DataFusionError>> = JoinSet::new();
         let (tx, rx) = mpsc::channel(spill_files.len() * 2 + 1);
         for spill_file in spill_files {
@@ -353,7 +478,98 @@ impl PartitionedIndexProvider {
                 return Err(DataFusionError::External(Box::new(e)));
             }
         }
-        builder.finish()
+        let index = builder.finish()?;
+
+        Ok(match prepared_build_memory {
+            Some(prepared_build_memory) => Arc::new(IndexWithPreparedBuildMemory {
+                index,
+                _prepared_build_memory: prepared_build_memory,
+            }),
+            None => index,
+        })
+    }
+
+    /// Returns the options for building the index of spatial partition `partition_id`, whose
+    /// build geometries have the statistics `build_stats`, and the memory reserved for the
+    /// build geometries that its refiner prepares.
+    ///
+    /// The refiner of the index chooses from these statistics whether to prepare the build
+    /// geometries. If the memory plan did not count their memory and the refiner may prepare
+    /// them, the reservations of the build side grow by the memory that the refiner estimates
+    /// for them. If they cannot, the refiner evaluates in the mode it selects when it does not
+    /// prepare build geometries.
+    fn reserve_prepared_build_memory(
+        &self,
+        partition_id: u32,
+        build_stats: &GeoStatistics,
+    ) -> (SpatialJoinOptions, Option<PreparedBuildMemory>) {
+        let options = self.options.clone();
+        if !self.reserves_prepared_build_memory
+            || !self.join_provider.may_prepare_build_geometries(
+                build_stats,
+                &self.spatial_predicate,
+                &options,
+            )
+        {
+            return (options, None);
+        }
+        let (_, prepared_build_mem) = self
+            .join_provider
+            .estimate_index_and_prepared_build_memory_usage(
+                build_stats,
+                &self.spatial_predicate,
+                &options,
+            );
+        if prepared_build_mem == 0 {
+            return (options, None);
+        }
+
+        // Spread the memory over the reservations of the build side, raising those that hold
+        // the least to a common level: a pool that limits each consumer that can spill to its
+        // share then fits it whenever the shares of the build side do. The reservations hold
+        // the memory grown, so that such a pool counts it while the index is loaded. If one of
+        // them cannot grow, those grown before it shrink again when `grown` is dropped.
+        let sizes: Vec<usize> = self
+            .reservations
+            .iter()
+            .map(|reservation| reservation.size())
+            .collect();
+        let grown = leveling_increments(&sizes, prepared_build_mem)
+            .ok_or_else(|| {
+                DataFusionError::ResourcesExhausted(
+                    "The build side holds no memory reservation".to_string(),
+                )
+            })
+            .and_then(|increments| {
+                let mut grown = PreparedBuildMemory { grown: Vec::new() };
+                for (reservation, increment) in self.reservations.iter().zip(increments) {
+                    if increment > 0 {
+                        try_grow_reservation(reservation, increment)?;
+                        grown.grown.push((Arc::clone(reservation), increment));
+                    }
+                }
+                Ok(grown)
+            });
+        match grown {
+            Ok(prepared_build_memory) => (options, Some(prepared_build_memory)),
+            Err(e) => {
+                let execution_mode =
+                    execution_mode_without_build_preparation(&self.spatial_predicate);
+                log::debug!(
+                    "Failed to reserve {} bytes for the prepared build geometries of spatial \
+                    partition {}, which are evaluated in {:?} instead. reason: {:?}",
+                    prepared_build_mem,
+                    partition_id,
+                    execution_mode,
+                    e,
+                );
+                let options = SpatialJoinOptions {
+                    execution_mode,
+                    ..options
+                };
+                (options, None)
+            }
+        }
     }
 }
 
@@ -422,18 +638,24 @@ mod tests {
     use datafusion::config::SpillCompression;
     use datafusion_common::Result;
     use datafusion_execution::{
-        memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool},
+        memory_pool::{
+            FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryPool, TrackConsumersPool,
+        },
         runtime_env::RuntimeEnv,
     };
     use datafusion_expr::JoinType;
     use datafusion_physical_expr::expressions::Column;
     use datafusion_physical_plan::metrics::{ExecutionPlanMetricsSet, SpillMetrics};
+
+    use rstest::rstest;
+    use sedona_common::{ExecutionMode, SpatialLibrary};
     use sedona_expr::statistics::GeoStatistics;
     use sedona_functions::st_analyze_agg::AnalyzeAccumulator;
     use sedona_geometry::bounds::WkbGeometryBounder;
-    use sedona_geometry::wkb_factory::wkb_point;
+    use sedona_geometry::wkb_factory::{wkb_point, wkb_polygon};
     use sedona_schema::datatypes::WKB_GEOMETRY;
     use std::iter::zip;
+    use std::num::NonZeroUsize;
 
     use crate::evaluated_batch::spill::EvaluatedBatchSpillWriter;
     use crate::partitioning::stream_repartitioner::{SpilledPartition, SpilledPartitions};
@@ -512,6 +734,7 @@ mod tests {
             geo_statistics,
             bbox_samples: BoundingBoxSamples::empty(),
             estimated_spatial_index_memory_usage: estimated_usage,
+            estimated_prepared_build_memory_usage: 0,
             reservation: new_reservation(memory_pool),
             metrics: CollectBuildSideMetrics::new(0, &ExecutionPlanMetricsSet::new()),
         })
@@ -630,6 +853,7 @@ mod tests {
             SpatialJoinBuildMetrics::new(0, &metrics),
             Arc::new(DefaultSpatialJoinProvider),
             vec![new_reservation(Arc::clone(&memory_pool))],
+            true,
         ));
 
         let (idx_one, idx_two) = tokio::join!(
@@ -647,6 +871,411 @@ mod tests {
             .expect("second partition exists")?;
         assert_eq!(second_partition.num_indexed_batches(), 1);
         assert_eq!(provider.num_loaded_indexes(), 2);
+        Ok(())
+    }
+
+    /// WKB of a polygon around (`x` 0) whose ring has `points` points, the last closing it.
+    fn polygon_wkb(x: f64, points: usize) -> Vec<u8> {
+        let vertices = points - 1;
+        let ring: Vec<(f64, f64)> = (0..points)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * (i % vertices) as f64 / vertices as f64;
+                (x + angle.cos(), angle.sin())
+            })
+            .collect();
+        wkb_polygon(ring.into_iter()).unwrap()
+    }
+
+    /// A batch of 20 polygons whose rings have `points` points.
+    fn polygon_batch(points: usize) -> Result<EvaluatedBatch> {
+        let ids: Vec<i32> = (0..20).collect();
+        let wkbs = (0..20)
+            .map(|i| Some(polygon_wkb(3.0 * i as f64, points)))
+            .collect();
+        sample_batch(&ids, wkbs)
+    }
+
+    fn relation_predicate(relation_type: SpatialRelationType) -> SpatialPredicate {
+        SpatialPredicate::Relation(RelationPredicate::new(
+            Arc::new(Column::new("geom", 0)),
+            Arc::new(Column::new("geom", 0)),
+            relation_type,
+        ))
+    }
+
+    /// The name of the memory consumer of the `k`th reservation of the build side.
+    fn build_side_consumer(k: usize) -> String {
+        format!("SpatialJoinCollectBuildSide[{k}]")
+    }
+
+    /// A provider of the indexes of `num_partitions` spatial partitions of 20 polygons each,
+    /// whose rings have `points` points, and the memory that the refiner estimates for the
+    /// polygons of one spatial partition once prepared.
+    ///
+    /// With `build_side`, the build side holds a reservation from its pool of each size it
+    /// lists, and the memory plan did not count the prepared build geometries; without, the
+    /// plan counted them.
+    fn polygon_provider_with(
+        library: SpatialLibrary,
+        predicate: &SpatialPredicate,
+        points: usize,
+        num_partitions: usize,
+        build_side: Option<(&Arc<dyn MemoryPool>, &[usize])>,
+    ) -> Result<(PartitionedIndexProvider, usize)> {
+        let mut reservations = Vec::new();
+        if let Some((pool, sizes)) = build_side {
+            for (k, size) in sizes.iter().enumerate() {
+                let reservation = MemoryConsumer::new(build_side_consumer(k))
+                    .with_can_spill(true)
+                    .register(pool);
+                reservation.try_grow(*size)?;
+                reservations.push(reservation);
+            }
+        }
+        let options = SpatialJoinOptions {
+            spatial_library: library,
+            ..Default::default()
+        };
+        let (_, prepared_build_mem) = DefaultSpatialJoinProvider
+            .estimate_index_and_prepared_build_memory_usage(
+                &geo_stats_from_batches(&[polygon_batch(points)?])?,
+                predicate,
+                &options,
+            );
+        let partitions = (0..num_partitions)
+            .map(|_| Ok(vec![polygon_batch(points)?]))
+            .collect::<Result<Vec<_>>>()?;
+        let spilled_partitions =
+            make_spilled_partitions(Arc::new(RuntimeEnv::default()), partitions)?;
+        let metrics = ExecutionPlanMetricsSet::new();
+        let provider = PartitionedIndexProvider::new_multi_partition(
+            sample_schema(),
+            predicate.clone(),
+            options,
+            JoinType::Inner,
+            1,
+            spilled_partitions,
+            SpatialJoinBuildMetrics::new(0, &metrics),
+            Arc::new(DefaultSpatialJoinProvider),
+            reservations,
+            build_side.is_none(),
+        );
+        Ok((provider, prepared_build_mem))
+    }
+
+    /// [`polygon_provider_with`] of one spatial partition, whose build side holds an empty
+    /// reservation from `pool`, if given.
+    fn polygon_provider(
+        library: SpatialLibrary,
+        predicate: &SpatialPredicate,
+        points: usize,
+        pool: Option<&Arc<dyn MemoryPool>>,
+    ) -> Result<(PartitionedIndexProvider, usize)> {
+        const EMPTY: &[usize] = &[0];
+        polygon_provider_with(
+            library,
+            predicate,
+            points,
+            1,
+            pool.map(|pool| (pool, EMPTY)),
+        )
+    }
+
+    // When the memory plan did not count the build geometries that the refiner of a spatial
+    // partition prepares, as for polygons of 71 points, which tg and GEOS prepare for
+    // `Contains` and may prepare for `Intersects`, the spatial partition reserves the memory
+    // estimated for them before its index is built. The index holds it until it is dropped,
+    // once disposed and released by all its users.
+    #[rstest]
+    #[tokio::test]
+    async fn multi_partition_reserves_prepared_build_memory_until_the_index_is_dropped(
+        #[values(SpatialLibrary::Tg, SpatialLibrary::Geos)] library: SpatialLibrary,
+        #[values(SpatialRelationType::Contains, SpatialRelationType::Intersects)]
+        relation_type: SpatialRelationType,
+    ) -> Result<()> {
+        let predicate = relation_predicate(relation_type);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100 << 20));
+        let (provider, prepared_build_mem) =
+            polygon_provider(library, &predicate, 71, Some(&pool))?;
+        assert!(prepared_build_mem > 0);
+
+        let index = provider
+            .build_or_wait_for_index(0)
+            .await
+            .expect("partition exists")?;
+        assert_eq!(pool.reserved(), prepared_build_mem);
+        if relation_type == SpatialRelationType::Contains {
+            assert_eq!(
+                index.get_actual_execution_mode(),
+                ExecutionMode::PrepareBuild
+            );
+        } else {
+            // The mode of `Intersects` depends on the probe side
+            assert!(index.need_more_probe_stats());
+        }
+
+        provider.dispose_index(0);
+        assert_eq!(pool.reserved(), prepared_build_mem);
+        drop(index);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    // A spatial partition whose prepared build geometries do not fit in the memory pool builds
+    // an index whose refiner does not prepare them: tg and GEOS evaluate `Intersects` with
+    // prepared probe geometries instead, and `Contains` without prepared geometries. With two
+    // reservations, the first grows by half of their memory before the second fails to, and
+    // shrinks again.
+    #[rstest]
+    #[tokio::test]
+    async fn multi_partition_does_not_prepare_build_geometries_whose_memory_it_cannot_reserve(
+        #[values(SpatialLibrary::Tg, SpatialLibrary::Geos)] library: SpatialLibrary,
+        #[values(SpatialRelationType::Contains, SpatialRelationType::Intersects)]
+        relation_type: SpatialRelationType,
+        #[values(1, 2)] num_reservations: usize,
+    ) -> Result<()> {
+        let predicate = relation_predicate(relation_type);
+        let (_, prepared_build_mem) = polygon_provider(library, &predicate, 71, None)?;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(prepared_build_mem - 1));
+        let (provider, _) = polygon_provider_with(
+            library,
+            &predicate,
+            71,
+            1,
+            Some((&pool, &vec![0; num_reservations])),
+        )?;
+
+        let index = provider
+            .build_or_wait_for_index(0)
+            .await
+            .expect("partition exists")?;
+        assert_eq!(pool.reserved(), 0);
+        assert!(!index.need_more_probe_stats());
+        assert_eq!(
+            index.get_actual_execution_mode(),
+            execution_mode_without_build_preparation(&predicate)
+        );
+        Ok(())
+    }
+
+    // When the memory plan counted the build geometries that the refiners prepare, the refiner
+    // of a spatial partition prepares them without another reservation.
+    #[rstest]
+    #[tokio::test]
+    async fn multi_partition_prepares_build_geometries_that_the_memory_plan_counted(
+        #[values(SpatialLibrary::Tg, SpatialLibrary::Geos)] library: SpatialLibrary,
+    ) -> Result<()> {
+        let predicate = relation_predicate(SpatialRelationType::Contains);
+        let (provider, _) = polygon_provider(library, &predicate, 71, None)?;
+
+        let index = provider
+            .build_or_wait_for_index(0)
+            .await
+            .expect("partition exists")?;
+        assert_eq!(
+            index.get_actual_execution_mode(),
+            ExecutionMode::PrepareBuild
+        );
+        Ok(())
+    }
+
+    // A spatial partition whose refiner does not prepare build geometries, as for polygons of 6
+    // points, reserves no memory for them.
+    #[rstest]
+    #[tokio::test]
+    async fn multi_partition_reserves_no_memory_for_build_geometries_that_are_not_prepared(
+        #[values(SpatialLibrary::Tg, SpatialLibrary::Geos)] library: SpatialLibrary,
+        #[values(SpatialRelationType::Contains, SpatialRelationType::Intersects)]
+        relation_type: SpatialRelationType,
+    ) -> Result<()> {
+        let predicate = relation_predicate(relation_type);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100 << 20));
+        let (provider, _) = polygon_provider(library, &predicate, 6, Some(&pool))?;
+
+        let index = provider
+            .build_or_wait_for_index(0)
+            .await
+            .expect("partition exists")?;
+        assert_eq!(pool.reserved(), 0);
+        assert_eq!(
+            index.get_actual_execution_mode(),
+            execution_mode_without_build_preparation(&predicate)
+        );
+        Ok(())
+    }
+
+    // The memory of the prepared build geometries of a spatial partition is charged to the
+    // build side, whose reservations the join holds until all spatial partitions are joined,
+    // and not taken from the memory that the pool keeps for other consumers. It is spread over
+    // the reservations of the build side, raising those that hold the least to a common level,
+    // so that a pool that limits each consumer that can spill to its share fits it whenever
+    // the shares of the build side do. Sizes are in quarters of the prepared build memory.
+    #[rstest]
+    // Four empty reservations, whose shares are each half of it, take a quarter each.
+    #[case(8, &[0, 0, 0, 0], &[1, 1, 1, 1])]
+    // The empty reservation rises to the size of the other.
+    #[case(12, &[4, 0], &[4, 4])]
+    // The two that hold the least rise to a common level below the size of the third.
+    #[case(12, &[4, 2, 0], &[4, 3, 3])]
+    #[tokio::test]
+    async fn multi_partition_spreads_prepared_build_memory_over_the_build_side_reservations(
+        #[case] pool_quarters: usize,
+        #[case] initial_quarters: &[usize],
+        #[case] final_quarters: &[usize],
+    ) -> Result<()> {
+        let predicate = relation_predicate(SpatialRelationType::Contains);
+        let (_, prepared_build_mem) = polygon_provider(SpatialLibrary::Geos, &predicate, 71, None)?;
+        let quarters = |count: usize| count * prepared_build_mem / 4;
+        let tracking = Arc::new(TrackConsumersPool::new(
+            FairSpillPool::new(quarters(pool_quarters)),
+            NonZeroUsize::new(5).unwrap(),
+        ));
+        let pool: Arc<dyn MemoryPool> = Arc::clone(&tracking) as _;
+        let initial: Vec<usize> = initial_quarters.iter().map(|q| quarters(*q)).collect();
+        let (provider, _) = polygon_provider_with(
+            SpatialLibrary::Geos,
+            &predicate,
+            71,
+            1,
+            Some((&pool, &initial)),
+        )?;
+        let reserved = || -> Vec<usize> {
+            let metrics = tracking.metrics();
+            (0..initial.len())
+                .map(|k| {
+                    let consumer = metrics
+                        .iter()
+                        .find(|consumer| consumer.name == build_side_consumer(k))
+                        .expect("the consumer is registered");
+                    assert!(consumer.can_spill);
+                    consumer.reserved
+                })
+                .collect()
+        };
+
+        let index = provider
+            .build_or_wait_for_index(0)
+            .await
+            .expect("partition exists")?;
+        assert_eq!(
+            index.get_actual_execution_mode(),
+            ExecutionMode::PrepareBuild
+        );
+        let grown = reserved();
+        assert_eq!(
+            grown.iter().sum::<usize>(),
+            initial.iter().sum::<usize>() + prepared_build_mem
+        );
+        for (size, q) in zip(&grown, final_quarters) {
+            assert!(
+                size.abs_diff(q * prepared_build_mem / 4) <= 1,
+                "{grown:?} is not {final_quarters:?} quarters of {prepared_build_mem}"
+            );
+        }
+
+        provider.dispose_index(0);
+        drop(index);
+        assert_eq!(reserved(), initial);
+        Ok(())
+    }
+
+    // A pool that limits each consumer that can spill to its share checks the memory that the
+    // reservation of the build side holds, here as much as the prepared build geometries: it
+    // grows by theirs only if both fit in its share, here the whole pool.
+    #[rstest]
+    #[case(3, false)]
+    #[case(4, true)]
+    #[tokio::test]
+    async fn multi_partition_reserves_prepared_build_memory_within_the_share_of_the_build_side(
+        #[case] pool_size_in_halves: usize,
+        #[case] reserves: bool,
+    ) -> Result<()> {
+        let predicate = relation_predicate(SpatialRelationType::Contains);
+        let (_, prepared_build_mem) = polygon_provider(SpatialLibrary::Geos, &predicate, 71, None)?;
+        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(
+            prepared_build_mem * pool_size_in_halves / 2,
+        ));
+        let (provider, _) = polygon_provider_with(
+            SpatialLibrary::Geos,
+            &predicate,
+            71,
+            1,
+            Some((&pool, &[prepared_build_mem])),
+        )?;
+
+        let index = provider
+            .build_or_wait_for_index(0)
+            .await
+            .expect("partition exists")?;
+        if reserves {
+            assert_eq!(pool.reserved(), 2 * prepared_build_mem);
+            assert_eq!(
+                index.get_actual_execution_mode(),
+                ExecutionMode::PrepareBuild
+            );
+        } else {
+            assert_eq!(pool.reserved(), prepared_build_mem);
+            assert_eq!(
+                index.get_actual_execution_mode(),
+                ExecutionMode::PrepareNone
+            );
+        }
+        Ok(())
+    }
+
+    // The reservation of the build side holds the memory of the prepared build geometries of
+    // every loaded index, so that a pool that limits each consumer that can spill to its share
+    // counts all of them. Here the pool fits those of one spatial partition and not two: the
+    // second spatial partition does not prepare its own while the index of the first is loaded.
+    #[tokio::test]
+    async fn multi_partition_counts_the_prepared_build_memory_of_every_loaded_index() -> Result<()>
+    {
+        let predicate = relation_predicate(SpatialRelationType::Contains);
+        let (_, prepared_build_mem) = polygon_provider(SpatialLibrary::Geos, &predicate, 71, None)?;
+        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(prepared_build_mem * 3 / 2));
+        let (provider, _) =
+            polygon_provider_with(SpatialLibrary::Geos, &predicate, 71, 2, Some((&pool, &[0])))?;
+
+        let first = provider
+            .build_or_wait_for_index(0)
+            .await
+            .expect("first partition exists")?;
+        assert_eq!(
+            first.get_actual_execution_mode(),
+            ExecutionMode::PrepareBuild
+        );
+        let second = provider
+            .build_or_wait_for_index(1)
+            .await
+            .expect("second partition exists")?;
+        assert_eq!(
+            second.get_actual_execution_mode(),
+            ExecutionMode::PrepareNone
+        );
+        assert_eq!(pool.reserved(), prepared_build_mem);
+
+        drop(first);
+        provider.dispose_index(0);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    // The memory reserved for the prepared build geometries of a spatial partition is released
+    // if the index is not built, as when the build is cancelled.
+    #[tokio::test]
+    async fn multi_partition_releases_prepared_build_memory_when_the_build_is_cancelled()
+    -> Result<()> {
+        let predicate = relation_predicate(SpatialRelationType::Contains);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100 << 20));
+        let (provider, prepared_build_mem) =
+            polygon_provider(SpatialLibrary::Geos, &predicate, 71, Some(&pool))?;
+
+        // Poll the build once: it reserves the memory, then waits for the spill files to be read
+        let mut build = Box::pin(provider.build_or_wait_for_index(0));
+        assert!(futures::poll!(&mut build).is_pending());
+        assert_eq!(pool.reserved(), prepared_build_mem);
+        drop(build);
+        assert_eq!(pool.reserved(), 0);
         Ok(())
     }
 }

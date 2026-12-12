@@ -88,6 +88,18 @@ pub trait IndexQueryResultRefiner: Send + Sync {
     /// * `usize` - Estimated maximum memory usage in bytes
     fn estimate_max_memory_usage(&self, build_stats: &GeoStatistics) -> usize;
 
+    /// Whether this refiner may prepare build geometries, given the build statistics it was
+    /// created with and the probe statistics merged so far. The memory that
+    /// [`Self::estimate_max_memory_usage`] estimates for them is needed only when this returns
+    /// true, which it does by default.
+    ///
+    /// The build side collector asks a refiner that the factory creates from the statistics of
+    /// all build partitions with `num_build_geoms` set to 0, so the answer must not depend on
+    /// `num_build_geoms`.
+    fn may_prepare_build_geometries(&self) -> bool {
+        true
+    }
+
     /// Get the current memory usage of the refiner in bytes.
     ///
     /// Used for updating memory usage metrics. Implementations should account for
@@ -140,8 +152,10 @@ pub trait IndexQueryResultRefinerFactory: Send + Sync + std::fmt::Debug {
 }
 
 mod exec_mode_selector;
+pub(crate) use exec_mode_selector::execution_mode_without_build_preparation;
 pub mod geo;
 pub mod geos;
+mod prepared_size;
 pub mod tg;
 
 #[derive(Debug)]
@@ -195,22 +209,80 @@ pub(crate) mod test_util {
     use super::*;
     use crate::index::IndexQueryResult;
 
+    const MEAN_POINTS: [i64; 10] = [1, 10, 31, 32, 33, 49, 50, 51, 71, 1_000];
+
+    /// Statistics of 100 geometries of `mean_points` points on average.
+    fn stats_of_mean_points(mean_points: i64) -> GeoStatistics {
+        GeoStatistics::empty()
+            .with_total_geometries(100)
+            .with_total_points(100 * mean_points)
+    }
+
+    /// Whether `selector` selects `PrepareBuild`, with or without probe statistics, for build
+    /// geometries with the statistics `build_stats` and probe geometries of 1 to 1,000 points
+    /// on average.
+    fn selects_prepare_build_for(
+        selector: &dyn SelectOptimalMode,
+        build_stats: &GeoStatistics,
+    ) -> bool {
+        selector.select_without_probe_stats(build_stats) == Some(ExecutionMode::PrepareBuild)
+            || MEAN_POINTS.iter().any(|&probe| {
+                selector.select(build_stats, &stats_of_mean_points(probe))
+                    == ExecutionMode::PrepareBuild
+            })
+    }
+
     /// Whether `selector` selects `PrepareBuild`, with or without probe statistics, for build
     /// and probe geometries of 1 to 1,000 points on average.
     pub(crate) fn selects_prepare_build(selector: &dyn SelectOptimalMode) -> bool {
-        let stats = |mean_points: i64| {
-            GeoStatistics::empty()
-                .with_total_geometries(100)
-                .with_total_points(100 * mean_points)
-        };
-        let means = [1, 10, 31, 32, 33, 49, 50, 51, 71, 1_000];
-        means.iter().any(|&build| {
-            let build_stats = stats(build);
-            selector.select_without_probe_stats(&build_stats) == Some(ExecutionMode::PrepareBuild)
-                || means.iter().any(|&probe| {
-                    selector.select(&build_stats, &stats(probe)) == ExecutionMode::PrepareBuild
-                })
-        })
+        MEAN_POINTS
+            .iter()
+            .any(|&build| selects_prepare_build_for(selector, &stats_of_mean_points(build)))
+    }
+
+    /// Asserts that every mode other than `PrepareBuild` that `selector` selects for `predicate`,
+    /// with or without probe statistics, for build geometries of 0 to 1,000 points on average
+    /// and probe geometries of 1 to 1,000, is `execution_mode_without_build_preparation`, if
+    /// `selector` may select `PrepareBuild`.
+    pub(crate) fn assert_mode_without_build_preparation_matches_selection(
+        selector: &dyn SelectOptimalMode,
+        predicate: &SpatialPredicate,
+    ) {
+        if !selector.may_select_prepare_build() {
+            return;
+        }
+        let expected = execution_mode_without_build_preparation(predicate);
+        for build in std::iter::once(0).chain(MEAN_POINTS) {
+            let build_stats = stats_of_mean_points(build);
+            let without_probe_stats = selector.select_without_probe_stats(&build_stats);
+            let with_probe_stats = MEAN_POINTS
+                .iter()
+                .map(|&probe| selector.select(&build_stats, &stats_of_mean_points(probe)));
+            for mode in without_probe_stats.into_iter().chain(with_probe_stats) {
+                if mode != ExecutionMode::PrepareBuild {
+                    assert_eq!(
+                        mode, expected,
+                        "build geometries of {build} points on average"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Asserts that `selector.may_select_prepare_build_for` holds for build geometries of 0 to
+    /// 1,000 points on average exactly when `selector` selects `PrepareBuild` for them, with
+    /// or without probe statistics, and probe geometries of 1 to 1,000 points on average.
+    pub(crate) fn assert_may_select_prepare_build_for_matches_selection(
+        selector: &dyn SelectOptimalMode,
+    ) {
+        for build in std::iter::once(0).chain(MEAN_POINTS) {
+            let build_stats = stats_of_mean_points(build);
+            assert_eq!(
+                selector.may_select_prepare_build_for(&build_stats),
+                selects_prepare_build_for(selector, &build_stats),
+                "build geometries of {build} points on average"
+            );
+        }
     }
 
     /// WKB of 50 squares of side 2 on a grid around (0 0)–(5 5).
