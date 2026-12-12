@@ -652,12 +652,13 @@ mod tests {
     use sedona_expr::statistics::GeoStatistics;
     use sedona_functions::st_analyze_agg::AnalyzeAccumulator;
     use sedona_geometry::bounds::WkbGeometryBounder;
-    use sedona_geometry::wkb_factory::{wkb_point, wkb_polygon};
+    use sedona_geometry::wkb_factory::wkb_point;
     use sedona_schema::datatypes::WKB_GEOMETRY;
     use std::iter::zip;
     use std::num::NonZeroUsize;
 
     use crate::evaluated_batch::spill::EvaluatedBatchSpillWriter;
+    use crate::index::test_util::{build_side_consumer, build_side_reservations, polygon_wkb};
     use crate::partitioning::stream_repartitioner::{SpilledPartition, SpilledPartitions};
     use crate::spatial_predicate::{RelationPredicate, SpatialRelationType};
 
@@ -874,18 +875,6 @@ mod tests {
         Ok(())
     }
 
-    /// WKB of a polygon around (`x` 0) whose ring has `points` points, the last closing it.
-    fn polygon_wkb(x: f64, points: usize) -> Vec<u8> {
-        let vertices = points - 1;
-        let ring: Vec<(f64, f64)> = (0..points)
-            .map(|i| {
-                let angle = std::f64::consts::TAU * (i % vertices) as f64 / vertices as f64;
-                (x + angle.cos(), angle.sin())
-            })
-            .collect();
-        wkb_polygon(ring.into_iter()).unwrap()
-    }
-
     /// A batch of 20 polygons whose rings have `points` points.
     fn polygon_batch(points: usize) -> Result<EvaluatedBatch> {
         let ids: Vec<i32> = (0..20).collect();
@@ -903,35 +892,13 @@ mod tests {
         ))
     }
 
-    /// The name of the memory consumer of the `k`th reservation of the build side.
-    fn build_side_consumer(k: usize) -> String {
-        format!("SpatialJoinCollectBuildSide[{k}]")
-    }
-
-    /// A provider of the indexes of `num_partitions` spatial partitions of 20 polygons each,
-    /// whose rings have `points` points, and the memory that the refiner estimates for the
-    /// polygons of one spatial partition once prepared.
-    ///
-    /// With `build_side`, the build side holds a reservation from its pool of each size it
-    /// lists, and the memory plan did not count the prepared build geometries; without, the
-    /// plan counted them.
-    fn polygon_provider_with(
+    /// The memory that the refiner of `library` estimates for the 20 polygons of a spatial
+    /// partition of [`polygon_provider_with`] once prepared.
+    fn prepared_build_memory(
         library: SpatialLibrary,
         predicate: &SpatialPredicate,
         points: usize,
-        num_partitions: usize,
-        build_side: Option<(&Arc<dyn MemoryPool>, &[usize])>,
-    ) -> Result<(PartitionedIndexProvider, usize)> {
-        let mut reservations = Vec::new();
-        if let Some((pool, sizes)) = build_side {
-            for (k, size) in sizes.iter().enumerate() {
-                let reservation = MemoryConsumer::new(build_side_consumer(k))
-                    .with_can_spill(true)
-                    .register(pool);
-                reservation.try_grow(*size)?;
-                reservations.push(reservation);
-            }
-        }
+    ) -> Result<usize> {
         let options = SpatialJoinOptions {
             spatial_library: library,
             ..Default::default()
@@ -942,13 +909,36 @@ mod tests {
                 predicate,
                 &options,
             );
+        Ok(prepared_build_mem)
+    }
+
+    /// A provider of the indexes of `num_partitions` spatial partitions of 20 polygons each,
+    /// whose rings have `points` points.
+    ///
+    /// With `build_side`, the build side holds a reservation from its pool of each size it
+    /// lists, and the memory plan did not count the prepared build geometries; without, the
+    /// plan counted them.
+    fn polygon_provider_with(
+        library: SpatialLibrary,
+        predicate: &SpatialPredicate,
+        points: usize,
+        num_partitions: usize,
+        build_side: Option<(&Arc<dyn MemoryPool>, &[usize])>,
+    ) -> Result<PartitionedIndexProvider> {
+        let reservations = build_side
+            .map(|(pool, sizes)| build_side_reservations(pool, sizes))
+            .unwrap_or_default();
+        let options = SpatialJoinOptions {
+            spatial_library: library,
+            ..Default::default()
+        };
         let partitions = (0..num_partitions)
             .map(|_| Ok(vec![polygon_batch(points)?]))
             .collect::<Result<Vec<_>>>()?;
         let spilled_partitions =
             make_spilled_partitions(Arc::new(RuntimeEnv::default()), partitions)?;
         let metrics = ExecutionPlanMetricsSet::new();
-        let provider = PartitionedIndexProvider::new_multi_partition(
+        Ok(PartitionedIndexProvider::new_multi_partition(
             sample_schema(),
             predicate.clone(),
             options,
@@ -959,8 +949,7 @@ mod tests {
             Arc::new(DefaultSpatialJoinProvider),
             reservations,
             build_side.is_none(),
-        );
-        Ok((provider, prepared_build_mem))
+        ))
     }
 
     /// [`polygon_provider_with`] of one spatial partition, whose build side holds an empty
@@ -970,7 +959,7 @@ mod tests {
         predicate: &SpatialPredicate,
         points: usize,
         pool: Option<&Arc<dyn MemoryPool>>,
-    ) -> Result<(PartitionedIndexProvider, usize)> {
+    ) -> Result<PartitionedIndexProvider> {
         const EMPTY: &[usize] = &[0];
         polygon_provider_with(
             library,
@@ -995,8 +984,8 @@ mod tests {
     ) -> Result<()> {
         let predicate = relation_predicate(relation_type);
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100 << 20));
-        let (provider, prepared_build_mem) =
-            polygon_provider(library, &predicate, 71, Some(&pool))?;
+        let provider = polygon_provider(library, &predicate, 71, Some(&pool))?;
+        let prepared_build_mem = prepared_build_memory(library, &predicate, 71)?;
         assert!(prepared_build_mem > 0);
 
         let index = provider
@@ -1035,9 +1024,9 @@ mod tests {
         #[values(1, 2)] num_reservations: usize,
     ) -> Result<()> {
         let predicate = relation_predicate(relation_type);
-        let (_, prepared_build_mem) = polygon_provider(library, &predicate, 71, None)?;
+        let prepared_build_mem = prepared_build_memory(library, &predicate, 71)?;
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(prepared_build_mem - 1));
-        let (provider, _) = polygon_provider_with(
+        let provider = polygon_provider_with(
             library,
             &predicate,
             71,
@@ -1066,7 +1055,7 @@ mod tests {
         #[values(SpatialLibrary::Tg, SpatialLibrary::Geos)] library: SpatialLibrary,
     ) -> Result<()> {
         let predicate = relation_predicate(SpatialRelationType::Contains);
-        let (provider, _) = polygon_provider(library, &predicate, 71, None)?;
+        let provider = polygon_provider(library, &predicate, 71, None)?;
 
         let index = provider
             .build_or_wait_for_index(0)
@@ -1090,7 +1079,7 @@ mod tests {
     ) -> Result<()> {
         let predicate = relation_predicate(relation_type);
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100 << 20));
-        let (provider, _) = polygon_provider(library, &predicate, 6, Some(&pool))?;
+        let provider = polygon_provider(library, &predicate, 6, Some(&pool))?;
 
         let index = provider
             .build_or_wait_for_index(0)
@@ -1124,7 +1113,7 @@ mod tests {
         #[case] final_quarters: &[usize],
     ) -> Result<()> {
         let predicate = relation_predicate(SpatialRelationType::Contains);
-        let (_, prepared_build_mem) = polygon_provider(SpatialLibrary::Geos, &predicate, 71, None)?;
+        let prepared_build_mem = prepared_build_memory(SpatialLibrary::Geos, &predicate, 71)?;
         let quarters = |count: usize| count * prepared_build_mem / 4;
         let tracking = Arc::new(TrackConsumersPool::new(
             FairSpillPool::new(quarters(pool_quarters)),
@@ -1132,7 +1121,7 @@ mod tests {
         ));
         let pool: Arc<dyn MemoryPool> = Arc::clone(&tracking) as _;
         let initial: Vec<usize> = initial_quarters.iter().map(|q| quarters(*q)).collect();
-        let (provider, _) = polygon_provider_with(
+        let provider = polygon_provider_with(
             SpatialLibrary::Geos,
             &predicate,
             71,
@@ -1191,11 +1180,11 @@ mod tests {
         #[case] reserves: bool,
     ) -> Result<()> {
         let predicate = relation_predicate(SpatialRelationType::Contains);
-        let (_, prepared_build_mem) = polygon_provider(SpatialLibrary::Geos, &predicate, 71, None)?;
+        let prepared_build_mem = prepared_build_memory(SpatialLibrary::Geos, &predicate, 71)?;
         let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(
             prepared_build_mem * pool_size_in_halves / 2,
         ));
-        let (provider, _) = polygon_provider_with(
+        let provider = polygon_provider_with(
             SpatialLibrary::Geos,
             &predicate,
             71,
@@ -1231,9 +1220,9 @@ mod tests {
     async fn multi_partition_counts_the_prepared_build_memory_of_every_loaded_index() -> Result<()>
     {
         let predicate = relation_predicate(SpatialRelationType::Contains);
-        let (_, prepared_build_mem) = polygon_provider(SpatialLibrary::Geos, &predicate, 71, None)?;
+        let prepared_build_mem = prepared_build_memory(SpatialLibrary::Geos, &predicate, 71)?;
         let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(prepared_build_mem * 3 / 2));
-        let (provider, _) =
+        let provider =
             polygon_provider_with(SpatialLibrary::Geos, &predicate, 71, 2, Some((&pool, &[0])))?;
 
         let first = provider
@@ -1267,8 +1256,8 @@ mod tests {
     -> Result<()> {
         let predicate = relation_predicate(SpatialRelationType::Contains);
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100 << 20));
-        let (provider, prepared_build_mem) =
-            polygon_provider(SpatialLibrary::Geos, &predicate, 71, Some(&pool))?;
+        let provider = polygon_provider(SpatialLibrary::Geos, &predicate, 71, Some(&pool))?;
+        let prepared_build_mem = prepared_build_memory(SpatialLibrary::Geos, &predicate, 71)?;
 
         // Poll the build once: it reserves the memory, then waits for the spill files to be read
         let mut build = Box::pin(provider.build_or_wait_for_index(0));

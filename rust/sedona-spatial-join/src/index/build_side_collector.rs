@@ -623,6 +623,7 @@ impl BuildSideBatchesCollector {
 mod tests {
     use super::*;
     use crate::index::memory_plan::{PartitionMemorySummary, compute_memory_plan};
+    use crate::index::test_util::{build_side_reservations, polygon_wkb};
     use crate::join_provider::DefaultSpatialJoinProvider;
     use crate::{
         operand_evaluator::EvaluatedGeometryArray,
@@ -700,18 +701,6 @@ mod tests {
         }
     }
 
-    /// WKB of a polygon around (`x` 0) whose ring has `points` points, the last closing it.
-    fn polygon_wkb(x: f64, points: usize) -> Vec<u8> {
-        let vertices = points - 1;
-        let ring: Vec<String> = (0..points)
-            .map(|i| {
-                let angle = std::f64::consts::TAU * (i % vertices) as f64 / vertices as f64;
-                format!("{} {}", x + angle.cos(), angle.sin())
-            })
-            .collect();
-        make_wkb(&format!("POLYGON (({}))", ring.join(", ")))
-    }
-
     /// A batch of 20 polygons whose rings have `points` points.
     fn polygon_batch(points: usize) -> Result<EvaluatedBatch> {
         let ids: Vec<i32> = (0..20).collect();
@@ -749,17 +738,12 @@ mod tests {
     ) -> Result<Vec<BuildPartition>> {
         let metrics_set = ExecutionPlanMetricsSet::new();
         let mut streams = Vec::new();
-        let mut reservations = Vec::new();
         let mut metrics_vec = Vec::new();
         for (k, &(count, points)) in partitions.iter().enumerate() {
             streams.push(polygon_stream(count, points)?);
-            reservations.push(
-                MemoryConsumer::new(format!("build-side-test[{k}]"))
-                    .with_can_spill(true)
-                    .register(pool),
-            );
             metrics_vec.push(CollectBuildSideMetrics::new(k, &metrics_set));
         }
+        let reservations = build_side_reservations(pool, &vec![0; partitions.len()]);
         collector
             .collect_all(streams, reservations, metrics_vec, concurrent, 7)
             .await
@@ -1167,28 +1151,24 @@ mod tests {
         Ok(())
     }
 
-    /// Build partitions without batches whose reservations from `pool` hold `sizes`. Every
-    /// consumer registers before any grows, so a fair pool gives each its final share.
+    /// Build partitions without batches whose reservations from `pool` hold `sizes`, as
+    /// [`build_side_reservations`] makes them.
     fn partitions_reserving(pool: &Arc<dyn MemoryPool>, sizes: &[usize]) -> Vec<BuildPartition> {
         let metrics_set = ExecutionPlanMetricsSet::new();
-        let partitions: Vec<BuildPartition> = (0..sizes.len())
-            .map(|k| BuildPartition {
+        build_side_reservations(pool, sizes)
+            .into_iter()
+            .enumerate()
+            .map(|(k, reservation)| BuildPartition {
                 num_rows: 0,
                 build_side_batch_stream: build_stream(Vec::new()),
                 geo_statistics: GeoStatistics::empty(),
                 bbox_samples: BoundingBoxSamples::empty(),
                 estimated_spatial_index_memory_usage: 0,
                 estimated_prepared_build_memory_usage: 0,
-                reservation: MemoryConsumer::new(format!("build-side-test[{k}]"))
-                    .with_can_spill(true)
-                    .register(pool),
+                reservation,
                 metrics: CollectBuildSideMetrics::new(k, &metrics_set),
             })
-            .collect();
-        for (partition, size) in partitions.iter().zip(sizes) {
-            partition.reservation.try_grow(*size).unwrap();
-        }
-        partitions
+            .collect()
     }
 
     // When the shares of the build side hold the prepared build geometries but not their
