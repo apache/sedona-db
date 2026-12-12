@@ -25,7 +25,9 @@ use std::{
 
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_schema::{ffi::FFI_ArrowSchema, Schema, SchemaRef};
-use datafusion_common::{exec_err, tree_node::TreeNodeRecursion, Result, Statistics};
+use datafusion_common::{
+    config::ConfigOptions, exec_err, tree_node::TreeNodeRecursion, Result, Statistics,
+};
 use datafusion_execution::TaskContext;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_plan::{
@@ -35,7 +37,9 @@ use datafusion_physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     SendableRecordBatchStream, StatisticsArgs,
 };
-use sedona_common::{sedona_internal_datafusion_err, sedona_internal_err};
+use sedona_common::{
+    sedona_internal_datafusion_err, sedona_internal_err, FfiOptions, SedonaOptions,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::export_sendable_record_batch_stream::drive_stream_to_handler;
@@ -52,6 +56,14 @@ use crate::streaming::{
 use crate::utils::{
     cstr_from_ptr_or_empty, get_plan_property, get_plan_string_property, PropertyValue, ERRNO_OK,
 };
+
+pub(crate) fn use_async_execution(config: &ConfigOptions) -> bool {
+    config
+        .extensions
+        .get::<SedonaOptions>()
+        .map(|options| options.ffi.use_async)
+        .unwrap_or_else(|| FfiOptions::default().use_async)
+}
 
 /// Wrapper around an [ExecutionPlan] that can be exported across FFI.
 ///
@@ -625,7 +637,7 @@ impl ExecutionPlan for ImportedSedonaCExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let args = ExecuteArgs { partition };
         let args_bytes = serde_json::to_vec(&args).map_err(|e| {
@@ -647,7 +659,9 @@ impl ExecutionPlan for ImportedSedonaCExec {
             Box::new(move || c()) as CancelChecker
         });
 
-        if self.use_async {
+        // Catalogs and R can import plans without a session. Honor the executing
+        // session as well as any explicit sync override on the plan.
+        if self.use_async && use_async_execution(context.session_config().options()) {
             if let Some(execute_async) = self.inner.execute_async {
                 let (stream, handler) =
                     ImportedAsyncDeviceStream::new_with_schema(2, self.schema.clone());
@@ -785,7 +799,6 @@ mod tests {
     use arrow_schema::{DataType, Field};
     use datafusion::physical_optimizer::{limit_pushdown::LimitPushdown, PhysicalOptimizerRule};
     use datafusion_common::assert_batches_eq;
-    use datafusion_common::config::ConfigOptions;
     use datafusion_physical_plan::{
         limit::GlobalLimitExec,
         metrics::{ExecutionPlanMetricsSet, MetricBuilder},

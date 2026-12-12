@@ -42,9 +42,7 @@ use datafusion_physical_plan::{
     execution_plan::InvariantLevel, operator_statistics::StatisticsRegistry, ExecutionPlan,
 };
 use datafusion_session::PhysicalOptimizerContext;
-use sedona_common::{
-    sedona_internal_datafusion_err, sedona_internal_err, FfiOptions, SedonaOptions,
-};
+use sedona_common::{sedona_internal_datafusion_err, sedona_internal_err};
 use serde::{Deserialize, Serialize};
 
 use crate::expr::{ExportedExprView, ImportedExprView, PlaceholderRegistry};
@@ -58,7 +56,7 @@ use crate::utils::{
     cstr_from_ptr_or_empty, get_table_provider_string_property, PropertyValue, ERRNO_OK,
 };
 use crate::{
-    execution_plan::{ExportedExecutionPlan, ImportedSedonaCExec},
+    execution_plan::{use_async_execution, ExportedExecutionPlan, ImportedSedonaCExec},
     utils::parse_ffi_array_to_bytes,
 };
 
@@ -490,13 +488,7 @@ unsafe extern "C" fn c_table_provider_insert(
 
         // The input is borrowed for this callback. Clone its FFI handle before
         // retaining it in the returned mutation plan.
-        let use_async = provider
-            .session
-            .config_options()
-            .extensions
-            .get::<SedonaOptions>()
-            .map(|options| options.ffi.use_async)
-            .unwrap_or_else(|| FfiOptions::default().use_async);
+        let use_async = use_async_execution(provider.session.config_options());
         let input = Arc::new(
             ImportedSedonaCExec::try_clone_from(&*input_ptr)?.with_async_execution(use_async),
         ) as Arc<dyn ExecutionPlan>;
@@ -899,7 +891,9 @@ impl TableProvider for ImportedTableProvider {
         let input = optimize_physical_plan(input, state)?;
         let ffi_input: SedonaCExecutionPlan =
             ExportedExecutionPlan::new(input, state.task_ctx(), self.runtime.clone())
-                .with_async_execution(self.use_async_execution)
+                .with_async_execution(
+                    self.use_async_execution && use_async_execution(state.config_options()),
+                )
                 .into();
         // The C callback blocks until the producer finishes planning. Keep it off
         // Tokio workers so tasks spawned by the producer can make progress.

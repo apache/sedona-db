@@ -28,6 +28,7 @@ use arrow_schema::{DataType, Field, Schema};
 use datafusion::datasource::MemTable;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::Result;
+use sedona_common::SedonaOptions;
 use sedona_extension::extension::{
     SedonaCError, SedonaCExecutionPlan, SedonaCExecutionPlanArgs, SedonaCTableProvider,
 };
@@ -246,7 +247,17 @@ unsafe extern "C" fn counting_provider_scan(
     err: *mut SedonaCError,
 ) -> c_int {
     let state = &*((*self_).private_data as *const CountingInsertTableProvider);
-    (state.inner.scan.unwrap())(&state.inner, args, out, err)
+    let mut inner = SedonaCExecutionPlan::default();
+    let code = (state.inner.scan.unwrap())(&state.inner, args, &mut inner, err);
+    if code == 0 {
+        let plan = OwnedCountingExec {
+            inner,
+            sync_calls: state.sync_calls.clone(),
+            async_calls: state.async_calls.clone(),
+        };
+        std::ptr::write(out, plan.into_ffi());
+    }
+    code
 }
 
 unsafe extern "C" fn counting_provider_insert(
@@ -302,6 +313,45 @@ fn runtime() -> Arc<RuntimeHandle> {
             .build()
             .unwrap(),
     ))
+}
+
+#[test]
+fn imported_table_honors_session_mode_for_scan_and_insert() -> Result<()> {
+    let runtime = runtime();
+    runtime.block_on(async {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let table = Arc::new(MemTable::try_new(schema, vec![vec![]])?);
+        let exported = ExportedTableProvider::new(
+            table,
+            Arc::new(SessionContext::new().state()),
+            runtime.clone(),
+        );
+        let (provider, sync_calls, async_calls) = wrap_insert_input_counter(exported.into());
+        // R and foreign catalogs import providers without an explicit mode.
+        let imported = ImportedTableProvider::try_new(provider, runtime.clone())?;
+        let config = SessionConfig::new().with_option_extension(SedonaOptions::default());
+        let consumer = SessionContext::new_with_config(config);
+        consumer.register_table("target", Arc::new(imported))?;
+
+        for use_async in [false, true] {
+            consumer
+                .sql(&format!("SET sedona.ffi.use_async TO {use_async}"))
+                .await?
+                .collect()
+                .await?;
+            for query in ["SELECT id FROM target", "INSERT INTO target SELECT 1"] {
+                consumer.sql(query).await?.collect().await?;
+                let sync = sync_calls.swap(0, Ordering::SeqCst);
+                let asynchronous = async_calls.swap(0, Ordering::SeqCst);
+                assert_eq!(
+                    (sync > 0, asynchronous > 0),
+                    (!use_async, use_async),
+                    "{query}"
+                );
+            }
+        }
+        Ok(())
+    })
 }
 
 fn check_insert(select: &str, expected: &[i64], use_async: Option<bool>) -> Result<()> {
