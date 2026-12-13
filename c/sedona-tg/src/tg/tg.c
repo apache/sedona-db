@@ -14300,6 +14300,15 @@ static bool wkb_type_match(const struct tg_geom *child, enum tg_geom_type type,
     return child->head.type == type && child_has_z == z && child_has_m == m;
 }
 
+// An empty member of a multi geometry or collection is left out. It adds nothing
+// to any predicate, a multipoint has no way to store an empty point (it would
+// become POINT (0 0)), and an empty line or polygon would be stored as NULL.
+static bool wkb_skip_empty_child(const struct tg_geom *child,
+    enum tg_geom_type type)
+{
+    return child->head.type == type && tg_geom_is_empty(child);
+}
+
 static size_t parse_wkb_multipoint(const uint8_t *wkb, size_t len, size_t i,
     bool swap, bool z, bool m, int depth, enum tg_index ix,
     struct tg_geom **gout)
@@ -14320,6 +14329,11 @@ static size_t parse_wkb_multipoint(const uint8_t *wkb, size_t len, size_t i,
             gerr = point;
             point = NULL;
             goto fail;
+        }
+        if (wkb_skip_empty_child(point, TG_POINT)) {
+            tg_geom_free(point);
+            point = NULL;
+            continue;
         }
         if (!wkb_type_match(point, TG_POINT, z, m)) {
             gerr = make_parse_error(wkb_invalid_child_type());
@@ -14399,6 +14413,11 @@ static size_t parse_wkb_multilinestring(const uint8_t *wkb, size_t len,
             gerr = child;
             child = NULL;
             goto fail;
+        }
+        if (wkb_skip_empty_child(child, TG_LINESTRING)) {
+            tg_geom_free(child);
+            child = NULL;
+            continue;
         }
         if (!wkb_type_match(child, TG_LINESTRING, z, m)) {
             gerr = make_parse_error(wkb_invalid_child_type());
@@ -14481,6 +14500,11 @@ static size_t parse_wkb_multipolygon(const uint8_t *wkb, size_t len,
             child = NULL;
             goto fail;
         }
+        if (wkb_skip_empty_child(child, TG_POLYGON)) {
+            tg_geom_free(child);
+            child = NULL;
+            continue;
+        }
         if (!wkb_type_match(child, TG_POLYGON, z, m)) {
             gerr = make_parse_error(wkb_invalid_child_type());
             goto fail;
@@ -14558,6 +14582,10 @@ static size_t parse_wkb_geometrycollection(const uint8_t *wkb, size_t len,
         if (!child || i == PARSE_FAIL || tg_geom_error(child)) {
             gerr = child;
             goto fail;
+        }
+        if (tg_geom_is_empty(child)) {
+            tg_geom_free(child);
+            continue;
         }
         if (!gvec_append(&geoms, child)) {
             tg_geom_free(child);
