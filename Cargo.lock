@@ -3550,9 +3550,9 @@ dependencies = [
 
 [[package]]
 name = "i_overlay"
-version = "9.2.0"
+version = "9.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e19f30f6631721dcdfdd424da135bde0ffb0f6aca1036947eff2137527f5e926"
+checksum = "a30d80d539888b17422f35c3a7d9ab85d535975860c91cca17d01d24616bc363"
 dependencies = [
  "i_float",
  "i_key_sort",
