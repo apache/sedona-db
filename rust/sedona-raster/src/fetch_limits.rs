@@ -74,7 +74,8 @@ use object_store::{
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 pub use sedona_common::option::{
-    DEFAULT_RASTER_FETCH_BUFFER_BYTES, DEFAULT_RASTER_FETCH_CONCURRENCY,
+    DEFAULT_RASTER_DECODER_FETCH_BUFFER_BYTES, DEFAULT_RASTER_FETCH_BUFFER_BYTES,
+    DEFAULT_RASTER_FETCH_CONCURRENCY,
 };
 
 /// The session's limits on reading chunks. See the [module docs](self).
@@ -83,6 +84,8 @@ pub use sedona_common::option::{
 pub struct FetchLimits {
     requests: Arc<Resizable>,
     bytes: Arc<Resizable>,
+    /// The budget [`FetchLimits::for_decoders`] reserves from.
+    decoder_bytes: Arc<Resizable>,
     stores: Arc<Mutex<Vec<WrappedStore>>>,
 }
 
@@ -110,8 +113,35 @@ impl FetchLimits {
         Self {
             requests: Arc::new(Resizable::new(fetch_concurrency)),
             bytes: Arc::new(Resizable::new(buffer_bytes)),
+            decoder_bytes: Arc::new(Resizable::new(DEFAULT_RASTER_DECODER_FETCH_BUFFER_BYTES)),
             stores: Arc::default(),
         }
+    }
+
+    /// The limits for reads a codec makes while decoding a band: the same
+    /// request slots, but bytes reserved from a budget of their own. The
+    /// band being decoded holds part of the main budget until its decode
+    /// ends, so a decode waiting on that budget for more could wait on
+    /// itself, and on every other partition doing the same.
+    pub fn for_decoders(&self) -> Self {
+        Self {
+            requests: Arc::clone(&self.requests),
+            bytes: Arc::clone(&self.decoder_bytes),
+            decoder_bytes: Arc::clone(&self.decoder_bytes),
+            stores: Arc::clone(&self.stores),
+        }
+    }
+
+    /// The most bytes fetched by codecs while decoding and not yet decoded
+    /// at once (see [`FetchLimits::for_decoders`]).
+    pub fn decoder_buffer_bytes(&self) -> usize {
+        self.decoder_bytes.limit()
+    }
+
+    /// Change the most bytes fetched by codecs while decoding and not yet
+    /// decoded at once.
+    pub fn set_decoder_buffer_bytes(&self, limit: usize) {
+        self.decoder_bytes.resize(limit);
     }
 
     /// Whether `self` and `other` are the same limits.
@@ -583,6 +613,27 @@ mod tests {
             .expect("the waiter re-clamps to the new budget")
             .unwrap();
         assert_eq!(got, 40);
+    }
+
+    #[tokio::test]
+    async fn decoders_reserve_from_their_own_budget_and_share_request_slots() {
+        let limits = FetchLimits::new(2, 100);
+        limits.set_decoder_buffer_bytes(10);
+        let decoders = limits.for_decoders();
+        // The main budget is full, yet a decoder's read still gets bytes.
+        let _band = limits.reserve_bytes(100).await;
+        let read = decoders.try_reserve_bytes(10).expect("a budget of its own");
+        assert!(decoders.try_reserve_bytes(1).is_none());
+        assert_eq!(limits.reserved_bytes(), 100);
+        assert_eq!(decoders.reserved_bytes(), 10);
+        drop(read);
+        assert_eq!(decoders.reserved_bytes(), 0);
+        // A resize through the session's limits reaches the decoders'.
+        limits.set_decoder_buffer_bytes(20);
+        assert_eq!(decoders.buffer_bytes(), 20);
+        // Request slots are the session's.
+        decoders.set_fetch_concurrency(5);
+        assert_eq!(limits.fetch_concurrency(), 5);
     }
 
     #[test]

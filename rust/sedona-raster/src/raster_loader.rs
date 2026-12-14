@@ -418,6 +418,7 @@ impl RasterLoaderConfig {
             resources.set_gdal_open_concurrency(options.raster.gdal_open_concurrency);
             resources.set_fetch_concurrency(options.raster.fetch_concurrency);
             resources.set_fetch_buffer_bytes(options.raster.fetch_buffer_bytes);
+            resources.set_decoder_fetch_buffer_bytes(options.raster.decoder_fetch_buffer_bytes);
             resources.set_cache_max_bytes(options.raster.cache_max_bytes);
             options.runtime = options.runtime.with_raster_resources(Arc::new(resources));
         }
@@ -491,6 +492,10 @@ impl RasterResources for SessionRasterResources {
 
     fn set_fetch_buffer_bytes(&self, max_bytes: usize) {
         self.fetch_limits.set_buffer_bytes(max_bytes);
+    }
+
+    fn set_decoder_fetch_buffer_bytes(&self, max_bytes: usize) {
+        self.fetch_limits.set_decoder_buffer_bytes(max_bytes);
     }
 
     fn set_gdal_open_concurrency(&self, limit: usize) {
@@ -1015,6 +1020,9 @@ mod tests {
         config
             .set("sedona.raster.fetch_buffer_bytes", "100")
             .unwrap();
+        config
+            .set("sedona.raster.decoder_fetch_buffer_bytes", "50")
+            .unwrap();
         let loader_config =
             RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
                 .with_cache(Arc::clone(&cache))
@@ -1024,6 +1032,8 @@ mod tests {
 
         assert_eq!(limits.fetch_concurrency(), 3);
         assert_eq!(limits.buffer_bytes(), 100);
+        assert_eq!(limits.decoder_buffer_bytes(), 50);
+        assert_eq!(limits.for_decoders().buffer_bytes(), 50);
         assert_eq!(budget.limit(), 2);
         assert_eq!(cache.max_bytes(), 0);
         assert_eq!(cache.stats().entries, 0);

@@ -53,6 +53,18 @@ pub fn gdal_codecs(band: i64) -> String {
     Codec::new(GDAL_CODEC, configuration).to_list_json()
 }
 
+/// Codec name for a band that is a whole Zarr v3 array: `chunk.uri` is
+/// the array's `zarr.json`, and decoding it reads the array's chunks under
+/// the band's view. A band holding one Zarr chunk carries the chunk's byte
+/// range and the array's own codecs instead.
+pub const ZARR_CODEC: &str = "sedona.zarr";
+
+/// The `codecs` JSON of a band that is a whole Zarr v3 array. The one
+/// spelling every producer writes, so equal bands get equal cache keys.
+pub fn zarr_codecs() -> String {
+    Codec::new(ZARR_CODEC, Map::new()).to_list_json()
+}
+
 /// Prefix of a [`BandChunk::checksum`] that holds the object's etag.
 pub const ETAG_CHECKSUM_PREFIX: &str = "ETAG:";
 
@@ -496,6 +508,14 @@ mod tests {
         assert_eq!(
             gdal_codecs(2),
             r#"[{"configuration":{"band":2},"name":"sedona.gdal"}]"#
+        );
+    }
+
+    #[test]
+    fn zarr_codecs_is_the_one_spelling() {
+        assert_eq!(
+            zarr_codecs(),
+            r#"[{"configuration":{},"name":"sedona.zarr"}]"#
         );
     }
 

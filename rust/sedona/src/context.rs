@@ -445,11 +445,13 @@ impl SedonaContext {
         // options from the snapshot taken when it was planned, and none of
         // them resizes anything, so a query planned before a `SET` cannot
         // undo it.
-        RasterLoaderConfig::from_handle(Arc::clone(&out.raster_loader_registry))
-            .with_cache(Arc::clone(&out.raster_chunk_cache))
-            .with_io_budget(out.raster_io_budget.clone())
-            .with_object_stores(object_stores)
-            .install(extensions);
+        let loader_config =
+            RasterLoaderConfig::from_handle(Arc::clone(&out.raster_loader_registry))
+                .with_cache(Arc::clone(&out.raster_chunk_cache))
+                .with_io_budget(out.raster_io_budget.clone())
+                .with_object_stores(Arc::clone(&object_stores));
+        let fetch_limits = loader_config.fetch_limits();
+        loader_config.install(extensions);
         drop(state);
 
         // Register the RS_EnsureLoaded UDF. It pulls the registry out of
@@ -473,6 +475,11 @@ impl SedonaContext {
             sedona_raster_gdal::GdalLoader::new().with_budget(out.raster_io_budget.clone()),
         ));
         out.register_chunk_codec(Arc::new(sedona_raster_gdal::GdalCodec::new()));
+        // `sedona.zarr` reads its array's chunks while decoding, through the
+        // session's stores and request slots but its own byte budget.
+        out.register_chunk_codec(Arc::new(sedona_raster_zarr::ZarrCodec::new(
+            sedona_raster::chunk_codec::ChunkIo::new(object_stores, fetch_limits.for_decoders()),
+        )));
 
         // Register table functions
         out.ctx.register_udtf(
