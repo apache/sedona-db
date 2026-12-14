@@ -78,6 +78,11 @@ fn array_of<'a>(req: &ChunkLoadRequest<'a>) -> Result<(&'a str, String), ArrowEr
         .config_str("array")
         .map_err(|e| invalid(e.to_string()))?
         .ok_or_else(|| invalid(format!("'{ZARR_CODEC}' needs an `array` configuration")))?;
+    if let Some(key) = codec.configuration.keys().find(|key| *key != "array") {
+        return Err(invalid(format!(
+            "'{ZARR_CODEC}' reads a whole array and takes only `array`, got `{key}`"
+        )));
+    }
     let chunk = req.chunk;
     let store = match chunk.uri {
         Some(uri) if chunk.offset.is_none() && chunk.size.is_none() && chunk.inline.is_none() => {
@@ -308,6 +313,12 @@ mod tests {
                 r#"[{"name":"sedona.zarr","configuration":{"array":1}}]"#.to_string(),
                 store,
                 "array",
+            ),
+            (
+                r#"[{"name":"sedona.zarr","configuration":{"array":"a","chunk":[0,0]}}]"#
+                    .to_string(),
+                store,
+                "takes only `array`",
             ),
             (r#"["zstd"]"#.to_string(), store, "is not 'sedona.zarr'"),
             (

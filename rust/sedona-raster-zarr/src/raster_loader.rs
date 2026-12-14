@@ -602,13 +602,17 @@ impl HandleCache {
     /// The `ObjectStore` client for `store_uri`, built on first use.
     fn store(&self, store_uri: &str) -> Result<Arc<dyn ObjectStore>, ArrowError> {
         let key = store_client_key(store_uri)?;
-        if let Some(store) = lock(&self.stores).get(&key) {
+        // Built under the lock: every load resolves its stores before the
+        // per-array open gate, so concurrent cold loads would each build one.
+        let mut stores = lock(&self.stores);
+        if let Some(store) = stores.get(&key) {
             self.store_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(store.clone());
         }
         let store = object_store_for_uri(store_uri)?;
         self.store_misses.fetch_add(1, Ordering::Relaxed);
-        Ok(lock(&self.stores).entry(key).or_insert(store).clone())
+        stores.insert(key, store.clone());
+        Ok(store)
     }
 
     /// The opened array at `array_path` in `store_uri`, reusing an
