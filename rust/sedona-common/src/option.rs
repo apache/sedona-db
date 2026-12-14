@@ -65,6 +65,11 @@ pub const DEFAULT_RASTER_FETCH_CONCURRENCY: usize = 64;
 /// yet decoded at once across a session, 1 GiB.
 pub const DEFAULT_RASTER_FETCH_BUFFER_BYTES: usize = 1024 * 1024 * 1024;
 
+/// Default `sedona.raster.decoder_fetch_buffer_bytes`: bytes that codecs
+/// fetch themselves while decoding, fetched but not yet decoded at once
+/// across a session, 256 MiB.
+pub const DEFAULT_RASTER_DECODER_FETCH_BUFFER_BYTES: usize = 256 * 1024 * 1024;
+
 config_namespace! {
     /// Configuration options for Sedona.
     pub struct SedonaOptions {
@@ -171,6 +176,16 @@ config_namespace! {
         /// and then goes alone. Values below 1 are treated as 1. A `SET`
         /// takes effect at once, for queries already running too.
         pub fetch_buffer_bytes: usize, default = DEFAULT_RASTER_FETCH_BUFFER_BYTES
+
+        /// Most bytes fetched but not yet decoded at once by codecs that read
+        /// more while decoding a band (`sedona.zarr` reads its array's chunks
+        /// after decoding its `zarr.json`), across every query and partition
+        /// of the session. Separate from `fetch_buffer_bytes`, which the band
+        /// being decoded already holds part of, so neither waits on the other.
+        /// These reads take request slots from `fetch_concurrency`. Values
+        /// below 1 are treated as 1. A `SET` takes effect at once, for queries
+        /// already running too.
+        pub decoder_fetch_buffer_bytes: usize, default = DEFAULT_RASTER_DECODER_FETCH_BUFFER_BYTES
     }
 }
 
@@ -387,6 +402,9 @@ impl ExtensionOptions for SedonaOptions {
                 }
                 (Some("raster"), Some("fetch_buffer_bytes")) => {
                     resources.set_fetch_buffer_bytes(self.raster.fetch_buffer_bytes)
+                }
+                (Some("raster"), Some("decoder_fetch_buffer_bytes")) => {
+                    resources.set_decoder_fetch_buffer_bytes(self.raster.decoder_fetch_buffer_bytes)
                 }
                 (Some("raster"), Some("cache_max_bytes")) => {
                     resources.set_cache_max_bytes(self.raster.cache_max_bytes)
@@ -611,7 +629,9 @@ pub struct SedonaRuntime {
 
 /// The session's shared raster resources, sized by
 /// `sedona.raster.gdal_open_concurrency`, `sedona.raster.fetch_concurrency`,
-/// `sedona.raster.fetch_buffer_bytes` and `sedona.raster.cache_max_bytes`.
+/// `sedona.raster.fetch_buffer_bytes`,
+/// `sedona.raster.decoder_fetch_buffer_bytes` and
+/// `sedona.raster.cache_max_bytes`.
 ///
 /// A session holds one GDAL I/O budget, one set of fetch limits and one
 /// chunk cache for all of its
@@ -637,6 +657,10 @@ pub trait RasterResources: std::fmt::Debug + Send + Sync {
 
     /// Resize the fetch limits to `max_bytes` fetched but not yet decoded.
     fn set_fetch_buffer_bytes(&self, max_bytes: usize);
+
+    /// Resize the fetch limits to `max_bytes` fetched by codecs while
+    /// decoding but not yet decoded.
+    fn set_decoder_fetch_buffer_bytes(&self, max_bytes: usize);
 
     /// Resize the chunk cache to `max_bytes` of idle entries.
     fn set_cache_max_bytes(&self, max_bytes: usize);
@@ -960,6 +984,13 @@ mod tests {
                     .push(("fetch_buffer_bytes", max_bytes));
             }
 
+            fn set_decoder_fetch_buffer_bytes(&self, max_bytes: usize) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(("decoder_fetch_buffer_bytes", max_bytes));
+            }
+
             fn set_cache_max_bytes(&self, max_bytes: usize) {
                 self.0.lock().unwrap().push(("cache_max_bytes", max_bytes));
             }
@@ -980,6 +1011,9 @@ mod tests {
         config
             .set("sedona.raster.fetch_buffer_bytes", "1024")
             .unwrap();
+        config
+            .set("sedona.raster.decoder_fetch_buffer_bytes", "512")
+            .unwrap();
         // The option ignores trailing key segments, so the resize does too.
         config
             .set("sedona.raster.gdal_open_concurrency.extra", "4")
@@ -999,6 +1033,7 @@ mod tests {
                 ("cache_max_bytes", 0),
                 ("fetch_concurrency", 6),
                 ("fetch_buffer_bytes", 1024),
+                ("decoder_fetch_buffer_bytes", 512),
                 ("gdal_open_concurrency", 4)
             ]
         );
