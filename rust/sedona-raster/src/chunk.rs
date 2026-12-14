@@ -190,15 +190,15 @@ pub fn parse_codecs(json: &str) -> Result<Vec<Codec>, RasterError> {
     entries.into_iter().map(parse_codec_entry).collect()
 }
 
-/// Parse a `codecs` list that must hold exactly one codec, the only form a
-/// band can be loaded from until standard codec pipelines are decoded in the
-/// core (<https://github.com/apache/sedona-db/issues/1598>).
-pub fn parse_single_codec(json: &str) -> Result<Codec, RasterError> {
+/// Parse the `codecs` list of a band held in a container (a whole file or
+/// store read by a container codec such as `sedona.gdal`): the container
+/// codec must be the list's only codec. Standard codec pipelines are
+/// parsed with [`parse_codecs`] and decoded with [`decode_chunk`].
+pub fn parse_container_codec(json: &str) -> Result<Codec, RasterError> {
     let mut codecs = parse_codecs(json)?;
     if codecs.len() != 1 {
         return Err(RasterError::Invalid(format!(
-            "expected exactly one codec, got {} in '{json}'; codec pipelines are \
-             not yet supported (https://github.com/apache/sedona-db/issues/1598)",
+            "a container codec must be the only codec of a band, got {} codecs in '{json}'",
             codecs.len()
         )));
     }
@@ -421,8 +421,8 @@ mod tests {
 
     #[test]
     fn must_understand_is_part_of_a_codec() {
-        let optional = parse_single_codec(r#"[{"name":"x","must_understand":false}]"#).unwrap();
-        let required = parse_single_codec(r#"[{"name":"x"}]"#).unwrap();
+        let optional = parse_container_codec(r#"[{"name":"x","must_understand":false}]"#).unwrap();
+        let required = parse_container_codec(r#"[{"name":"x"}]"#).unwrap();
         assert!(!optional.must_understand);
         assert!(required.must_understand);
         assert_ne!(optional, required);
@@ -435,7 +435,7 @@ mod tests {
             r#"[{"configuration":{},"name":"x"}]"#
         );
         assert_eq!(
-            parse_single_codec(&optional.to_list_json()).unwrap(),
+            parse_container_codec(&optional.to_list_json()).unwrap(),
             optional
         );
     }
@@ -464,16 +464,16 @@ mod tests {
             codec.to_list_json(),
             r#"[{"configuration":{"level":2},"name":"zstd"}]"#
         );
-        assert_eq!(parse_single_codec(&codec.to_list_json()).unwrap(), codec);
+        assert_eq!(parse_container_codec(&codec.to_list_json()).unwrap(), codec);
         assert_eq!(codec.config_i64("level").unwrap(), Some(2));
         assert_eq!(codec.config_i64("missing").unwrap(), None);
         assert!(codec.config_str("level").is_err());
     }
 
     #[test]
-    fn parse_single_codec_rejects_pipelines() {
-        assert!(parse_single_codec(r#"["bytes","zstd"]"#).is_err());
-        assert!(parse_single_codec("[]").is_err());
+    fn parse_container_codec_rejects_pipelines() {
+        assert!(parse_container_codec(r#"["bytes","zstd"]"#).is_err());
+        assert!(parse_container_codec("[]").is_err());
     }
 
     #[test]
