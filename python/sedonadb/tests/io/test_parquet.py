@@ -701,6 +701,30 @@ def test_read_parquet_validate_wkb_partial_invalid_rows(con, tmp_path):
         ).to_arrow_table()
 
 
+def test_prune_geography_equals_full_longitude(con, tmp_path):
+    if "s2geography" not in sedonadb.__features__:
+        pytest.skip("Python package built without s2geography")
+
+    path = tmp_path / "full_longitude.parquet"
+    line = "LINESTRING (179 0, 180 0)"
+    con.sql(
+        f"""SELECT ST_GeogFromText(wkt) AS g
+            FROM (VALUES ('{line}'), ('POINT (50 90)')) AS t(wkt)"""
+    ).to_parquet(path, geoparquet_version="2.0")
+
+    with parquet.ParquetFile(path) as f:
+        assert f.metadata.num_row_groups == 1
+        stats = f.metadata.row_group(0).column(0).geo_statistics
+        assert (stats.xmin, stats.xmax) == (-180, 180)
+
+    assert (
+        con.sql(
+            f"""SELECT * FROM "{path}" WHERE ST_Equals(g, ST_GeogFromText('{line}'))"""
+        ).count()
+        == 1
+    )
+
+
 def test_prune_geography_parquet():
     """Test that geography parquet files can be pruned with statistics crossing the antimeridian."""
     if "s2geography" not in sedonadb.__features__:
