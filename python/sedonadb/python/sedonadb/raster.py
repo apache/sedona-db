@@ -440,7 +440,9 @@ class Band:
         # express it, so it goes through numpy (one copy).
         views = self._py_field("view")
         if views:
-            return memoryview(np_copy_contiguous(self.to_numpy()))
+            import numpy as np
+
+            return memoryview(np.ascontiguousarray(self.to_numpy()))
 
         return source_data.cast(buffer_type_char, self.shape)
 
@@ -484,13 +486,6 @@ class Band:
         """Return a string representation of this band."""
         name_part = f" {self.name!r}" if self.name else ""
         return f"<Band{name_part} {self.data_type} {'x'.join(map(str, self.shape))}>"
-
-
-def np_copy_contiguous(array):
-    """A C-contiguous copy of `array`."""
-    import numpy as np
-
-    return np.ascontiguousarray(array).copy()
 
 
 class _BandBatch:

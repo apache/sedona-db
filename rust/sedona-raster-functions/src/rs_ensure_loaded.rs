@@ -54,7 +54,7 @@ use sedona_raster::array::RasterStructArray;
 use sedona_raster::builder::{RasterBuilder, RasterOverrides};
 use sedona_raster::chunk::{BandChunk, fill_buffer};
 use sedona_raster::chunk_cache::{CachedChunk, ChunkKey, NoChunkCache, RasterChunkCache};
-use sedona_raster::chunk_codec::{ChunkCodec, ChunkIo, ChunkLoadRequest};
+use sedona_raster::chunk_codec::{ChunkCodec, ChunkIo, ChunkLoadRequest, StandardCodecs};
 use sedona_raster::raster_loader::{RasterLoadResult, RasterLoaderConfig, RasterLoaderRegistry};
 use sedona_raster::traits::{BandOverrides, BandRef, Override, RasterRef};
 use sedona_raster::view_entries::ViewEntries;
@@ -578,9 +578,26 @@ where
                 continue;
             }
 
-            // Codecs but no chunk: a chunk its writer left out because it
-            // holds only fill (an empty inner chunk of a Zarr shard).
-            if band.chunk().is_none() && band.codecs().is_some() {
+            // Standard codecs and a fill value but no chunk: a chunk its
+            // writer left out because it holds only fill (an empty inner
+            // chunk of a Zarr shard). A container codec always needs its
+            // chunk, and without a fill value there is nothing to fill
+            // with; both fall through to the "no chunk" error below.
+            let left_out = match (band.chunk(), band.codecs(), band.fill_value()) {
+                (None, Some(codecs), Some(_)) => {
+                    let codec = match codec_by_codecs.get(codecs) {
+                        Some(codec) => Arc::clone(codec),
+                        None => {
+                            let codec = lookup(codecs)?;
+                            codec_by_codecs.insert(codecs.to_string(), Arc::clone(&codec));
+                            codec
+                        }
+                    };
+                    codec.name() == StandardCodecs.name()
+                }
+                _ => false,
+            };
+            if left_out {
                 let source_shape = band.raw_source_shape().to_vec();
                 let bytes = fill_buffer(&source_shape, band.data_type(), band.fill_value())
                     .map_err(|e| {
@@ -1003,13 +1020,60 @@ mod tests {
 
         let out = ensure_loaded(
             &input,
-            |_| panic!("no codec is needed"),
+            |_| Ok(Arc::new(StandardCodecs) as Arc<dyn ChunkCodec>),
             &test_io(),
             &NoChunkCache,
         )
         .await
         .unwrap();
         assert_eq!(band_bytes_and_ptr(&out, 0).0, vec![9u8; 6]);
+    }
+
+    #[tokio::test]
+    async fn ensure_loaded_errors_on_a_missing_chunk_it_cannot_fill() {
+        // A container codec always needs its chunk, and standard codecs
+        // without a fill value have nothing to fill with.
+        for (codecs, fill_value) in [
+            (
+                r#"[{"configuration":{"band":1},"name":"sedona.gdal"}]"#,
+                Some(&[9u8][..]),
+            ),
+            (
+                r#"[{"configuration":{"endian":"little"},"name":"bytes"}]"#,
+                None,
+            ),
+        ] {
+            let mut b = RasterBuilder::new(1);
+            b.start_raster_nd(&[0.0, 1.0, 0.0, 0.0, 0.0, -1.0], &["y", "x"], &[2, 3], None)
+                .unwrap();
+            b.start_band(StartBandArgs {
+                codecs: Some(codecs),
+                fill_value,
+                ..StartBandArgs::new(&["y", "x"], &[2, 3], BandDataType::UInt8)
+            })
+            .unwrap();
+            b.band_data_writer().append_value([0u8; 0]);
+            b.finish_band().unwrap();
+            b.finish_raster().unwrap();
+            let input: ArrayRef = Arc::new(b.finish().unwrap());
+
+            let gdal = Arc::new(MarkerLoader::new("sedona.gdal"));
+            let err = ensure_loaded(
+                &input,
+                |codecs| {
+                    Ok(if codecs.contains("sedona.gdal") {
+                        Arc::clone(&gdal) as Arc<dyn ChunkCodec>
+                    } else {
+                        Arc::new(StandardCodecs) as Arc<dyn ChunkCodec>
+                    })
+                },
+                &test_io(),
+                &NoChunkCache,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("no chunk"), "{codecs}: {err}");
+        }
     }
 
     /// Build a 1-row raster with one InDb band — bytes are inline,

@@ -36,7 +36,15 @@ from sedonadb.context import SedonaContext
 from sedonadb.datasource import ExternalFormatSpec
 from sedonadb.utility import sedona  # noqa: F401
 
-from sedonadb_zarr._lib import PyZarrChunkReader
+from sedonadb_zarr._lib import PyZarrChunkReader, zarr_schema
+
+
+class _ZarrSchema:
+    """The fixed Zarr scan schema, exported through the Arrow PyCapsule
+    interface."""
+
+    def __arrow_c_schema__(self):
+        return zarr_schema()
 
 
 class ZarrExtension:
@@ -105,6 +113,11 @@ class Zarr(ExternalFormatSpec):
             )
         merged = {**self._options, **options}
         return Zarr(merged)
+
+    def infer_schema(self, src):
+        # Every Zarr scan yields one `raster` column, so planning needs no
+        # read of the group (opening a tiled group reads its shard indexes).
+        return _ZarrSchema()
 
     def open_reader(self, args: Any) -> PyZarrChunkReader:
         uri = args.src.to_url()

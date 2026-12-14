@@ -144,10 +144,7 @@ impl ZarrChunkReader {
             &spatial_dim_indices,
         );
 
-        let raster_field = SedonaType::Raster
-            .to_storage_field("raster", true)
-            .map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
-        let schema = Arc::new(Schema::new(vec![raster_field]));
+        let schema = Self::output_schema()?;
 
         let chunk_indices = vec![0u64; array_infos[0].chunk_grid_shape.len()];
 
@@ -293,6 +290,18 @@ impl Iterator for ZarrChunkReader {
     }
 }
 
+impl ZarrChunkReader {
+    /// The schema of every reader: one nullable `raster` column. It does
+    /// not depend on the group, so a planner can have it without opening
+    /// one.
+    pub fn output_schema() -> Result<SchemaRef, ArrowError> {
+        let raster_field = SedonaType::Raster
+            .to_storage_field("raster", true)
+            .map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
+        Ok(Arc::new(Schema::new(vec![raster_field])))
+    }
+}
+
 impl RecordBatchReader for ZarrChunkReader {
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
@@ -395,9 +404,28 @@ impl TileLayout {
                 (self.array.chunk_key(&shard), Some(range))
             }
         };
-        let uri = format!("{}/{}", group_uri.trim_end_matches('/'), key.as_str());
+        let uri = format!(
+            "{}/{}",
+            group_uri.trim_end_matches('/'),
+            encode_key_path(key.as_str())
+        );
         Ok(Some(NativeChunk { uri, range }))
     }
+}
+
+/// A store key as a URI path: each `/`-separated segment percent-encoded
+/// outside the unreserved set, so the chunk URI decodes back to the key
+/// (an array named `a%41` or `a#b` stays itself).
+fn encode_key_path(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for byte in key.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn row_major_index(indices: &[u64], grid: &[u64]) -> usize {
@@ -432,15 +460,11 @@ impl TileLayout {
         let mut codecs = parse_codecs(&codecs_value).map_err(|e| invalid(e.to_string()))?;
         let fill_value = array.fill_value().as_ne_bytes().to_vec();
 
-        let shards = if array.is_sharded() {
-            if !array.is_exclusively_sharded() {
-                return Err(invalid(format!(
-                    "tile=true reads a sharded array's inner chunks as byte ranges of \
-                     their shard, so `sharding_indexed` must be its only top-level codec \
-                     (codecs inside the shard, such as blosc or zstd, are fine); got \
-                     {codecs_value}"
-                )));
-            }
+        // Inner chunks are byte ranges of their shard only when sharding is
+        // the array's only top-level codec; with another codec beside it
+        // (a transpose before it, or compression over the whole shard) the
+        // rows are whole shards, decoded with the full codec list.
+        let shards = if array.is_exclusively_sharded() {
             let inner = codecs[0]
                 .configuration
                 .get("codecs")
@@ -1109,8 +1133,20 @@ async fn collect_array_infos(
         // for array-to-array codecs ahead of the sharding codec; when
         // zarrs cannot determine it, its subchunk grid is the shard grid
         // and the shard shape is the matching row shape.
-        let chunk_grid_shape = array.subchunk_grid_shape();
-        let chunk_shape: Vec<u64> = match array.effective_subchunk_shape() {
+        // Tiled rows of an array that is sharded but not exclusively are
+        // whole shards (see `TileLayout::open`).
+        let whole_shards = tile && array.is_sharded() && !array.is_exclusively_sharded();
+        let chunk_grid_shape = if whole_shards {
+            array.chunk_grid_shape().to_vec()
+        } else {
+            array.subchunk_grid_shape()
+        };
+        let subchunk_shape = if whole_shards {
+            None
+        } else {
+            array.effective_subchunk_shape()
+        };
+        let chunk_shape: Vec<u64> = match subchunk_shape {
             Some(shape) => shape.iter().map(|n| n.get()).collect(),
             None => array
                 .chunk_shape(&vec![0u64; chunk_grid_shape.len()])
@@ -1657,6 +1693,23 @@ mod tests {
             .build(store.clone(), "/sharded")
             .unwrap();
         sharded.store_metadata().unwrap();
+        // Sharded with gzip over the whole shard: rows are whole 4 x 4
+        // shards (grid 1 x 2).
+        let wrapped = ArrayBuilder::new(vec![4u64, 6], vec![4u64, 4], data_type::uint8(), 99u8)
+            .dimension_names(Some(["y", "x"]))
+            .array_to_bytes_codec(
+                zarrs::array::codec::ShardingCodecBuilder::new(
+                    vec![std::num::NonZeroU64::new(2).unwrap(); 2],
+                    &data_type::uint8(),
+                )
+                .build_arc(),
+            )
+            .bytes_to_bytes_codecs(vec![Arc::new(
+                zarrs::array::codec::GzipCodec::new(5).unwrap(),
+            )])
+            .build(store.clone(), "/wrapped")
+            .unwrap();
+        wrapped.store_metadata().unwrap();
         let plain = ArrayBuilder::new(vec![4u64, 6], vec![3u64, 4], data_type::uint8(), 99u8)
             .dimension_names(Some(["y", "x"]))
             .build(store.clone(), "/plain")
@@ -1670,6 +1723,9 @@ mod tests {
         let written: Vec<u8> = (0..8).collect();
         let region = ArraySubset::new_with_ranges(&[0..2, 0..4]);
         sharded
+            .store_array_subset(&region, written.clone())
+            .unwrap();
+        wrapped
             .store_array_subset(&region, written.clone())
             .unwrap();
         plain.store_array_subset(&region, written).unwrap();
@@ -1686,9 +1742,11 @@ mod tests {
             Arc::new(DefaultObjectStoreRegistry::new()),
             RasterIoBudget::default(),
         );
-        for (name, chunk_shape, sharded) in
-            [("sharded", [2usize, 2], true), ("plain", [3, 4], false)]
-        {
+        for (name, chunk_shape, sharded) in [
+            ("sharded", [2usize, 2], true),
+            ("wrapped", [4, 4], false),
+            ("plain", [3, 4], false),
+        ] {
             let storage = open_storage_from_uri(&uri, object_store_for_uri(&uri).unwrap()).unwrap();
             let reader =
                 ZarrChunkReader::try_new(storage, &uri, Some(&[name.to_string()]), 64, true)
@@ -1705,6 +1763,12 @@ mod tests {
                 let raster = rasters.get(row).unwrap();
                 let band = raster.band(0).unwrap();
                 assert_eq!(band.fill_value(), Some([99u8].as_slice()));
+                let codecs = band.codecs().unwrap();
+                assert_eq!(
+                    codecs.contains("sharding_indexed"),
+                    name == "wrapped",
+                    "{name}: {codecs}"
+                );
                 let decoded = match band.chunk() {
                     None => {
                         assert!(sharded, "{name}: only a shard leaves chunks out");
@@ -1747,6 +1811,18 @@ mod tests {
             // the unwritten shard (0,1).
             assert_eq!(left_out, if sharded { 4 } else { 0 }, "{name}");
         }
+    }
+
+    #[test]
+    fn encode_key_path_round_trips_through_a_uri() {
+        let key = "a%41 b#c?/é/c/0/1";
+        let encoded = encode_key_path(key);
+        assert_eq!(encoded, "a%2541%20b%23c%3F/%C3%A9/c/0/1");
+        let url = url::Url::parse(&format!("s3://bucket/g.zarr/{encoded}")).unwrap();
+        assert_eq!(url.query(), None);
+        assert_eq!(url.fragment(), None);
+        let path = object_store::path::Path::from_url_path(url.path()).unwrap();
+        assert_eq!(path.as_ref(), format!("g.zarr/{key}"));
     }
 
     #[test]

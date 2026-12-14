@@ -24,6 +24,7 @@
 
 use std::sync::{Mutex, OnceLock};
 
+use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -109,8 +110,20 @@ impl PyZarrChunkReader {
     }
 }
 
+/// The schema every Zarr reader produces, as an Arrow schema capsule,
+/// so planning a scan does not open the group.
+#[pyfunction]
+fn zarr_schema(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
+    let schema =
+        ZarrChunkReader::output_schema().map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let ffi = FFI_ArrowSchema::try_from(schema.as_ref())
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    PyCapsule::new_with_value(py, ffi, c"arrow_schema")
+}
+
 #[pymodule(gil_used = false)]
 fn _lib(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyZarrChunkReader>()?;
+    m.add_function(wrap_pyfunction!(zarr_schema, m)?)?;
     Ok(())
 }
