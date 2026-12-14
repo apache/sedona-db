@@ -251,13 +251,20 @@ pub fn open_storage_from_uri(
             ArrowError::InvalidArgumentError(format!("group URI {uri:?} is not a valid URL: {e}"))
         })?;
 
-    let prefix = url.path().trim_start_matches('/').to_string();
-    let prefixed: Arc<dyn ObjectStore> = if prefix.is_empty() {
+    Ok(storage_at(store, &ObjectPath::from(url.path())))
+}
+
+/// Zarr storage rooted at `prefix` within `store`.
+pub(crate) fn storage_at(
+    store: Arc<dyn ObjectStore>,
+    prefix: &ObjectPath,
+) -> AsyncReadableListableStorage {
+    let prefixed: Arc<dyn ObjectStore> = if prefix.as_ref().is_empty() {
         store
     } else {
-        Arc::new(PrefixStore::new(store, ObjectPath::from(prefix)))
+        Arc::new(PrefixStore::new(store, prefix.clone()))
     };
-    Ok(Arc::new(AsyncObjectStore::new(prefixed)))
+    Arc::new(AsyncObjectStore::new(prefixed))
 }
 
 #[cfg(test)]

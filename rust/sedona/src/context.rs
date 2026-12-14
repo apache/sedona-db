@@ -473,6 +473,7 @@ impl SedonaContext {
             sedona_raster_gdal::GdalLoader::new().with_budget(out.raster_io_budget.clone()),
         ));
         out.register_chunk_codec(Arc::new(sedona_raster_gdal::GdalCodec::new()));
+        out.register_chunk_codec(Arc::new(sedona_raster_zarr::ZarrCodec::new()));
 
         // Register table functions
         out.ctx.register_udtf(

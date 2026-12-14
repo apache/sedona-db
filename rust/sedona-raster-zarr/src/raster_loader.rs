@@ -73,8 +73,8 @@ use zarrs::array::{
 };
 use zarrs::storage::byte_range::{ByteRange, ByteRangeIterator};
 use zarrs::storage::{
-    AsyncMaybeBytesIterator, AsyncReadableStorage, AsyncReadableStorageTraits, MaybeBytes,
-    StorageError, StoreKey,
+    AsyncMaybeBytesIterator, AsyncReadableListableStorage, AsyncReadableStorage,
+    AsyncReadableStorageTraits, MaybeBytes, StorageError, StoreKey,
 };
 
 use crate::dtype::zarr_to_band_data_type;
@@ -607,7 +607,13 @@ impl HandleCache {
 
     /// The opened array at `array_path` in `store_uri`, reusing an
     /// unexpired handle from an earlier call or from a concurrent one.
-    async fn array(&self, store_uri: &str, array_path: &str) -> Result<SharedArray, ArrowError> {
+    /// `open_storage` gives the store's storage on a miss.
+    async fn array(
+        &self,
+        store_uri: &str,
+        array_path: &str,
+        open_storage: OpenStorage<'_>,
+    ) -> Result<SharedArray, ArrowError> {
         let key: ArrayKey = (store_uri.to_string(), array_path.to_string());
         if let Some(array) = self.cached(&key) {
             return Ok(array);
@@ -629,7 +635,7 @@ impl HandleCache {
         if let Some(array) = self.cached(&key) {
             return Ok(array);
         }
-        self.open(store_uri, array_path).await
+        self.open(store_uri, array_path, open_storage).await
     }
 
     /// The unexpired handle for `key`, counted as a hit.
@@ -646,8 +652,13 @@ impl HandleCache {
     }
 
     /// Open the array and cache its handle, counted as a miss.
-    async fn open(&self, store_uri: &str, array_path: &str) -> Result<SharedArray, ArrowError> {
-        let storage = open_storage_from_uri(store_uri, self.store(store_uri)?)?;
+    async fn open(
+        &self,
+        store_uri: &str,
+        array_path: &str,
+        open_storage: OpenStorage<'_>,
+    ) -> Result<SharedArray, ArrowError> {
+        let storage = open_storage(store_uri)?;
         let storage: AsyncReadableStorage = Arc::new(BudgetedStorage {
             inner: storage,
             budget: self.budget.clone(),
@@ -779,6 +790,25 @@ impl AsyncRasterLoader for ZarrLoader {
     }
 
     async fn load(&self, reqs: &[&RasterLoadRequest]) -> Result<Vec<RasterLoadResult>, ArrowError> {
+        let open_storage =
+            |store_uri: &str| open_storage_from_uri(store_uri, self.handles.store(store_uri)?);
+        self.load_with(reqs, &open_storage).await
+    }
+}
+
+/// Opens the storage at a store URI: its root, from which array paths
+/// resolve.
+pub(crate) type OpenStorage<'a> =
+    &'a (dyn Fn(&str) -> Result<AsyncReadableListableStorage, ArrowError> + Send + Sync);
+
+impl ZarrLoader {
+    /// [`AsyncRasterLoader::load`], opening each store's storage with
+    /// `open_storage` (the loader's own stores, or the session's).
+    pub(crate) async fn load_with(
+        &self,
+        reqs: &[&RasterLoadRequest<'_>],
+        open_storage: OpenStorage<'_>,
+    ) -> Result<Vec<RasterLoadResult>, ArrowError> {
         let plan = AnchorPlan::build(reqs.iter().map(|req| req.uri))?;
 
         // One opened array per distinct array in the batch. The open is a
@@ -786,7 +816,11 @@ impl AsyncRasterLoader for ZarrLoader {
         // the handle cache, usually not even that across batches.
         let mut arrays: Vec<SharedArray> = Vec::with_capacity(plan.arrays.len());
         for (store, array_path) in &plan.arrays {
-            arrays.push(self.handles.array(&plan.stores[*store], array_path).await?);
+            arrays.push(
+                self.handles
+                    .array(&plan.stores[*store], array_path, open_storage)
+                    .await?,
+            );
         }
 
         // Validate and reduce requests to distinct physical reads. The read
@@ -1665,7 +1699,8 @@ mod tests {
 
         for i in 0..16 {
             let path = format!("/array{i}");
-            let mut opening = Box::pin(cache.array("file:///review.zarr", &path));
+            let open_storage = |uri: &str| open_storage_from_uri(uri, cache.store(uri).unwrap());
+            let mut opening = Box::pin(cache.array("file:///review.zarr", &path, &open_storage));
             assert!(futures::poll!(&mut opening).is_pending());
             drop(opening);
         }
