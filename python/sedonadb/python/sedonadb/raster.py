@@ -320,7 +320,7 @@ class Band:
         """The shape of this band's data after applying any views."""
         views = self._py_field("view")
         if views:
-            raise NotImplementedError("Lazy views are not yet supported")
+            return tuple(view["steps"] for view in views)
 
         return self.source_shape
 
@@ -436,27 +436,61 @@ class Band:
         if self.chunk is not None and len(source_data) == 0:
             raise ValueError("Can't extract buffer from a reference to external data.")
 
-        # When views are supported, we would need to calculate the striding
-        # to export a zero copy view.
+        # A view is a strided window of the source; a memoryview cannot
+        # express it, so it goes through numpy (one copy).
         views = self._py_field("view")
         if views:
-            raise NotImplementedError("Lazy views are not yet supported")
+            return memoryview(np_copy_contiguous(self.to_numpy()))
 
         return source_data.cast(buffer_type_char, self.shape)
 
     def to_numpy(self) -> "np.ndarray":
-        """Convert this band's data to a numpy array (zero-copy when possible)."""
+        """Convert this band's data to a numpy array (zero-copy when possible).
+
+        A band with a view returns a read-only strided window of its source.
+        """
         import numpy as np
 
         if self.data_size == 0:
             return np.empty(self.shape, dtype=self.data_type)
 
-        return np.array(self.data, dtype=self.data_type, copy=False).reshape(self.shape)
+        views = self._py_field("view")
+        if not views:
+            return np.array(self.data, dtype=self.data_type, copy=False).reshape(
+                self.shape
+            )
+
+        source_data = self.source_data
+        if self.chunk is not None and len(source_data) == 0:
+            raise ValueError("Can't extract buffer from a reference to external data.")
+        source = np.frombuffer(source_data, dtype=self.data_type).reshape(
+            self.source_shape
+        )
+        # Output axis i walks source axis `source_axis` from `start` by
+        # `step` (0 repeats, negative reverses) for `steps` elements.
+        offset = sum(
+            view["start"] * source.strides[view["source_axis"]] for view in views
+        )
+        strides = [view["step"] * source.strides[view["source_axis"]] for view in views]
+        flat = np.frombuffer(source_data, dtype=np.uint8)
+        return np.lib.stride_tricks.as_strided(
+            flat[offset:].view(self.data_type),
+            shape=self.shape,
+            strides=strides,
+            writeable=False,
+        )
 
     def __repr__(self) -> str:
         """Return a string representation of this band."""
         name_part = f" {self.name!r}" if self.name else ""
         return f"<Band{name_part} {self.data_type} {'x'.join(map(str, self.shape))}>"
+
+
+def np_copy_contiguous(array):
+    """A C-contiguous copy of `array`."""
+    import numpy as np
+
+    return np.ascontiguousarray(array).copy()
 
 
 class _BandBatch:

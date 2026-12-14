@@ -64,7 +64,9 @@ impl ZarrAnchor {
         }
     }
 
-    /// The anchor for one chunk of an array.
+    /// The anchor for one chunk of an array (the loader still resolves
+    /// chunk anchors; no producer writes them).
+    #[cfg(test)]
     pub fn chunk(store_uri: &str, array_path: &str, chunk_indices: &[u64]) -> Self {
         Self {
             chunk_indices: Some(chunk_indices.to_vec()),

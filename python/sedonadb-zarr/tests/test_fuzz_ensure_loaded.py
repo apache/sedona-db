@@ -87,14 +87,14 @@ ZARR_CHUNK = (2, 3)
 
 
 def zarr_anchor(band):
-    """`(array index, chunk row, chunk column)` from a band's `sedona.zarr`
-    codec (arrays are named `a<index>`)."""
-    (codec,) = json.loads(band.codecs)
-    assert codec["name"] == "sedona.zarr", band.codecs
-    config = codec["configuration"]
-    assert config["array"].startswith("a"), band.codecs
-    ci, cj = config["chunk"]
-    return int(config["array"][1:]), ci, cj
+    """`(array index, chunk row, chunk column)` from a tiled band's chunk, the
+    whole object `<group>/a<index>/c/<row>/<column>` (arrays are named
+    `a<index>`)."""
+    chunk = band.chunk
+    assert chunk["offset"] is None and chunk["size"] is None, chunk
+    array, c, ci, cj = chunk["uri"].split("/")[-4:]
+    assert c == "c" and array.startswith("a"), chunk["uri"]
+    return int(array[1:]), int(ci), int(cj)
 
 
 def expected_pixels(source, band, dtype, y0, x0, height, width):

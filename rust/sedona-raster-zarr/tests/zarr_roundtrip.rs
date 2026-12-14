@@ -178,7 +178,7 @@ async fn discovers_child_arrays_from_consolidated_metadata() {
 }
 
 #[tokio::test]
-async fn round_trip_emits_one_row_per_chunk_position_with_outdb_anchors() {
+async fn round_trip_emits_one_native_chunk_row_per_chunk_position() {
     let tmp = build_fixture();
     let uri = format!("file://{}", tmp.path().display());
     let arr = read_all(&uri, None).await.unwrap();
@@ -206,13 +206,16 @@ async fn round_trip_emits_one_row_per_chunk_position_with_outdb_anchors() {
         !pressure.is_indb(),
         "loader emits OutDb rows — is_indb() must be false"
     );
-    // `chunk.uri` is the group URI verbatim (no `zarr://` prefix); the
-    // `sedona.zarr` codec carries the array path and chunk indices.
-    assert_eq!(pressure.chunk().unwrap().uri, Some(uri.as_str()));
+    // A native chunk reference: `chunk.uri` is the chunk's object, the
+    // whole of it, decoded with the array's own codecs and fill value.
+    let chunk = pressure.chunk().unwrap();
+    assert_eq!(chunk.uri, Some(format!("{uri}/pressure/c/0/0/0").as_str()));
+    assert_eq!((chunk.offset, chunk.size), (None, None));
     assert_eq!(
         pressure.codecs(),
-        Some(r#"[{"configuration":{"array":"pressure","chunk":[0,0,0]},"name":"sedona.zarr"}]"#)
+        Some(r#"[{"configuration":{"endian":"little"},"name":"bytes"}]"#)
     );
+    assert_eq!(pressure.fill_value(), Some([0u8].as_slice()));
 
     // Last row corresponds to chunk (t=1, y=1, x=1). Anchor + transform
     // both reflect the translation.
@@ -222,8 +225,8 @@ async fn round_trip_emits_one_row_per_chunk_position_with_outdb_anchors() {
     assert_eq!(last_transform[3], 200.0 - 2.0); // y_off = 2, sy = -1
     let temp = last.band(1).unwrap();
     assert_eq!(
-        temp.codecs(),
-        Some(r#"[{"configuration":{"array":"temperature","chunk":[1,1,1]},"name":"sedona.zarr"}]"#)
+        temp.chunk().unwrap().uri,
+        Some(format!("{uri}/temperature/c/1/1/1").as_str())
     );
 }
 
@@ -408,10 +411,13 @@ async fn falls_back_to_array_dimensions_attribute() {
     assert_eq!(rasters.len(), 2);
     let r0 = rasters.get(0).unwrap();
     let band = r0.band(0).unwrap();
-    // Codec populated even though the array used the v2 dim-name
+    // Chunk populated even though the array used the v2 dim-name
     // fallback — proves the fallback feeds the rest of the pipeline.
-    assert_eq!(band.chunk().unwrap().uri, Some(uri.as_str()));
-    assert!(band.codecs().unwrap().contains(r#""array":"temperature""#));
+    assert_eq!(
+        band.chunk().unwrap().uri,
+        Some(format!("{uri}/temperature/c/0/0").as_str())
+    );
+    assert!(band.codecs().is_some());
 }
 
 #[tokio::test]

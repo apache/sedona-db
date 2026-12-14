@@ -52,7 +52,7 @@ use datafusion_expr::{
 use sedona_common::{sedona_internal_datafusion_err, sedona_internal_err};
 use sedona_raster::array::RasterStructArray;
 use sedona_raster::builder::{RasterBuilder, RasterOverrides};
-use sedona_raster::chunk::BandChunk;
+use sedona_raster::chunk::{BandChunk, fill_buffer};
 use sedona_raster::chunk_cache::{CachedChunk, ChunkKey, NoChunkCache, RasterChunkCache};
 use sedona_raster::chunk_codec::{ChunkCodec, ChunkIo, ChunkLoadRequest};
 use sedona_raster::raster_loader::{RasterLoadResult, RasterLoaderConfig, RasterLoaderRegistry};
@@ -578,6 +578,22 @@ where
                 continue;
             }
 
+            // Codecs but no chunk: a chunk its writer left out because it
+            // holds only fill (an empty inner chunk of a Zarr shard).
+            if band.chunk().is_none() && band.codecs().is_some() {
+                let source_shape = band.raw_source_shape().to_vec();
+                let bytes = fill_buffer(&source_shape, band.data_type(), band.fill_value())
+                    .map_err(|e| {
+                        exec_datafusion_err!("RS_EnsureLoaded: band ({raster_idx},{band_idx}) {e}")
+                    })?;
+                bands.push(BandBytes::Cached(CachedChunk {
+                    bytes,
+                    source_shape,
+                    dim_names: source_order_dim_names(&band.dim_names(), band.view()),
+                }));
+                continue;
+            }
+
             let (chunk, codecs) = loadable_chunk(band.as_ref()).map_err(|e| {
                 exec_datafusion_err!("RS_EnsureLoaded: band ({raster_idx},{band_idx}) {e}")
             })?;
@@ -965,6 +981,35 @@ mod tests {
         b.finish_band().unwrap();
         b.finish_raster().unwrap();
         b.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn ensure_loaded_fills_a_band_whose_chunk_was_left_out() {
+        // An empty inner chunk of a shard: codecs and a fill value, no
+        // chunk. It loads as fill without calling any codec.
+        let mut b = RasterBuilder::new(1);
+        b.start_raster_nd(&[0.0, 1.0, 0.0, 0.0, 0.0, -1.0], &["y", "x"], &[2, 3], None)
+            .unwrap();
+        b.start_band(StartBandArgs {
+            codecs: Some(r#"[{"configuration":{"endian":"little"},"name":"bytes"}]"#),
+            fill_value: Some(&[9]),
+            ..StartBandArgs::new(&["y", "x"], &[2, 3], BandDataType::UInt8)
+        })
+        .unwrap();
+        b.band_data_writer().append_value([0u8; 0]);
+        b.finish_band().unwrap();
+        b.finish_raster().unwrap();
+        let input: ArrayRef = Arc::new(b.finish().unwrap());
+
+        let out = ensure_loaded(
+            &input,
+            |_| panic!("no codec is needed"),
+            &test_io(),
+            &NoChunkCache,
+        )
+        .await
+        .unwrap();
+        assert_eq!(band_bytes_and_ptr(&out, 0).0, vec![9u8; 6]);
     }
 
     /// Build a 1-row raster with one InDb band — bytes are inline,

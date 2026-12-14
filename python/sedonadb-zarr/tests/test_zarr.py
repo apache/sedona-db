@@ -61,23 +61,29 @@ def test_format_spec_via_read(zarr_group, tile):
     assert arrow_tab.num_rows == (2 if tile else 1)
     assert arrow_tab.column_names == ["raster"]
 
-    configs = []
+    chunks = []
     for row in arrow_tab["raster"]:
         raster = row.as_py()
         assert isinstance(raster, Raster)
         assert raster.transform is not None
         (band,) = raster.bands
         assert len(band.source_data) == 0
-        # The band reads the store through the `sedona.zarr` codec, which
-        # names the array and, when tiled, the chunk.
-        assert band.chunk["uri"] == uri
-        (codec,) = json.loads(band.codecs)
-        assert codec["name"] == "sedona.zarr"
-        configs.append(codec["configuration"])
+        codecs = json.loads(band.codecs)
+        if tile:
+            # A native chunk reference: the chunk's object, decoded with the
+            # array's own codecs (zarr-python's default `bytes` + `zstd`).
+            assert [codec["name"] for codec in codecs] == ["bytes", "zstd"]
+            assert band.fill_value == bytes([0])
+            chunks.append(band.chunk["uri"])
+        else:
+            # The band reads the store through the `sedona.zarr` codec.
+            assert band.chunk["uri"] == uri
+            assert codecs == [
+                {"configuration": {"array": "temperature"}, "name": "sedona.zarr"}
+            ]
 
-    array = {"array": "temperature"}
-    expected = [{**array, "chunk": [y, 0]} for y in range(2)] if tile else [array]
-    assert sorted(configs, key=json.dumps) == expected
+    if tile:
+        assert sorted(chunks) == [f"{uri}/temperature/c/{y}/0" for y in range(2)]
 
 
 def test_zarr_url_as_table(tmp_path):
@@ -313,7 +319,7 @@ def test_materializes_pixels_across_chunks(zarr_group, tile):
     for row in table["raster"]:
         band = row.as_py().bands[0]
         if tile:
-            y = zarr_config(band)["chunk"][0]
+            y = int(band.chunk["uri"].split("/")[-2])
             np.testing.assert_array_equal(band.to_numpy(), expected[y : y + 1])
         else:
             np.testing.assert_array_equal(band.to_numpy(), expected)
@@ -421,7 +427,9 @@ def test_sharded_array_reads_one_row_per_inner_chunk(tmp_path):
     chunks = {}
     for i in range(tab.num_rows):
         raster = tab["raster"][i].as_py()
-        cy, cx = zarr_config(raster.bands[0])["chunk"]
+        # Inner chunks of a shard share its object, so place each by its
+        # transform.
+        cx, cy = int(raster.transform[0] // 2), int(-raster.transform[3] // 2)
         chunks[(cy, cx)] = raster
     assert sorted(chunks) == [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]
     for (cy, cx), raster in chunks.items():

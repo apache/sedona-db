@@ -37,7 +37,7 @@ use arrow_schema::ArrowError;
 use async_trait::async_trait;
 use datafusion_common::DataFusionError;
 use datafusion_common_runtime::SpawnedTask;
-use futures::TryStreamExt;
+use futures::StreamExt;
 use sedona_raster::chunk::{GDAL_CODEC, parse_codecs};
 use sedona_raster::chunk_codec::{ChunkCodec, ChunkIo, ChunkLoadRequest, fetch_ahead};
 use sedona_raster::raster_loader::RasterLoadResult;
@@ -194,7 +194,8 @@ impl ChunkCodec for GdalCodec {
         let mut paths: Vec<Option<String>> = paths.into_iter().map(Some).collect();
         let mut results: Vec<Option<RasterLoadResult>> = reqs.iter().map(|_| None).collect();
         let mut fetched = std::pin::pin!(fetch_ahead(io, chunks));
-        while let Some((file, mut chunk)) = fetched.try_next().await? {
+        while let Some((file, chunk)) = fetched.next().await {
+            let mut chunk = chunk?;
             let path = paths[file].take().expect("each file is fetched once");
             let file_reqs = file_reqs[file].take().expect("each file is fetched once");
             let cancel = Arc::clone(&cancel);
