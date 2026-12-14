@@ -396,6 +396,46 @@ def test_rs_ensure_loaded_with_zarr(tmp_path, numpy_dtype):
     assert total_pixels == width * height
 
 
+@pytest.mark.parametrize(
+    "compressor",
+    [
+        zarr.codecs.BloscCodec(cname="lz4", clevel=5, shuffle="shuffle"),
+        zarr.codecs.ZstdCodec(),
+    ],
+    ids=["blosc", "zstd"],
+)
+def test_tiled_rows_decode_compressed_inner_chunks_of_a_shard(tmp_path, compressor):
+    """Compression inside the shard travels with each inner chunk's byte range."""
+    values = np.arange(35, dtype=np.uint16).reshape(5, 7) + 1
+    root = zarr.open_group(str(tmp_path), mode="w")
+    arr = root.create_array(
+        "v",
+        shape=values.shape,
+        chunks=(2, 2),
+        shards=(4, 4),
+        dtype="uint16",
+        compressors=[compressor],
+        dimension_names=["y", "x"],
+    )
+    arr[:] = values
+
+    sd = sedonadb.connect()
+    sd.register(sedonadb_zarr.ZarrExtension())
+    t = sd.read(f"file://{tmp_path}", options={"tile": True}, format="zarr")
+    tab = t.select(raster=t.raster.funcs.rs_ensureloaded()).to_arrow_table()
+    assert tab.num_rows == 12
+    for row in tab["raster"]:
+        raster = row.as_py()
+        band = raster.bands[0]
+        assert [c["name"] for c in json.loads(band.codecs)] == [
+            "bytes",
+            compressor.to_dict()["name"],
+        ]
+        cx, cy = int(raster.transform[0] // 2), int(-raster.transform[3] // 2)
+        expected = values[2 * cy : 2 * cy + 2, 2 * cx : 2 * cx + 2]
+        np.testing.assert_array_equal(band.to_numpy(), expected)
+
+
 def test_sharded_array_reads_one_row_per_inner_chunk(tmp_path):
     """A sharded array yields one row per inner chunk, not one per shard.
 

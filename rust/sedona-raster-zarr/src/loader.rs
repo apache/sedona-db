@@ -435,7 +435,10 @@ impl TileLayout {
         let shards = if array.is_sharded() {
             if !array.is_exclusively_sharded() {
                 return Err(invalid(format!(
-                    "tile=true reads the inner chunks of a sharded array, which needs                      `sharding_indexed` to be its only codec; got {codecs_value}"
+                    "tile=true reads a sharded array's inner chunks as byte ranges of \
+                     their shard, so `sharding_indexed` must be its only top-level codec \
+                     (codecs inside the shard, such as blosc or zstd, are fine); got \
+                     {codecs_value}"
                 )));
             }
             let inner = codecs[0]
