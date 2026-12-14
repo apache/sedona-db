@@ -36,7 +36,7 @@ use sedona_raster::chunk_codec::{ChunkCodec, ChunkIo, ChunkLoadRequest};
 use sedona_raster::raster_loader::{RasterLoadRequest, RasterLoadResult};
 
 use crate::raster_loader::ZarrLoader;
-use crate::source_uri::{build_array_anchor, storage_at};
+use crate::source_uri::build_array_anchor;
 
 /// The `sedona.zarr` codec. It keeps the Zarr loader's caches of opened
 /// arrays and shard indexes across calls.
@@ -130,11 +130,8 @@ impl ChunkCodec for ZarrCodec {
             })
             .collect();
         let loads: Vec<&RasterLoadRequest<'_>> = loads.iter().collect();
-        let open_storage = |store_uri: &str| {
-            let (store, prefix) = io.store(store_uri)?;
-            Ok(storage_at(store, &prefix))
-        };
-        self.loader.load_with(&loads, &open_storage).await
+        let resolve = |store_uri: &str| io.store(store_uri);
+        self.loader.load_with(&loads, &resolve).await
     }
 }
 
@@ -143,7 +140,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use datafusion_execution::object_store::DefaultObjectStoreRegistry;
+    use datafusion_execution::object_store::{DefaultObjectStoreRegistry, ObjectStoreRegistry};
     use sedona_raster::chunk::{BandChunk, zarr_codecs};
     use sedona_raster::io_budget::RasterIoBudget;
     use sedona_raster::view_entries::{ViewEntries, ViewEntry};
@@ -154,8 +151,8 @@ mod tests {
     use zarrs_filesystem::FilesystemStore;
 
     /// A store with a 2 x 6 UInt8 array `temperature` in 2 x 3 chunks: the
-    /// left chunk holds 10..16, the right 20..26.
-    fn build_store(dir: &TempDir) -> String {
+    /// left chunk holds `base..base + 6`, the right `base + 10..base + 16`.
+    fn build_store(dir: &TempDir, base: u8) -> String {
         let path = dir.path().join("store.zarr");
         let store = Arc::new(FilesystemStore::new(&path).unwrap());
         GroupBuilder::new()
@@ -173,10 +170,10 @@ mod tests {
         .unwrap();
         array.store_metadata().unwrap();
         array
-            .store_chunk(&[0, 0], (10..16u8).collect::<Vec<_>>())
+            .store_chunk(&[0, 0], (base..base + 6).collect::<Vec<_>>())
             .unwrap();
         array
-            .store_chunk(&[0, 1], (20..26u8).collect::<Vec<_>>())
+            .store_chunk(&[0, 1], (base + 10..base + 16).collect::<Vec<_>>())
             .unwrap();
         path.to_str().unwrap().to_string()
     }
@@ -191,7 +188,7 @@ mod tests {
     #[tokio::test]
     async fn zarr_codec_reads_an_array_of_a_store_through_the_session_stores() {
         let tmp = TempDir::new().unwrap();
-        let path = build_store(&tmp);
+        let path = build_store(&tmp, 10);
         let file_url = format!("file://{path}");
         let codecs = zarr_codecs("temperature");
         let whole = ViewEntries::identity_for_shape(&[2, 6]);
@@ -233,6 +230,36 @@ mod tests {
         assert_eq!(results[1].bytes.as_slice(), &[12, 20, 21, 15, 23, 24]);
         assert_eq!(results[1].source_shape, [2, 3]);
         assert!(results[1].view.is_identity(&[2, 3]));
+    }
+
+    #[tokio::test]
+    async fn zarr_codec_reopens_an_array_when_its_store_is_replaced() {
+        let (first, second) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        build_store(&first, 10);
+        build_store(&second, 50);
+        let registry = Arc::new(DefaultObjectStoreRegistry::new());
+        let io = ChunkIo::new(registry.clone(), RasterIoBudget::default());
+        let url = url::Url::parse("mem://bucket").unwrap();
+        let codecs = zarr_codecs("temperature");
+        let view = ViewEntries::identity_for_shape(&[2, 6]);
+        let req = ChunkLoadRequest {
+            chunk: BandChunk::whole_object("mem://bucket/store.zarr"),
+            codecs: &codecs,
+            dim_names: &["y", "x"],
+            source_shape: &[2, 6],
+            view: &view,
+            data_type: BandDataType::UInt8,
+            fill_value: None,
+        };
+        let codec = ZarrCodec::new();
+        let mut firsts = Vec::new();
+        for dir in [&first, &second] {
+            let store = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+            registry.register_store(&url, Arc::new(store));
+            let results = codec.load(&[&req], &io).await.unwrap();
+            firsts.push(results[0].bytes.as_slice()[0]);
+        }
+        assert_eq!(firsts, [10, 50]);
     }
 
     #[tokio::test]
