@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! GDAL backend implementing [`sedona_raster::raster_loader::AsyncRasterLoader`].
+//! GDAL reads behind the `sedona.gdal` codec ([`crate::chunk_codec::GdalCodec`]).
 //!
 //! Reads OutDb raster bands whose codec is `sedona.gdal` — `chunk.uri` is
 //! the file and the codec's `band` selects the band — via GDAL's blocking
@@ -96,15 +96,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use arrow_buffer::Buffer;
 use arrow_schema::ArrowError;
-use async_trait::async_trait;
 use datafusion_common::{DataFusionError, Result as DFResult};
 use datafusion_common_runtime::SpawnedTask;
 use futures::StreamExt;
 use futures::stream::FuturesOrdered;
 use sedona_gdal::raster::rasterband::RasterBand;
-use sedona_raster::chunk::GDAL_CODEC;
 use sedona_raster::io_budget::RasterIoBudget;
-use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoadRequest, RasterLoadResult};
+use sedona_raster::raster_loader::{RasterLoadRequest, RasterLoadResult};
 use sedona_raster::traits::is_spatial_dim_pair;
 use sedona_raster::view_entries::ViewEntries;
 use sedona_schema::raster::BandDataType;
@@ -113,12 +111,6 @@ use tokio::sync::oneshot;
 use crate::gdal_common::{
     convert_gdal_err, gdal_codec_band, gdal_to_band_data_type, open_gdal_dataset, with_gdal,
 };
-
-/// Diagnostic name for the GDAL raster loader (reported via
-/// [`AsyncRasterLoader::name`]). The loader is dispatched by the
-/// `sedona.gdal` codec name, so this is an identity label, not a dispatch
-/// key.
-pub const GDAL_FORMAT: &str = "gdal";
 
 /// Maximum bytes a single OutDb load request will produce.
 ///
@@ -132,7 +124,7 @@ pub const GDAL_FORMAT: &str = "gdal";
 /// the override.
 pub const MAX_OUTDB_LOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// GDAL-backed `AsyncRasterLoader`.
+/// Reads bands of files GDAL opens.
 ///
 /// The only state is the I/O budget, which clones share. Datasets are opened
 /// per read and closed when the read returns (see the module docs).
@@ -231,19 +223,13 @@ impl Drop for CancelOnDrop {
     }
 }
 
-#[async_trait]
-impl AsyncRasterLoader for GdalLoader {
-    fn name(&self) -> &str {
-        GDAL_FORMAT
-    }
-
-    /// Bands whose codec is `sedona.gdal`: `chunk.uri` is a file GDAL
-    /// opens, and the codec's `band` selects the band.
-    fn supports_codec(&self, codec: &str) -> bool {
-        codec == GDAL_CODEC
-    }
-
-    async fn load(&self, reqs: &[&RasterLoadRequest]) -> Result<Vec<RasterLoadResult>, ArrowError> {
+impl GdalLoader {
+    /// Read each request's band, GDAL opening `uri` itself: the band of
+    /// the file the request's `sedona.gdal` codec names.
+    pub async fn load(
+        &self,
+        reqs: &[&RasterLoadRequest<'_>],
+    ) -> Result<Vec<RasterLoadResult>, ArrowError> {
         let load_requests = reqs
             .iter()
             .map(|req| self.validate_one(req))

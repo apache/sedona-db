@@ -31,7 +31,7 @@ use axum::http::{Method, header};
 use axum::middleware::{Next, from_fn};
 use axum::response::Response;
 use sedona_raster::chunk::{Codec, ZARR_CODEC, parse_container_codec};
-use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoadRequest};
+use sedona_raster::raster_loader::RasterLoadRequest;
 use sedona_raster::view_entries::{ViewEntries, ViewEntry};
 use sedona_raster_zarr::ZarrLoader;
 use sedona_schema::raster::BandDataType;

@@ -982,7 +982,7 @@ mod tests {
     async fn outdb_tiles_read_only_their_gdal_windows() {
         use crate::gdal_common::with_gdal;
         use sedona_gdal::raster::types::Buffer as GdalBuffer;
-        use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoadRequest};
+        use sedona_raster::raster_loader::RasterLoadRequest;
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("tiles.tif");
         let path = path.to_str().unwrap();

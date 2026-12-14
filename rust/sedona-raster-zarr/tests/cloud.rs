@@ -29,7 +29,7 @@ use axum::Router;
 use object_store::ObjectStore;
 use sedona_raster::array::RasterStructArray;
 use sedona_raster::chunk::parse_container_codec;
-use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoadRequest};
+use sedona_raster::raster_loader::RasterLoadRequest;
 use sedona_raster::traits::RasterRef;
 use sedona_raster_zarr::{
     ZarrChunkReader, ZarrLoader, object_store_for_uri, open_storage_from_uri,

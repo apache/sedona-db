@@ -322,13 +322,6 @@ def fuzz_columns(rng, keys):
 def test_fuzz_ensure_loaded_mixed_zarr_geotiff_indb(tmp_path, seed):
     rng = np.random.default_rng(seed)
     sd, ext, rows, tifs = build_rows(tmp_path, rng)
-    # Reading the groups goes through the chunk reader, not the loader.
-    assert ext.loader.handle_stats() == {
-        "store_hits": 0,
-        "store_misses": 0,
-        "array_hits": 0,
-        "array_misses": 0,
-    }
     sd.create_data_frame(rows).to_view("rows")
     sd.create_data_frame(tifs).to_view("tifs")
 
@@ -416,22 +409,3 @@ def test_fuzz_ensure_loaded_mixed_zarr_geotiff_indb(tmp_path, seed):
 
     # Every source appeared at least once.
     assert len(seen_keys) == rows.num_rows + tifs.num_rows
-
-    # Handle reuse inside the Zarr loader: every distinct array that was
-    # loaded is opened exactly once, the single `file://` store client is
-    # built once and looked up at most once per array lookup (once per
-    # batch, before its arrays are opened), and chunks of one array are
-    # spread over many slices, so later slices reuse the opened array.
-    loaded_arrays = set()
-    for key, nullify in zip(rows["key"].to_pylist(), rows["nullify"].to_pylist()):
-        kind, ids = parse_key(key)
-        if kind == "zarr" and not nullify:
-            loaded_arrays.update((ids[0], a) for a in ids[3:])
-    stats = ext.loader.handle_stats()
-    assert stats["array_misses"] == len(loaded_arrays), stats
-    assert stats["store_misses"] == 1, stats
-    assert (
-        stats["store_hits"] + stats["store_misses"]
-        <= stats["array_hits"] + stats["array_misses"]
-    ), stats
-    assert stats["array_hits"] > 0, stats

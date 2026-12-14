@@ -6258,6 +6258,7 @@ dependencies = [
  "async-trait",
  "criterion",
  "datafusion-common",
+ "datafusion-execution",
  "datafusion-expr",
  "geo-traits",
  "rstest",

@@ -17,8 +17,6 @@
 
 """Tests for Python-backed raster loaders."""
 
-from typing import List
-
 import numpy as np
 import pyarrow as pa
 
@@ -30,16 +28,12 @@ from sedonadb.raster_loader import RasterLoader, RasterLoadResult
 class MockRasterLoader(RasterLoader):
     """A mock raster loader for testing."""
 
-    def __init__(self, name: str = "mock", supported_codecs: List[str] = ("mock",)):
+    def __init__(self, name: str = "mock"):
         self._name = name
-        self._supported_codecs = list(supported_codecs)
         self._load_calls = []
 
     def name(self) -> str:
         return self._name
-
-    def supports_codec(self, codec: str) -> bool:
-        return codec in self._supported_codecs
 
     def load(self, requests):
         """Load raster data - returns mock bytes for testing."""
@@ -59,31 +53,16 @@ class MockRasterLoader(RasterLoader):
 
 
 def test_py_raster_loader_creation():
-    """Test that we can create a PyRasterLoaderWrapper from Python callables."""
-    loader = MockRasterLoader(name="test_loader")
+    """The wrapper carries the codec name the loader decodes."""
+    loader = MockRasterLoader(name="test_codec")
     wrapper = loader.__sedonadb_raster_loader__()
 
-    assert wrapper.name() == "test_loader"
-    assert wrapper.supports_codec("mock") is True
-    assert wrapper.supports_codec("sedona.zarr") is False
-
-
-def test_py_raster_loader_supports_codec():
-    """Test codec support checking."""
-    loader = MockRasterLoader(
-        name="zarr_loader", supported_codecs=["sedona.zarr", "zarr-v3"]
-    )
-    wrapper = loader.__sedonadb_raster_loader__()
-
-    assert wrapper.name() == "zarr_loader"
-    assert wrapper.supports_codec("sedona.zarr") is True
-    assert wrapper.supports_codec("zarr-v3") is True
-    assert wrapper.supports_codec("sedona.gdal") is False
+    assert wrapper.name() == "test_codec"
 
 
 def test_py_raster_loader_registration():
     """Test that rs_ensureloaded invokes a registered Python raster loader."""
-    loader = MockRasterLoader(name="mock_loader", supported_codecs=["test_codec"])
+    loader = MockRasterLoader(name="test_codec")
 
     # Connect and register our mock loader
     sd = sedonadb.connect()
@@ -113,6 +92,7 @@ def test_py_raster_loader_registration():
     assert len(requests) == 1
     req = requests[0]
     assert req.uri == "test://mock/data"
+    assert (req.offset, req.size, req.inline) == (None, None, None)
     assert req.codec_name == "test_codec"
     assert req.codec_configuration == {"level": 3}
     assert req.codecs == '[{"configuration":{"level":3},"name":"test_codec"}]'
@@ -151,7 +131,7 @@ def test_rs_ensureloaded_input_is_partitioned_by_raster_source():
 
     results = {}
     for target_partitions in (1, 4):
-        loader = MockRasterLoader(name="mock_loader", supported_codecs=["test_codec"])
+        loader = MockRasterLoader(name="test_codec")
         sd = sedonadb.connect()
         sd.register(loader)
         sd.sql(
@@ -186,16 +166,6 @@ def test_rs_ensureloaded_input_is_partitioned_by_raster_source():
         )
 
     assert results[4] == results[1]
-
-
-def test_raster_loader_sedonadb_raster_loader_method():
-    """Test that the __sedonadb_raster_loader__ method works correctly."""
-    loader = MockRasterLoader(name="test_loader", supported_codecs=["sedona.zarr"])
-    wrapper = loader.__sedonadb_raster_loader__()
-
-    assert wrapper.name() == "test_loader"
-    assert wrapper.supports_codec("sedona.zarr") is True
-    assert wrapper.supports_codec("sedona.gdal") is False
 
 
 def test_view_entry_creation():

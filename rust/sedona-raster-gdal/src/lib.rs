@@ -54,7 +54,7 @@ pub use gdal_common::{
     GdalBandLayout, GdalBandPlan, band_data_type_to_gdal, bytes_to_f64, gdal_to_band_data_type,
     gdal_type_byte_size, nodata_bytes_to_f64,
 };
-pub use raster_loader::{GDAL_FORMAT, GdalLoader};
+pub use raster_loader::GdalLoader;
 pub use rs_as_geotiff::rs_as_geotiff_udf;
 pub use rs_as_raster::rs_as_raster_udf;
 pub use rs_clip::rs_clip_udf;

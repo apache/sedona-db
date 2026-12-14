@@ -80,34 +80,23 @@ class RasterLoadResult:
 
 
 class RasterLoader:
-    """Abstract base class for Python-backed raster loaders.
+    """Abstract base class for codecs implemented in Python.
 
-    This class provides an interface for implementing custom raster data loaders
-    that can be registered with a SedonaDB context. Subclasses implement the
-    loading logic, and the wrapper is automatically created via
-    `__sedonadb_raster_loader__`.
+    A loader decodes the bands whose first codec is the one it names. Register
+    it with a SedonaDB context via `sd.register(loader)`; a later registration
+    for the same codec name replaces an earlier one, including a built-in codec.
+    Bands whose codecs no registered loader names decode with the standard
+    Zarr codecs.
 
     The loader is invoked during `RS_EnsureLoaded` to materialize out-of-database
     (OutDb) raster references into in-memory data.
     """
 
     def name(self) -> str:
-        """Return the loader name for diagnostics and identification.
+        """Return the name of the codec this loader decodes.
 
         Returns:
-            A string identifier for this loader.
-        """
-        raise NotImplementedError()
-
-    def supports_codec(self, codec: str) -> bool:
-        """Check whether this loader handles bands with the given codec.
-
-        Args:
-            codec: The name of a band's codec (e.g., "sedona.zarr",
-                "sedona.gdal").
-
-        Returns:
-            `True` if this loader can handle the codec, `False` otherwise.
+            A codec name, e.g. `"mycompany.format"`.
         """
         raise NotImplementedError()
 
@@ -117,15 +106,19 @@ class RasterLoader:
         """Load raster data for the given requests.
 
         This method is called to materialize OutDb raster references. Each
-        request contains the URI, shape, view, and data type information needed
-        to load the raster data.
+        request contains the band's chunk, codecs, shape, view, and data type.
 
         Args:
             requests: A sequence of request objects, each with:
-                - `uri`: The source URI for the raster data (the band's
-                  `chunk.uri`)
-                - `codec_name`: The name of the band's codec
-                - `codec_configuration`: The codec's configuration, a `dict`
+                - `uri`: The object to read (the band's `chunk.uri`), or `None`
+                  when the chunk's bytes are inline
+                - `offset`, `size`: The chunk's byte range in `uri`, or `None`
+                  for the whole object
+                - `inline`: The chunk's encoded bytes when held inline, else
+                  `None`
+                - `codec_name`: The name of the band's first codec, this
+                  loader's
+                - `codec_configuration`: That codec's configuration, a `dict`
                 - `codecs`: The band's codecs as a JSON list
                 - `dim_names`: Dimension names
                 - `source_shape`: The shape of the source array
@@ -146,8 +139,4 @@ class RasterLoader:
         This method is called automatically when registering the loader
         with a SedonaDB context via `sd.register(loader)`.
         """
-        return py_raster_loader(
-            self.name,
-            self.supports_codec,
-            self.load,
-        )
+        return py_raster_loader(self.name(), self.load)

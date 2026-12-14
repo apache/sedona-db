@@ -441,7 +441,7 @@ impl InternalContext {
             let wrapper = component
                 .call_method0("__sedonadb_raster_loader__")?
                 .extract::<PyRasterLoaderWrapper>()?;
-            self.inner.register_raster_loader(wrapper.inner);
+            self.inner.register_chunk_codec(wrapper.inner);
             return Ok(());
         } else if component.hasattr("__sedonadb_catalog_list__")? {
             let foreign = Arc::new(import_sedona_ffi_catalog_list(
@@ -485,7 +485,7 @@ impl InternalContext {
             }
             return Ok(());
         } else if let Ok(py_raster_loader) = component.extract::<PyRasterLoaderWrapper>() {
-            self.inner.register_raster_loader(py_raster_loader.inner);
+            self.inner.register_chunk_codec(py_raster_loader.inner);
             return Ok(());
         }
 

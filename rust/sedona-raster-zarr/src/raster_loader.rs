@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Zarr backend implementing [`sedona_raster::raster_loader::AsyncRasterLoader`].
+//! Zarr reads behind the `sedona.zarr` codec ([`crate::ZarrCodec`]).
 //!
 //! Resolves a band's store URI and `sedona.zarr` codec back into a Zarr
 //! array or chunk read.
@@ -38,15 +38,8 @@
 //! over the same group pays neither again. All I/O goes through `zarrs`'s
 //! async API over `object_store`, so nothing blocks the caller's runtime.
 //!
-//! Registered against the per-session
-//! [`RasterLoaderRegistry`](sedona_raster::raster_loader::RasterLoaderRegistry);
-//! the loader claims the `sedona.zarr` codec via `supports_codec`. As an out-of-tree plugin, `sedona-raster-zarr` does
-//! not depend on `sedona` — callers wire the registration themselves from
-//! their `SedonaContext` setup:
-//!
-//! ```ignore
-//! ctx.register_raster_loader(std::sync::Arc::new(sedona_raster_zarr::ZarrLoader::new()));
-//! ```
+//! `SedonaContext` registers the [`crate::ZarrCodec`] that reads through
+//! this loader.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -65,8 +58,8 @@ use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
 use sedona_common::sedona_internal_datafusion_err;
 use sedona_raster::band_builder::MAX_BAND_DATA_LEN;
-use sedona_raster::chunk::{Codec, ZARR_CODEC};
-use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoadRequest, RasterLoadResult};
+use sedona_raster::chunk::Codec;
+use sedona_raster::raster_loader::{RasterLoadRequest, RasterLoadResult};
 use sedona_raster::view_entries::ViewEntries;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zarrs::array::{
@@ -83,11 +76,6 @@ use crate::dtype::zarr_to_band_data_type;
 use crate::source_uri::{
     ZarrAnchor, object_store_for_uri, storage_at, store_client_key, store_prefix,
 };
-
-/// Diagnostic name for the Zarr raster loader (reported via
-/// [`AsyncRasterLoader::name`]). The loader is dispatched by the
-/// `sedona.zarr` codec name.
-pub const ZARR_FORMAT: &str = "zarr";
 
 /// Default I/O budget: chunk reads in flight at once across every
 /// concurrent `load` call on a loader (all partitions together), not per
@@ -800,19 +788,13 @@ fn intern<K: Clone + Eq + Hash>(ids: &mut HashMap<K, usize>, items: &mut Vec<K>,
     id
 }
 
-#[async_trait]
-impl AsyncRasterLoader for ZarrLoader {
-    fn name(&self) -> &str {
-        ZARR_FORMAT
-    }
-
-    /// Bands whose codec is `sedona.zarr`: `chunk.uri` is the store and the
-    /// codec names the array and, optionally, the chunk.
-    fn supports_codec(&self, codec: &str) -> bool {
-        codec == ZARR_CODEC
-    }
-
-    async fn load(&self, reqs: &[&RasterLoadRequest]) -> Result<Vec<RasterLoadResult>, ArrowError> {
+impl ZarrLoader {
+    /// Read each request's array or chunk through the loader's own store
+    /// clients, built from the environment.
+    pub async fn load(
+        &self,
+        reqs: &[&RasterLoadRequest<'_>],
+    ) -> Result<Vec<RasterLoadResult>, ArrowError> {
         let resolve =
             |store_uri: &str| Ok((self.handles.store(store_uri)?, store_prefix(store_uri)?));
         self.load_with(reqs, &resolve).await
@@ -825,7 +807,7 @@ pub(crate) type ResolveStore<'a> =
     &'a (dyn Fn(&str) -> Result<(Arc<dyn ObjectStore>, ObjectPath), ArrowError> + Send + Sync);
 
 impl ZarrLoader {
-    /// [`AsyncRasterLoader::load`], opening each store's storage with
+    /// [`Self::load`], opening each store's storage with
     /// `resolve` (the loader's own stores, or the session's).
     pub(crate) async fn load_with(
         &self,
@@ -1250,7 +1232,7 @@ mod tests {
     use zarrs_filesystem::FilesystemStore;
 
     use crate::source_uri::ZarrAnchor;
-    use sedona_raster::chunk::GDAL_CODEC;
+    use sedona_raster::chunk::{GDAL_CODEC, ZARR_CODEC};
 
     /// A band's `chunk.uri` and `sedona.zarr` codec for one chunk.
     fn chunk_anchor(store_uri: &str, array_path: &str, indices: &[u64]) -> (String, Codec) {

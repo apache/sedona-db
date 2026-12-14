@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use sedona_raster::chunk::{Codec, parse_container_codec};
-use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoadRequest};
+use sedona_raster::raster_loader::RasterLoadRequest;
 use sedona_raster::view_entries::ViewEntries;
 use sedona_raster_zarr::ZarrLoader;
 use sedona_schema::raster::BandDataType;

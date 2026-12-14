@@ -18,9 +18,10 @@
 //! Async byte-loading for schema-OutDb raster bands.
 //!
 //! `sedona-raster` deliberately knows nothing about GDAL, Zarr, or any
-//! other backend. Backends implement [`AsyncRasterLoader`] — declaring which
-//! codec names they handle — and register themselves against an
-//! [`RasterLoaderRegistry`]. The
+//! other backend. Backends implement [`ChunkCodec`] for the codec name
+//! they decode and register against a [`RasterLoaderRegistry`]; bands
+//! whose codecs no implementation claims decode with [`StandardCodecs`].
+//! The
 //! `RS_EnsureLoaded` UDF in the `sedona` crate consumes the registry to
 //! materialise OutDb bands at query time; band accessors
 //! (`BandRef::nd_buffer()` / `contiguous_data()`) do **not** invoke the
@@ -53,7 +54,10 @@ use datafusion_execution::object_store::ObjectStoreRegistry;
 /// Constructed by `RS_EnsureLoaded` once per row from the band's schema
 /// metadata. The lifetime is the request's, not the loader's — borrowed
 /// fields point into the input `RecordBatch` and stay valid for the
-/// duration of the [`AsyncRasterLoader::load`] future.
+/// duration of the load.
+///
+/// The request a container loader (GDAL, Zarr) reads from: its
+/// [`ChunkCodec`] builds one per band from the band's chunk and codec.
 ///
 /// The request carries the band's `view`, but a loader may ignore it: it
 /// returns a [`RasterLoadResult`] that *describes* the bytes it produced
@@ -88,7 +92,7 @@ pub struct RasterLoadRequest<'a> {
     pub data_type: BandDataType,
 }
 
-/// What [`AsyncRasterLoader::load`] returns: the bytes plus the layout they
+/// What [`ChunkCodec::load`] returns: the bytes plus the layout they
 /// are in. Self-describing, so the caller builds the output band from it
 /// without a separate capability flag.
 ///
@@ -126,113 +130,29 @@ impl RasterLoadResult {
     }
 }
 
-/// Backend trait. Implementers live in format-specific crates
-/// (`sedona-raster-gdal`, `sedona-raster-zarr`, …) and are registered
-/// against an [`RasterLoaderRegistry`]; each declares the codec names it
-/// handles via [`AsyncRasterLoader::supports_codec`].
+/// The codec implementations of a session.
 ///
-/// Synchronous backends (e.g. GDAL) wrap their I/O in
-/// `tokio::task::spawn_blocking` inside the impl — the trait itself stays
-/// async-only so the dispatcher (`RS_EnsureLoaded`) can `buffer_unordered`
-/// over many in-flight loads. The result type is
-/// [`arrow_buffer::Buffer`] (not `Vec<u8>`) so backends that already
-/// produce reference-counted bytes (e.g. `object_store` returning
-/// `bytes::Bytes`) hand them off zero-copy, and so the dispatcher can
-/// build the output `BinaryViewArray` directly from collected Buffers
-/// without an extra copy through a `BinaryViewBuilder` block buffer.
-#[async_trait::async_trait]
-pub trait AsyncRasterLoader: Send + Sync + std::fmt::Debug {
-    /// Short name for diagnostics and error messages (e.g. `"gdal"`,
-    /// `"zarr"`).
-    fn name(&self) -> &str;
-
-    /// Whether this loader decodes bands whose codec is named `codec` (e.g.
-    /// `"sedona.gdal"`, `"sedona.zarr"`).
-    fn supports_codec(&self, codec: &str) -> bool;
-
-    /// Fetch the band's bytes, returning a [`RasterLoadResult`] that
-    /// describes the layout produced. A loader that doesn't prune by the
-    /// view returns [`RasterLoadResult::unresolved`] (full source, length
-    /// `Π source_shape × data_type.byte_size()` in C-order over
-    /// `dim_names`). Errors propagate to the caller of `RS_EnsureLoaded`.
-    async fn load(&self, req: &[&RasterLoadRequest]) -> Result<Vec<RasterLoadResult>, ArrowError>;
-}
-
-/// Process-side registry of raster byte loaders.
-///
-/// One registry instance per `SedonaContext`. The owning context wraps it
-/// in `Arc<RwLock<…>>` so extension crates (`sedona-raster-zarr`, future COG /
-/// Icechunk / …) can register their loaders post-construction via a
-/// public `SedonaContext::register_raster_loader` API.
-///
-/// Loaders are held in registration order. A band's codec name is matched
-/// against each loader's [`AsyncRasterLoader::supports_codec`], scanning
-/// **most-recently-registered first** — so a loader registered later wins
-/// for any codec an earlier one also claims.
+/// One registry instance per `SedonaContext`, which wraps it in
+/// `Arc<RwLock<…>>` so extensions can register codecs after construction
+/// (`SedonaContext::register_chunk_codec`). A band's `codecs` resolve
+/// through [`Self::codec_for`].
 #[derive(Debug, Default)]
 pub struct RasterLoaderRegistry {
-    loaders: Vec<Arc<dyn AsyncRasterLoader>>,
     /// Chunk codec implementations by the codec name they claim.
     codecs: HashMap<String, Arc<dyn ChunkCodec>>,
 }
 
 impl RasterLoaderRegistry {
-    /// Construct an empty registry. Compiled-in backends (`sedona-raster-gdal`
-    /// under the `gdal` feature) register themselves from `SedonaContext::new`;
-    /// extension backends register via `SedonaContext::register_raster_loader`.
+    /// An empty registry: every band decodes with [`StandardCodecs`].
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Register a loader. Each loader declares the codecs it handles via
-    /// [`AsyncRasterLoader::supports_codec`]; lookup scans in reverse, so a
-    /// loader registered later takes precedence over an earlier one for any
-    /// codec both accept.
-    pub fn register(&mut self, loader: Arc<dyn AsyncRasterLoader>) {
-        self.loaders.push(loader);
-    }
-
-    /// Find the loader for a codec name. Scans most-recently-registered first
-    /// and returns the first loader whose
-    /// [`AsyncRasterLoader::supports_codec`] accepts it, or `None` when
-    /// nothing does.
-    pub fn get(&self, codec: &str) -> Option<Arc<dyn AsyncRasterLoader>> {
-        self.loaders
-            .iter()
-            .rev()
-            .find(|l| l.supports_codec(codec))
-            .cloned()
-    }
-
-    /// Like [`Self::get`], but returns a planner error naming the codec and
-    /// the registered loaders when nothing accepts it. `RS_EnsureLoaded`
-    /// dispatches through this so the diagnostic points users at the
-    /// install/register step.
-    pub fn get_or_error(
-        &self,
-        codec: &str,
-    ) -> datafusion_common::Result<Arc<dyn AsyncRasterLoader>> {
-        if let Some(loader) = self.get(codec) {
-            return Ok(loader);
-        }
-        let registered = self.loader_names();
-        let registered_msg = if registered.is_empty() {
-            "no raster loaders are registered in this session".to_string()
-        } else {
-            format!("registered loaders: {}", registered.join(", "))
-        };
-        datafusion_common::plan_err!("no raster loader accepts codec {codec:?} — {registered_msg}")
-    }
-
-    /// Names of registered loaders, most-recently-registered first. Useful
-    /// for diagnostics.
-    pub fn loader_names(&self) -> Vec<&str> {
-        self.loaders.iter().rev().map(|l| l.name()).collect()
-    }
-
-    /// True if no loader is registered.
-    pub fn is_empty(&self) -> bool {
-        self.loaders.is_empty()
+    /// Names of the registered codecs, sorted. For diagnostics.
+    pub fn codec_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.codecs.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
     }
 
     /// Register a [`ChunkCodec`] for the codec name it reports, replacing
@@ -279,7 +199,7 @@ impl RasterLoaderRegistryOption {
     }
 
     /// Clone the inner Arc for callers that need their own owning handle
-    /// (e.g. `SedonaContext::register_raster_loader` needs to write
+    /// (e.g. `SedonaContext::register_chunk_codec` needs to write
     /// through the same lock that the config extension exposes for
     /// reads).
     pub fn handle(&self) -> Arc<RwLock<RasterLoaderRegistry>> {
@@ -303,20 +223,20 @@ impl ConfigField for RasterLoaderRegistryOption {
     fn visit<V: Visit>(&self, v: &mut V, key: &str, description: &'static str) {
         let snapshot = match self.0.read() {
             Ok(g) => g
-                .loader_names()
+                .codec_names()
                 .into_iter()
                 .map(String::from)
                 .collect::<Vec<_>>(),
             Err(p) => p
                 .into_inner()
-                .loader_names()
+                .codec_names()
                 .into_iter()
                 .map(String::from)
                 .collect::<Vec<_>>(),
         };
         v.some(
             key,
-            format!("RasterLoaderRegistry {{ loaders: {snapshot:?} }}"),
+            format!("RasterLoaderRegistry {{ codecs: {snapshot:?} }}"),
             description,
         );
     }
@@ -728,187 +648,7 @@ impl ExtensionOptions for RasterLoaderConfig {
 mod tests {
     use super::*;
     use crate::chunk_cache::InMemoryChunkCache;
-    use crate::view_entries::ViewEntries;
-    use std::sync::Mutex;
-
-    /// Minimal in-test loader: records the request and returns a buffer
-    /// of `Π source_shape × byte_size` zeros. Carries a name and the set
-    /// of codecs it claims so registry dispatch can be exercised.
-    #[derive(Debug, Default)]
-    struct MockLoader {
-        name: String,
-        codecs: Vec<String>,
-        seen: Mutex<Vec<(String, Vec<i64>)>>,
-    }
-
-    impl MockLoader {
-        fn new(name: &str, codecs: &[&str]) -> Self {
-            Self {
-                name: name.to_string(),
-                codecs: codecs.iter().map(|s| s.to_string()).collect(),
-                seen: Mutex::default(),
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl AsyncRasterLoader for MockLoader {
-        fn name(&self) -> &str {
-            &self.name
-        }
-
-        fn supports_codec(&self, codec: &str) -> bool {
-            self.codecs.iter().any(|s| s == codec)
-        }
-
-        async fn load(
-            &self,
-            req: &[&RasterLoadRequest],
-        ) -> Result<Vec<RasterLoadResult>, ArrowError> {
-            // This mock loader only supports a single request at a time
-            assert_eq!(req.len(), 1);
-            self.seen
-                .lock()
-                .unwrap()
-                .push((req[0].uri.to_string(), req[0].source_shape.to_vec()));
-            let elements: i64 = req[0].source_shape.iter().copied().product();
-            let len = elements as usize * req[0].data_type.byte_size();
-            Ok(vec![RasterLoadResult::unresolved(
-                Buffer::from_vec(vec![0u8; len]),
-                req[0],
-            )])
-        }
-    }
-
-    #[test]
-    fn registry_starts_empty_and_reports_no_loaders() {
-        let r = RasterLoaderRegistry::new();
-        assert!(r.is_empty());
-        assert!(r.get("sedona.gdal").is_none());
-        assert!(r.loader_names().is_empty());
-    }
-
-    #[test]
-    fn registry_get_returns_loader_that_supports_the_codec() {
-        let mut r = RasterLoaderRegistry::new();
-        r.register(Arc::new(MockLoader::new("mock", &["mock"])));
-        assert!(!r.is_empty());
-        assert!(r.get("mock").is_some());
-        assert!(r.get("sedona.gdal").is_none());
-    }
-
-    #[test]
-    fn registry_get_returns_most_recently_registered_matching_loader() {
-        let mut r = RasterLoaderRegistry::new();
-        let first = Arc::new(MockLoader::new("first", &["mock"]));
-        let second = Arc::new(MockLoader::new("second", &["mock"]));
-        r.register(first.clone());
-        r.register(second.clone());
-        // Both claim "mock"; the reverse scan returns the later registration.
-        let resolved = r.get("mock").unwrap();
-        assert!(Arc::ptr_eq(
-            &(resolved as Arc<dyn AsyncRasterLoader>),
-            &(second as Arc<dyn AsyncRasterLoader>)
-        ));
-    }
-
-    #[test]
-    fn registry_catch_all_yields_to_later_specific_loader() {
-        // Catch-all registered first (accepts every codec); a specific
-        // loader registered after wins for its own codec.
-        #[derive(Debug)]
-        struct CatchAll;
-        #[async_trait::async_trait]
-        impl AsyncRasterLoader for CatchAll {
-            fn name(&self) -> &str {
-                "catch-all"
-            }
-            fn supports_codec(&self, _codec: &str) -> bool {
-                true
-            }
-            async fn load(
-                &self,
-                reqs: &[&RasterLoadRequest],
-            ) -> Result<Vec<RasterLoadResult>, ArrowError> {
-                Ok(reqs
-                    .iter()
-                    .map(|req| {
-                        RasterLoadResult::unresolved(Buffer::from_vec(Vec::<u8>::new()), req)
-                    })
-                    .collect())
-            }
-        }
-
-        let mut r = RasterLoaderRegistry::new();
-        r.register(Arc::new(CatchAll));
-        r.register(Arc::new(MockLoader::new("zarr", &["sedona.zarr"])));
-        assert_eq!(r.get("sedona.zarr").unwrap().name(), "zarr");
-        assert_eq!(r.get("sedona.gdal").unwrap().name(), "catch-all");
-    }
-
-    #[test]
-    fn registry_loader_names_lists_registered_most_recent_first() {
-        let mut r = RasterLoaderRegistry::new();
-        r.register(Arc::new(MockLoader::new("gdal", &[])));
-        r.register(Arc::new(MockLoader::new("zarr", &["sedona.zarr"])));
-        assert_eq!(r.loader_names(), vec!["zarr", "gdal"]);
-    }
-
-    #[tokio::test]
-    async fn loader_load_returns_buffer_of_expected_size() {
-        let loader = MockLoader::default();
-        let codec = Codec::new("mock", Default::default());
-        let req = RasterLoadRequest {
-            uri: "file:///tmp/foo.tif",
-            codec: &codec,
-            dim_names: &["y", "x"],
-            source_shape: &[3, 4],
-            view: &ViewEntries::identity_for_shape(&[3, 4]),
-            data_type: BandDataType::UInt8,
-        };
-        let result = loader.load(&[&req]).await.unwrap();
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].bytes.len(), 12); // 3 × 4 × 1 byte
-        let seen = loader.seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].0, "file:///tmp/foo.tif");
-        assert_eq!(seen[0].1, vec![3, 4]);
-    }
-
-    #[tokio::test]
-    async fn loader_load_through_registry_dispatches_to_correct_backend() {
-        let mut r = RasterLoaderRegistry::new();
-        let gdal = Arc::new(MockLoader::new("gdal", &["sedona.gdal"]));
-        let zarr = Arc::new(MockLoader::new("zarr", &["sedona.zarr"]));
-        r.register(gdal.clone());
-        r.register(zarr.clone());
-
-        let codec = Codec::new("sedona.zarr", Default::default());
-        let req = RasterLoadRequest {
-            uri: "s3://bucket/cube.zarr",
-            codec: &codec,
-            dim_names: &["t", "y", "x"],
-            source_shape: &[2, 3, 4],
-            view: &ViewEntries::identity_for_shape(&[2, 3, 4]),
-            data_type: BandDataType::Float32,
-        };
-        let loader = r.get("sedona.zarr").unwrap();
-        let result = loader.load(&[&req]).await.unwrap();
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].bytes.len(), 2 * 3 * 4 * 4); // Float32 = 4 bytes
-
-        // Dispatched to zarr, not gdal.
-        assert_eq!(zarr.seen.lock().unwrap().len(), 1);
-        assert_eq!(gdal.seen.lock().unwrap().len(), 0);
-    }
-
-    #[test]
-    fn registry_get_missing_codec_returns_none_for_diagnostic_message() {
-        let r = RasterLoaderRegistry::new();
-        // Caller (RS_EnsureLoaded) sees None and can build a diagnostic
-        // listing the registered loaders.
-        assert!(r.get("nonexistent").is_none());
-    }
+    use crate::chunk_codec::ChunkLoadRequest;
 
     #[test]
     fn set_resizes_the_session_budget_and_cache_for_every_snapshot() {
@@ -1036,18 +776,15 @@ mod tests {
         struct RuntimeLoader(#[allow(dead_code)] sedona_common::option::SedonaRuntime);
 
         #[async_trait::async_trait]
-        impl AsyncRasterLoader for RuntimeLoader {
+        impl ChunkCodec for RuntimeLoader {
             fn name(&self) -> &str {
                 "runtime"
             }
 
-            fn supports_format(&self, _format: Option<&str>) -> bool {
-                false
-            }
-
             async fn load(
                 &self,
-                _req: &[&RasterLoadRequest],
+                _reqs: &[&ChunkLoadRequest<'_>],
+                _io: &ChunkIo,
             ) -> Result<Vec<RasterLoadResult>, ArrowError> {
                 unreachable!()
             }
@@ -1067,7 +804,7 @@ mod tests {
             .clone();
         let loader = Arc::new(RuntimeLoader(runtime));
         let weak = Arc::downgrade(&loader);
-        registry.write().unwrap().register(loader);
+        registry.write().unwrap().register_codec(loader);
 
         drop(registry);
         drop(config);

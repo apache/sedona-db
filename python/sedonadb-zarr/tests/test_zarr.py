@@ -319,66 +319,6 @@ def test_materializes_pixels_across_chunks(zarr_group, tile):
             np.testing.assert_array_equal(band.to_numpy(), expected)
 
 
-def test_zarr_loader_supports_codec():
-    """Test codec support checking."""
-    loader = sedonadb_zarr.ZarrRasterLoader()
-    assert loader.supports_codec("sedona.zarr") is True
-    assert loader.supports_codec("zarr") is False
-    assert loader.supports_codec("sedona.gdal") is False
-    assert "ZarrRasterLoader" in repr(loader)
-
-
-def test_zarr_loader_io_concurrency_is_configurable():
-    assert sedonadb_zarr.ZarrRasterLoader().io_concurrency() > 0
-    assert sedonadb_zarr.ZarrRasterLoader(io_concurrency=3).io_concurrency() == 3
-
-    sd = sedonadb.connect()
-    ext = sedonadb_zarr.ZarrExtension(io_concurrency=5)
-    sd.register(ext)
-    assert ext.loader.io_concurrency() == 5
-
-
-def test_zarr_loader_handle_stats_start_at_zero():
-    loader = sedonadb_zarr.ZarrRasterLoader()
-    assert loader.handle_stats() == {
-        "store_hits": 0,
-        "store_misses": 0,
-        "array_hits": 0,
-        "array_misses": 0,
-    }
-
-
-@pytest.mark.parametrize("tile", [False, True], ids=["untiled", "tiled"])
-def test_zarr_extension_reports_handle_reuse_across_calls(zarr_group, tile):
-    sd = sedonadb.connect()
-    ext = sedonadb_zarr.ZarrExtension()
-    assert ext.loader is None
-    sd.register(ext)
-    assert isinstance(ext.loader, sedonadb_zarr.ZarrRasterLoader)
-
-    # This test counts loader calls, so the host's chunk cache must not
-    # serve the second query: with it on, the loader is never called again.
-    sd.sql("SET sedona.raster.cache_max_bytes = 0").execute()
-    t = sd.read(f"file://{zarr_group}", format="zarr", options={"tile": tile})
-
-    def load_all():
-        tab = t.select(raster=t.raster.funcs.rs_ensureloaded()).to_arrow_table()
-        assert tab.num_rows == (2 if tile else 1)
-
-    load_all()
-    first = ext.loader.handle_stats()
-    # The one array in the group is opened once and its client built once.
-    assert first["array_misses"] == 1
-    assert first["store_misses"] == 1
-
-    load_all()
-    second = ext.loader.handle_stats()
-    # The second query reuses the opened array and builds no new client.
-    assert second["array_hits"] > first["array_hits"]
-    assert second["array_misses"] == first["array_misses"]
-    assert second["store_misses"] == 1
-
-
 @pytest.mark.parametrize(
     "numpy_dtype",
     [

@@ -39,6 +39,6 @@ pub use chunk_codec::ZarrCodec;
 pub use loader::ZarrChunkReader;
 pub use raster_loader::{
     DEFAULT_ARRAY_HANDLE_CAPACITY, DEFAULT_ARRAY_HANDLE_TTL, DEFAULT_LOAD_CONCURRENCY, HandleStats,
-    ZARR_FORMAT, ZarrLoader,
+    ZarrLoader,
 };
 pub use source_uri::{object_store_for_uri, open_storage_from_uri};
