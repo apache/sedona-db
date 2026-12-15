@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use libloading::Library;
 
@@ -224,20 +226,38 @@ fn load_all_symbols(lib: &Library, api: &mut SedonaGdalApi) -> Result<(), GdalIn
     Ok(())
 }
 
+// Keep loaded libraries alive for the process lifetime, including when symbol
+// validation fails. PROJ/GDAL dependencies can register pthread_atfork callbacks
+// that survive dlclose() on macOS. Unloading a configuration probe then leaves
+// fork() calling unmapped code (for example when RStudio starts a subprocess).
+// Cache by path so repeated probes and thread-local contexts reuse the handle.
+static LIBRARIES: OnceLock<Mutex<HashMap<PathBuf, Arc<Library>>>> = OnceLock::new();
+
 /// Load a GDAL shared library from `path` and populate a [`SedonaGdalApi`] struct.
-///
-/// Returns the `(Library, SedonaGdalApi)` pair. The caller is responsible for
-/// keeping the `Library` alive for the lifetime of the function pointers.
+/// The library remains loaded even after the returned handle is dropped.
 pub(crate) fn load_gdal_from_path(
     path: &Path,
-) -> Result<(Library, SedonaGdalApi), GdalInitLibraryError> {
-    let lib = unsafe { Library::new(path.as_os_str()) }.map_err(|e| {
-        GdalInitLibraryError::LibraryError(format!(
-            "Failed to load GDAL library from {}: {}",
-            path.display(),
-            e
-        ))
-    })?;
+) -> Result<(Arc<Library>, SedonaGdalApi), GdalInitLibraryError> {
+    let mut libraries = LIBRARIES
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|e| {
+            GdalInitLibraryError::LibraryError(format!("Failed to lock GDAL library cache: {e}"))
+        })?;
+    let lib = if let Some(lib) = libraries.get(path) {
+        lib.clone()
+    } else {
+        let lib = Arc::new(unsafe { Library::new(path.as_os_str()) }.map_err(|e| {
+            GdalInitLibraryError::LibraryError(format!(
+                "Failed to load GDAL library from {}: {}",
+                path.display(),
+                e
+            ))
+        })?);
+        libraries.insert(path.to_path_buf(), lib.clone());
+        lib
+    };
+    drop(libraries);
 
     let mut api = SedonaGdalApi::default();
     load_all_symbols(&lib, &mut api)?;

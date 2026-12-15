@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use libloading::Library;
 
@@ -80,18 +82,36 @@ fn load_all_symbols(lib: &Library, api: &mut ProjApi) -> Result<(), SedonaProjEr
     Ok(())
 }
 
+// Keep loaded libraries alive for the process lifetime, including when symbol
+// validation fails. PROJ/GDAL dependencies can register pthread_atfork callbacks
+// that survive dlclose() on macOS. Unloading a configuration probe then leaves
+// fork() calling unmapped code (for example when RStudio starts a subprocess).
+// Cache by path so repeated probes and thread-local contexts reuse the handle.
+static LIBRARIES: OnceLock<Mutex<HashMap<PathBuf, Arc<Library>>>> = OnceLock::new();
+
 /// Load a PROJ shared library from `path` and populate a [`ProjApi`] struct.
-///
-/// Returns the `(Library, ProjApi)` pair. The caller is responsible for
-/// keeping the `Library` alive for the lifetime of the function pointers.
-pub(crate) fn load_proj_from_path(path: &Path) -> Result<(Library, ProjApi), SedonaProjError> {
-    let lib = unsafe { Library::new(path.as_os_str()) }.map_err(|e| {
-        SedonaProjError::LibraryError(format!(
-            "Failed to load PROJ library from {}: {}",
-            path.display(),
-            e
-        ))
-    })?;
+/// The library remains loaded even after the returned handle is dropped.
+pub(crate) fn load_proj_from_path(path: &Path) -> Result<(Arc<Library>, ProjApi), SedonaProjError> {
+    let mut libraries = LIBRARIES
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|e| {
+            SedonaProjError::LibraryError(format!("Failed to lock PROJ library cache: {e}"))
+        })?;
+    let lib = if let Some(lib) = libraries.get(path) {
+        lib.clone()
+    } else {
+        let lib = Arc::new(unsafe { Library::new(path.as_os_str()) }.map_err(|e| {
+            SedonaProjError::LibraryError(format!(
+                "Failed to load PROJ library from {}: {}",
+                path.display(),
+                e
+            ))
+        })?);
+        libraries.insert(path.to_path_buf(), lib.clone());
+        lib
+    };
+    drop(libraries);
 
     let mut api = ProjApi::default();
     load_all_symbols(&lib, &mut api)?;
