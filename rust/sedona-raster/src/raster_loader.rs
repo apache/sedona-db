@@ -32,10 +32,10 @@ use std::sync::{Arc, RwLock};
 use arrow_buffer::Buffer;
 use arrow_schema::ArrowError;
 use datafusion_common::config::{
-    ConfigEntry, ConfigExtension, ConfigField, ConfigOptions, ExtensionOptions, Visit,
+    ConfigEntry, ConfigExtension, ConfigField, ConfigOptions, ExtensionOptions, Extensions, Visit,
 };
 use datafusion_common::{Result as DFResult, config_err};
-use sedona_common::option::RasterResources;
+use sedona_common::option::{RasterResources, SedonaOptions};
 use sedona_schema::raster::BandDataType;
 
 use crate::chunk_cache::{NoChunkCache, RasterChunkCache};
@@ -304,6 +304,9 @@ impl ConfigField for RasterLoaderRegistryOption {
 /// consumed by the `RS_EnsureLoaded` async UDF at dispatch time
 /// via `args.config_options.extensions.get::<RasterLoaderConfig>()`.
 ///
+/// Install it with [`RasterLoaderConfig::install`] so `SET` resizes the
+/// session's budget and cache.
+///
 /// The PREFIX namespace is `sedona.raster_loader` — kept separate from
 /// `sedona`'s main `SedonaOptions` extension because this lives in
 /// `sedona-raster` (which is upstream of `sedona-common` in the
@@ -353,6 +356,21 @@ impl RasterLoaderConfig {
     pub fn io_budget(&self) -> RasterIoBudget {
         self.io_budget.0.clone()
     }
+
+    /// Insert this config into a session's `extensions` and attach it to
+    /// the session's [`SedonaOptions`] runtime as its [`RasterResources`],
+    /// so `SET sedona.raster.io_concurrency` and
+    /// `SET sedona.raster.cache_max_bytes` resize the budget and cache.
+    /// Insert [`SedonaOptions`] first. A config inserted any other way keeps
+    /// the sizes it was built with.
+    pub fn install(self, extensions: &mut Extensions) {
+        if let Some(options) = extensions.get_mut::<SedonaOptions>() {
+            options.runtime = options
+                .runtime
+                .with_raster_resources(Arc::new(self.clone()));
+        }
+        extensions.insert(self);
+    }
 }
 
 /// `SET sedona.raster.io_concurrency` and `SET sedona.raster.cache_max_bytes`
@@ -370,8 +388,9 @@ impl RasterResources for RasterLoaderConfig {
 
 /// The session's [`RasterIoBudget`], or `None` when the session carries no
 /// [`RasterLoaderConfig`] (a bare DataFusion context). Its limit is
-/// `sedona.raster.io_concurrency`, kept current by `SET` (see
-/// [`RasterResources`]), so reading it here never resizes it.
+/// `sedona.raster.io_concurrency`, kept current by `SET` when the config was
+/// installed with [`RasterLoaderConfig::install`], so reading it here never
+/// resizes it.
 pub fn io_budget_from_config(config: &ConfigOptions) -> Option<RasterIoBudget> {
     Some(config.extensions.get::<RasterLoaderConfig>()?.io_budget())
 }
@@ -544,7 +563,6 @@ mod tests {
     use super::*;
     use crate::chunk_cache::InMemoryChunkCache;
     use crate::view_entries::ViewEntries;
-    use sedona_common::option::SedonaOptions;
     use std::sync::Mutex;
 
     /// Minimal in-test loader: records the request and returns a buffer
@@ -729,20 +747,15 @@ mod tests {
         let mut config = ConfigOptions::new();
         assert!(io_budget_from_config(&config).is_none());
 
-        // A session's wiring: SedonaContext attaches its loader config to
-        // the runtime as the resources `SET` resizes.
+        // A session's wiring, as SedonaContext does it.
         let budget = RasterIoBudget::new(32);
         let cache: Arc<dyn RasterChunkCache> = Arc::new(InMemoryChunkCache::new(1024));
         let loader_config =
             RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
                 .with_cache(Arc::clone(&cache))
                 .with_io_budget(budget.clone());
-        let mut opts = SedonaOptions::default();
-        opts.runtime = opts
-            .runtime
-            .with_raster_resources(Arc::new(loader_config.clone()));
-        config.extensions.insert(opts);
-        config.extensions.insert(loader_config);
+        config.extensions.insert(SedonaOptions::default());
+        loader_config.install(&mut config.extensions);
         // A query planned now keeps this snapshot of the options.
         let planned = config.clone();
 

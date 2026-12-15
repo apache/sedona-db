@@ -821,16 +821,11 @@ mod tests {
         use std::sync::RwLock;
 
         let session = RasterIoBudget::default();
-        let loader_config =
-            RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
-                .with_io_budget(session.clone());
-        let mut opts = SedonaOptions::default();
-        opts.runtime = opts
-            .runtime
-            .with_raster_resources(Arc::new(loader_config.clone()));
         let mut config = ConfigOptions::new();
-        config.extensions.insert(opts);
-        config.extensions.insert(loader_config);
+        config.extensions.insert(SedonaOptions::default());
+        RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
+            .with_io_budget(session.clone())
+            .install(&mut config.extensions);
         config.set("sedona.raster.io_concurrency", "3").unwrap();
 
         let kernel = RsFromPath::default();

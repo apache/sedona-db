@@ -438,19 +438,15 @@ impl SedonaContext {
         // through it as they happen. Each query reads its options from the
         // snapshot taken when it was planned, and none of them resizes
         // anything, so a query planned before a `SET` cannot undo it.
-        let loader_config =
-            RasterLoaderConfig::from_handle(Arc::clone(&out.raster_loader_registry))
-                .with_cache(Arc::clone(&out.raster_chunk_cache))
-                .with_io_budget(out.raster_io_budget.clone());
         let options = extensions
-            .get_mut::<SedonaOptions>()
+            .get::<SedonaOptions>()
             .expect("SedonaOptions was installed above");
         out.raster_io_budget
             .set_limit(options.raster.io_concurrency);
-        options.runtime = options
-            .runtime
-            .with_raster_resources(Arc::new(loader_config.clone()));
-        extensions.insert(loader_config);
+        RasterLoaderConfig::from_handle(Arc::clone(&out.raster_loader_registry))
+            .with_cache(Arc::clone(&out.raster_chunk_cache))
+            .with_io_budget(out.raster_io_budget.clone())
+            .install(extensions);
         drop(state);
 
         // Register the RS_EnsureLoaded UDF. It pulls the registry out of
@@ -2451,13 +2447,13 @@ mod tests {
             async move { ctx.sql(&sql).await.unwrap().collect().await.unwrap() }
         };
 
-        // RS_FromPath applies the setting before it opens.
+        // SET resizes the budget that RS_FromPath opens files under.
         run("SET sedona.raster.io_concurrency = 3".to_string()).await;
         run(format!("SELECT RS_Width(RS_FromPath('{path}'))")).await;
         assert_eq!(budget.limit(), 3);
         assert!(budget.peak_in_use() >= 1);
 
-        // So does RS_EnsureLoaded, before the GDAL loader reads pixels.
+        // And the one the GDAL loader reads pixels under for RS_EnsureLoaded.
         run("SET sedona.raster.io_concurrency = 5".to_string()).await;
         run(format!("SELECT RS_EnsureLoaded(RS_FromPath('{path}'))")).await;
         assert_eq!(budget.limit(), 5);

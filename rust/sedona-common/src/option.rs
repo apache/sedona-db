@@ -349,10 +349,15 @@ impl ExtensionOptions for SedonaOptions {
 
         // Resize the session's shared raster resources now. Query snapshots
         // never resize them, so a query planned before this SET cannot undo it.
+        // Match the first two key segments, as `ConfigField::set` does: a
+        // scalar option ignores the rest of the key.
         if let Some(resources) = self.runtime.raster_resources() {
-            match key {
-                "raster.io_concurrency" => resources.set_io_concurrency(self.raster.io_concurrency),
-                "raster.cache_max_bytes" => {
+            let mut path = key.splitn(3, '.');
+            match (path.next(), path.next()) {
+                (Some("raster"), Some("io_concurrency")) => {
+                    resources.set_io_concurrency(self.raster.io_concurrency)
+                }
+                (Some("raster"), Some("cache_max_bytes")) => {
                     resources.set_cache_max_bytes(self.raster.cache_max_bytes)
                 }
                 _ => {}
@@ -582,7 +587,14 @@ pub struct SedonaRuntime {
 /// (SQL `SET`) resizes the resources through this handle as it happens.
 /// Every snapshot shares the handle and none of them resizes anything, so a
 /// query planned before a `SET` sees the new size and cannot restore the
-/// old one. Writing the option fields directly does not resize anything.
+/// old one.
+///
+/// Every copy of the options holds the same handle, so a `set` on any copy
+/// resizes the session's resources: a config from
+/// `SessionContext::copied_config`, or a `SessionContext` built from this
+/// session's state, resizes them too while the original session's own
+/// option values stay as they were. Writing the option fields directly does
+/// not resize anything.
 pub trait RasterResources: std::fmt::Debug + Send + Sync {
     /// Resize the I/O budget to `limit` file operations in flight.
     fn set_io_concurrency(&self, limit: usize);
@@ -909,14 +921,25 @@ mod tests {
 
         config.set("sedona.raster.io_concurrency", "3").unwrap();
         config.set("sedona.raster.cache_max_bytes", "0").unwrap();
+        // The option ignores trailing key segments, so the resize does too.
+        config
+            .set("sedona.raster.io_concurrency.extra", "4")
+            .unwrap();
         // Other options and values that do not parse resize nothing.
         config.set("sedona.ffi.use_async", "false").unwrap();
+        config
+            .set("sedona.raster.io_concurrency_x", "5")
+            .unwrap_err();
         config
             .set("sedona.raster.io_concurrency", "many")
             .unwrap_err();
         assert_eq!(
             *resources.0.lock().unwrap(),
-            vec![("io_concurrency", 3), ("cache_max_bytes", 0)]
+            vec![
+                ("io_concurrency", 3),
+                ("cache_max_bytes", 0),
+                ("io_concurrency", 4)
+            ]
         );
 
         // A snapshot taken before the SET holds the same resources.

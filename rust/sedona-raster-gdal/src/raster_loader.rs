@@ -1266,20 +1266,14 @@ mod tests {
 
         for limit in [1, 3] {
             // A session's wiring: one budget, handed to the loader and to
-            // the config extension `RS_FromPath` reads it from, which `SET`
-            // resizes through the runtime.
+            // the config extension `RS_FromPath` reads it from.
             let budget = RasterIoBudget::default();
             let loader = GdalLoader::new().with_budget(budget.clone());
-            let loader_config =
-                RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
-                    .with_io_budget(budget.clone());
-            let mut opts = SedonaOptions::default();
-            opts.runtime = opts
-                .runtime
-                .with_raster_resources(Arc::new(loader_config.clone()));
             let mut config = ConfigOptions::new();
-            config.extensions.insert(opts);
-            config.extensions.insert(loader_config);
+            config.extensions.insert(SedonaOptions::default());
+            RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
+                .with_io_budget(budget.clone())
+                .install(&mut config.extensions);
             config
                 .set("sedona.raster.io_concurrency", &limit.to_string())
                 .unwrap();
@@ -1359,15 +1353,15 @@ mod tests {
             .iter()
             .map(|uri| uri.trim_end_matches("#band=1").to_string())
             .collect();
-        let budget = RasterIoBudget::new(1);
+        let budget = RasterIoBudget::default();
         let loader = GdalLoader::new().with_budget(budget.clone());
         let mut config = ConfigOptions::new();
         config.extensions.insert(SedonaOptions::default());
-        config.extensions.insert(
-            RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
-                .with_io_budget(budget.clone()),
-        );
+        RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
+            .with_io_budget(budget.clone())
+            .install(&mut config.extensions);
         config.set("sedona.raster.io_concurrency", "1").unwrap();
+        assert_eq!(budget.limit(), 1);
         // Held elsewhere, so both the load and `RS_FromPath` have to wait.
         let held = budget.try_acquire().unwrap();
 
