@@ -3911,13 +3911,13 @@ dependencies = [
 
 [[package]]
 name = "las"
-version = "0.11.1"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "987ee68552c50b61259b693e8b4f57b948990754d9ac401ea33cf392b551a018"
+checksum = "799974195021201c8f42115f128c15aa59ea1c18d094528a304e0069adfbdc94"
 dependencies = [
  "byteorder",
  "chrono",
- "laz 0.13.0",
+ "laz",
  "log",
  "num-traits",
  "thiserror 2.0.20",
@@ -3933,16 +3933,6 @@ dependencies = [
  "las 0.9.11",
  "log",
  "thiserror 2.0.20",
-]
-
-[[package]]
-name = "laz"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a1bd8242fad6a61a7520b73d072ddf63dff1f3680e3f5c157b1dc6e8e5ab2ec"
-dependencies = [
- "byteorder",
- "num-traits",
 ]
 
 [[package]]
@@ -6168,9 +6158,9 @@ dependencies = [
  "futures",
  "geoarrow-array",
  "geoarrow-schema",
- "las 0.11.1",
+ "las 0.11.3",
  "las-crs",
- "laz 0.14.0",
+ "laz",
  "object_store",
  "rayon",
  "sedona",
