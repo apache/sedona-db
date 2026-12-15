@@ -35,7 +35,7 @@ use datafusion_common::config::{
     ConfigEntry, ConfigExtension, ConfigField, ConfigOptions, ExtensionOptions, Visit,
 };
 use datafusion_common::{Result as DFResult, config_err};
-use sedona_common::option::SedonaOptions;
+use sedona_common::option::RasterResources;
 use sedona_schema::raster::BandDataType;
 
 use crate::chunk_cache::{NoChunkCache, RasterChunkCache};
@@ -355,25 +355,31 @@ impl RasterLoaderConfig {
     }
 }
 
-/// The session's [`RasterIoBudget`], with `sedona.raster.io_concurrency`
-/// applied so a `SET` takes effect on the next call, or `None` when the
-/// session carries no [`RasterLoaderConfig`] (a bare DataFusion context).
-/// Every user of the budget calls this before taking a permit.
-pub fn io_budget_from_config(config: &ConfigOptions) -> Option<RasterIoBudget> {
-    let budget = config.extensions.get::<RasterLoaderConfig>()?.io_budget();
-    if let Some(opts) = config.extensions.get::<SedonaOptions>() {
-        let limit = opts.raster.io_concurrency.max(1);
-        if budget.limit() != limit {
-            budget.set_limit(limit);
-        }
+/// `SET sedona.raster.io_concurrency` and `SET sedona.raster.cache_max_bytes`
+/// resize the session's budget and cache through this impl, which the
+/// session attaches to its `SedonaRuntime`.
+impl RasterResources for RasterLoaderConfig {
+    fn set_io_concurrency(&self, limit: usize) {
+        self.io_budget().set_limit(limit);
     }
-    Some(budget)
+
+    fn set_cache_max_bytes(&self, max_bytes: usize) {
+        self.cache().set_max_bytes(max_bytes);
+    }
+}
+
+/// The session's [`RasterIoBudget`], or `None` when the session carries no
+/// [`RasterLoaderConfig`] (a bare DataFusion context). Its limit is
+/// `sedona.raster.io_concurrency`, kept current by `SET` (see
+/// [`RasterResources`]), so reading it here never resizes it.
+pub fn io_budget_from_config(config: &ConfigOptions) -> Option<RasterIoBudget> {
+    Some(config.extensions.get::<RasterLoaderConfig>()?.io_budget())
 }
 
 /// `ConfigField`-shaped handle to the session's [`RasterIoBudget`], so it
 /// rides in the same `ConfigOptions` extension as the loader registry.
 /// Compares by identity; SQL cannot set it (the limit is
-/// `sedona.raster.io_concurrency`, applied by [`io_budget_from_config`]).
+/// `sedona.raster.io_concurrency`, applied by `SET`).
 #[derive(Debug, Clone, Default)]
 pub struct RasterIoBudgetOption(RasterIoBudget);
 
@@ -405,7 +411,7 @@ impl ConfigField for RasterIoBudgetOption {
 /// rides in the same `ConfigOptions` extension as the loader registry and
 /// is reachable from `RS_EnsureLoaded`. Defaults to a [`NoChunkCache`].
 /// Compares by identity; SQL cannot set it (the budget is
-/// `sedona.raster.cache_max_bytes`, applied to the cache at dispatch time).
+/// `sedona.raster.cache_max_bytes`, applied by `SET`).
 #[derive(Debug, Clone)]
 pub struct RasterChunkCacheOption(Arc<dyn RasterChunkCache>);
 
@@ -536,7 +542,9 @@ impl ExtensionOptions for RasterLoaderConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chunk_cache::InMemoryChunkCache;
     use crate::view_entries::ViewEntries;
+    use sedona_common::option::SedonaOptions;
     use std::sync::Mutex;
 
     /// Minimal in-test loader: records the request and returns a buffer
@@ -717,28 +725,39 @@ mod tests {
     }
 
     #[test]
-    fn io_budget_from_config_applies_the_session_setting() {
+    fn set_resizes_the_session_budget_and_cache_for_every_snapshot() {
         let mut config = ConfigOptions::new();
         assert!(io_budget_from_config(&config).is_none());
 
+        // A session's wiring: SedonaContext attaches its loader config to
+        // the runtime as the resources `SET` resizes.
         let budget = RasterIoBudget::new(32);
-        config.extensions.insert(
+        let cache: Arc<dyn RasterChunkCache> = Arc::new(InMemoryChunkCache::new(1024));
+        let loader_config =
             RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
-                .with_io_budget(budget.clone()),
-        );
-        // Without SedonaOptions the budget keeps its size.
-        let found = io_budget_from_config(&config).unwrap();
-        assert!(found.ptr_eq(&budget));
-        assert_eq!(budget.limit(), 32);
+                .with_cache(Arc::clone(&cache))
+                .with_io_budget(budget.clone());
+        let mut opts = SedonaOptions::default();
+        opts.runtime = opts
+            .runtime
+            .with_raster_resources(Arc::new(loader_config.clone()));
+        config.extensions.insert(opts);
+        config.extensions.insert(loader_config);
+        // A query planned now keeps this snapshot of the options.
+        let planned = config.clone();
 
-        config.extensions.insert(SedonaOptions::default());
         config.set("sedona.raster.io_concurrency", "5").unwrap();
-        assert!(io_budget_from_config(&config).unwrap().ptr_eq(&budget));
+        config.set("sedona.raster.cache_max_bytes", "0").unwrap();
         assert_eq!(budget.limit(), 5);
         assert_eq!(budget.available(), 5);
+        assert_eq!(cache.max_bytes(), 0);
+
+        // The older query sees the new limit and does not restore its own.
+        assert_eq!(io_budget_from_config(&planned).unwrap().limit(), 5);
+        assert_eq!(budget.limit(), 5);
+        assert_eq!(cache.max_bytes(), 0);
 
         config.set("sedona.raster.io_concurrency", "0").unwrap();
-        io_budget_from_config(&config).unwrap();
         assert_eq!(budget.limit(), 1);
 
         // The budget shows up among the extension's entries.

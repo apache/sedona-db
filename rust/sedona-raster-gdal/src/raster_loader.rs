@@ -1253,9 +1253,7 @@ mod tests {
         use datafusion_expr::ColumnarValue;
         use sedona_common::option::SedonaOptions;
         use sedona_expr::scalar_udf::SedonaScalarKernel;
-        use sedona_raster::raster_loader::{
-            RasterLoaderConfig, RasterLoaderRegistry, io_budget_from_config,
-        };
+        use sedona_raster::raster_loader::{RasterLoaderConfig, RasterLoaderRegistry};
         use sedona_schema::datatypes::SedonaType;
         use std::sync::RwLock;
 
@@ -1268,20 +1266,23 @@ mod tests {
 
         for limit in [1, 3] {
             // A session's wiring: one budget, handed to the loader and to
-            // the config extension `RS_FromPath` reads it from.
+            // the config extension `RS_FromPath` reads it from, which `SET`
+            // resizes through the runtime.
             let budget = RasterIoBudget::default();
             let loader = GdalLoader::new().with_budget(budget.clone());
-            let mut config = ConfigOptions::new();
-            config.extensions.insert(SedonaOptions::default());
-            config.extensions.insert(
+            let loader_config =
                 RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
-                    .with_io_budget(budget.clone()),
-            );
+                    .with_io_budget(budget.clone());
+            let mut opts = SedonaOptions::default();
+            opts.runtime = opts
+                .runtime
+                .with_raster_resources(Arc::new(loader_config.clone()));
+            let mut config = ConfigOptions::new();
+            config.extensions.insert(opts);
+            config.extensions.insert(loader_config);
             config
                 .set("sedona.raster.io_concurrency", &limit.to_string())
                 .unwrap();
-            // What `RS_EnsureLoaded` does before it calls the loader.
-            io_budget_from_config(&config).unwrap();
             let config = Arc::new(config);
             let kernel = Arc::new(RsFromPath::default());
 

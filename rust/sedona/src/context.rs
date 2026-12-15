@@ -339,11 +339,11 @@ impl SedonaContext {
     }
 
     fn finish_new(ctx: SessionContext, dynamic_object_store: bool) -> Result<Self> {
-        // The cache's budget comes from `sedona.raster.cache_max_bytes`
+        // The cache's budget starts at `sedona.raster.cache_max_bytes`
         // (derived above under a memory limit, the default otherwise) and
-        // is re-read at every `RS_EnsureLoaded` call, so `SET` applies
-        // live. Every cached allocation is claimed from the session's
-        // memory pool for as long as any holder keeps it alive.
+        // follows `SET` from then on (see below). Every cached allocation is
+        // claimed from the session's memory pool for as long as any holder
+        // keeps it alive.
         let cache_max_bytes = ctx
             .state()
             .config()
@@ -430,16 +430,27 @@ impl SedonaContext {
         // The same extension carries the session's I/O budget, which the GDAL
         // loader registered below also draws on, so `RS_FromPath`'s header
         // opens and the loader's pixel reads are capped together. Its limit
-        // starts at `sedona.raster.io_concurrency` and is re-read at every
-        // call that uses it, so `SET` applies live.
-        if let Some(opts) = extensions.get::<SedonaOptions>() {
-            out.raster_io_budget.set_limit(opts.raster.io_concurrency);
-        }
-        extensions.insert(
+        // starts at `sedona.raster.io_concurrency`.
+        //
+        // The runtime holds the extension too, as the session's
+        // `RasterResources`: `SET sedona.raster.io_concurrency` and
+        // `SET sedona.raster.cache_max_bytes` resize the budget and the cache
+        // through it as they happen. Each query reads its options from the
+        // snapshot taken when it was planned, and none of them resizes
+        // anything, so a query planned before a `SET` cannot undo it.
+        let loader_config =
             RasterLoaderConfig::from_handle(Arc::clone(&out.raster_loader_registry))
                 .with_cache(Arc::clone(&out.raster_chunk_cache))
-                .with_io_budget(out.raster_io_budget.clone()),
-        );
+                .with_io_budget(out.raster_io_budget.clone());
+        let options = extensions
+            .get_mut::<SedonaOptions>()
+            .expect("SedonaOptions was installed above");
+        out.raster_io_budget
+            .set_limit(options.raster.io_concurrency);
+        options.runtime = options
+            .runtime
+            .with_raster_resources(Arc::new(loader_config.clone()));
+        extensions.insert(loader_config);
         drop(state);
 
         // Register the RS_EnsureLoaded UDF. It pulls the registry out of
@@ -587,7 +598,8 @@ impl SedonaContext {
 
     /// The session's cache of loaded OutDb band bytes: inspect its
     /// [`stats`](RasterChunkCache::stats) or [`clear`](RasterChunkCache::clear)
-    /// it. Its budget is `sedona.raster.cache_max_bytes`.
+    /// it. Its budget follows `sedona.raster.cache_max_bytes`, resized by
+    /// each `SET`.
     pub fn raster_chunk_cache(&self) -> &Arc<dyn RasterChunkCache> {
         &self.raster_chunk_cache
     }
@@ -595,7 +607,7 @@ impl SedonaContext {
     /// The session's budget of blocking raster file operations in flight:
     /// the GDAL loader's pixel reads and `RS_FromPath`'s header opens both
     /// take a permit from it per file. Its limit follows
-    /// `sedona.raster.io_concurrency`, applied at the next call that uses it.
+    /// `sedona.raster.io_concurrency`, resized by each `SET`.
     /// Exposed for observability ([`in_use`](RasterIoBudget::in_use),
     /// [`peak_in_use`](RasterIoBudget::peak_in_use)).
     pub fn raster_io_budget(&self) -> &RasterIoBudget {
@@ -2512,8 +2524,7 @@ mod tests {
         // The pool is charged for the cached allocation while it lives.
         assert_eq!(ctx.ctx.runtime_env().memory_pool.reserved(), 32);
 
-        // Disabling the cache from SQL takes effect on the next call and
-        // drops what was held.
+        // Disabling the cache from SQL drops what was held at once.
         ctx.ctx
             .sql("SET sedona.raster.cache_max_bytes = 0")
             .await
@@ -2521,10 +2532,66 @@ mod tests {
             .collect()
             .await
             .unwrap();
+        assert_eq!(ctx.raster_chunk_cache().stats().entries, 0);
+        assert_eq!(ctx.ctx.runtime_env().memory_pool.reserved(), 0);
         run(&ctx).await;
         assert_eq!(loader.requests.load(Ordering::Relaxed), 2);
         assert_eq!(ctx.raster_chunk_cache().stats().entries, 0);
         assert_eq!(ctx.ctx.runtime_env().memory_pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_query_planned_before_set_keeps_the_new_raster_limits() {
+        use arrow_buffer::Buffer;
+        use sedona_raster::raster_loader::{
+            AsyncRasterLoader, RasterLoadRequest, RasterLoadResult,
+        };
+
+        /// Serves every band with the same bytes.
+        #[derive(Debug)]
+        struct ConstantLoader;
+        #[async_trait]
+        impl AsyncRasterLoader for ConstantLoader {
+            fn name(&self) -> &str {
+                "constant"
+            }
+            fn supports_format(&self, format: Option<&str>) -> bool {
+                format == Some("constant")
+            }
+            async fn load(
+                &self,
+                reqs: &[&RasterLoadRequest],
+            ) -> std::result::Result<Vec<RasterLoadResult>, arrow_schema::ArrowError> {
+                Ok(reqs
+                    .iter()
+                    .map(|req| RasterLoadResult::unresolved(Buffer::from_vec(vec![9u8; 32]), req))
+                    .collect())
+            }
+        }
+
+        let ctx = SedonaContext::new();
+        ctx.register_raster_loader(Arc::new(ConstantLoader));
+        register_outdb_table(&ctx, "constant://a", "constant").await;
+
+        // Planned under the default limits, run after both are changed.
+        let planned = ctx
+            .ctx
+            .sql("SELECT RS_EnsureLoaded(rast) FROM t")
+            .await
+            .unwrap();
+        for sql in [
+            "SET sedona.raster.io_concurrency = 2",
+            "SET sedona.raster.cache_max_bytes = 0",
+        ] {
+            ctx.ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        }
+        assert_eq!(ctx.raster_io_budget().limit(), 2);
+        assert_eq!(ctx.raster_chunk_cache().max_bytes(), 0);
+
+        planned.collect().await.unwrap();
+        assert_eq!(ctx.raster_io_budget().limit(), 2);
+        assert_eq!(ctx.raster_chunk_cache().max_bytes(), 0);
+        assert_eq!(ctx.raster_chunk_cache().stats().entries, 0);
     }
 
     #[tokio::test]
