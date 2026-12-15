@@ -783,6 +783,15 @@ impl RasterChunkCache for InMemoryChunkCache {
         // would be skipped: store the allocation once, and give every
         // request for it the same leased buffer. A duplicate is dropped
         // here, before locking; another clone still holds its allocation.
+        //
+        // When every buffer owns its allocation, no two can share one, so
+        // the common one-buffer-per-chunk batch skips the deduplication.
+        if entries
+            .iter()
+            .all(|(_, chunk)| chunk.bytes.strong_count() == 1)
+        {
+            return self.insert_unique(entries);
+        }
         let mut slots = Vec::with_capacity(entries.len());
         let mut unique: Vec<(ChunkKey, CachedChunk)> = Vec::with_capacity(entries.len());
         let mut seen: HashMap<(ChunkKey, *const u8), usize> = HashMap::new();
