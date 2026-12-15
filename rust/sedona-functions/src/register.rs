@@ -80,6 +80,8 @@ pub fn default_function_set() -> FunctionSet {
         crate::st_isclosed::st_isclosed_udf,
         crate::st_iscollection::st_iscollection_udf,
         crate::st_isempty::st_isempty_udf,
+        crate::st_ispolygoncw::st_ispolygonccw_udf,
+        crate::st_ispolygoncw::st_ispolygoncw_udf,
         crate::st_knn::st_knn_udf,
         crate::st_makeenvelope::st_makeenvelope_udf,
         crate::st_makeline::st_makeline_udf,
@@ -121,6 +123,7 @@ pub fn default_function_set() -> FunctionSet {
         crate::st_xyzm::st_y_udf,
         crate::st_xyzm::st_z_udf,
         crate::st_zmflag::st_zmflag_udf,
+        crate::st_line_interpolate_point::st_line_interpolate_point_udf,
         crate::st_linesubstring::st_line_substring_udf,
         crate::st_longest_line::st_longest_line_udf,
         crate::st_max_distance::st_max_distance_udf

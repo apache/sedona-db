@@ -122,19 +122,26 @@ def test_st_aswkb_alias(eng):
 )
 def test_st_astext(eng, geom):
     eng = eng.create_or_skip()
-    expected = geom
+    # Ignore whitespace while retaining coordinate order, dimensions, and nesting.
+    eng.assert_query_result(
+        f"SELECT replace(ST_AsText({geom_or_null(geom)}), ' ', '')",
+        geom.replace(" ", "") if geom is not None else None,
+    )
 
-    if isinstance(eng, PostGIS) and expected is not None:
-        expected = expected.replace(r"M(", r"M (")
-        expected = expected.replace(r"Z(", r"Z (")
 
-    eng.assert_query_result(f"SELECT ST_AsText({geom_or_null(geom)})", expected)
+@pytest.mark.parametrize("eng", [SedonaDB])
+def test_st_astext_precision(eng):
+    eng = eng.create_or_skip()
+    eng.assert_query_result(
+        "SELECT ST_AsText(ST_Point(1.123456789, 2.5), 6)",
+        "POINT (1.123457 2.5)",
+    )
 
 
 @pytest.mark.parametrize("eng", [SedonaDB])
 def test_st_aswkt_alias(eng):
     eng = eng.create_or_skip()
-    eng.assert_query_result("SELECT ST_AsWKT(ST_Point(1, 2))", "POINT(1 2)")
+    eng.assert_query_result("SELECT ST_AsWKT(ST_Point(1, 2))", "POINT (1 2)")
 
 
 @pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
@@ -248,6 +255,13 @@ def test_st_azimuth(eng, geom1, geom2, expected):
             "POINT (3 7)"
         ),
         (
+            "POINT (1 2)",
+            2.0, 3.0,
+            5.0, 7.0,
+            1.0, 1.0,
+            "POINT (9 20)"
+        ),
+        (
             "LINESTRING (0 0, 1 1)",
             1.0, 0.0,
             0.0, 1.0,
@@ -312,6 +326,14 @@ def test_st_affine_2d(eng, geom, a, b, d, e, xoff, yoff, expected):
             0.0, 0.0, 2.0,
             1.0, 3.0, 5.0,
             "POINT Z (3 7 11)",
+        ),
+        (
+            "POINT Z (1 2 3)",
+            1.0, 2.0, 3.0,
+            4.0, 5.0, 6.0,
+            7.0, 8.0, 9.0,
+            10.0, 11.0, 12.0,
+            "POINT Z (24 43 62)",
         ),
     ],
 )
@@ -864,6 +886,7 @@ def test_st_buildarea_non_linework(eng, geom, expected):
         ("MULTILINESTRING EMPTY", "POINT EMPTY"),
         ("MULTIPOLYGON EMPTY", "POINT EMPTY"),
         ("GEOMETRYCOLLECTION EMPTY", "POINT EMPTY"),
+        ("GEOMETRYCOLLECTION (POINT EMPTY)", "POINT EMPTY"),
     ],
 )
 def test_st_centroid(eng, geom, expected):
@@ -905,7 +928,7 @@ def test_st_centroid(eng, geom, expected):
             False,
         ),  # Degenerate polygon - zero-area Triangle
         (
-            "Polygon((0 0, 2 0, 1 1, 2 2, 0 2, 1 1, 0 0))",
+            "POLYGON((0 0, 2 0, 1 1, 2 2, 0 2, 1 1, 0 0))",
             False,
         ),  # Star shape with self-intersection
         (
@@ -1019,7 +1042,7 @@ def test_st_issimple(eng, geom, expected):
         # Inner ring shares an edge with the outer ring
         ("POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (0 0, 0 1, 1 1, 1 0, 0 0))", False),
         # Self-intersecting polygon (figure-8)
-        ("Polygon((0 0, 2 0, 1 1, 2 2, 0 2, 1 1, 0 0))", False),
+        ("POLYGON((0 0, 2 0, 1 1, 2 2, 0 2, 1 1, 0 0))", False),
         # Inner ring touches the outer ring at a point
         (
             "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (1 10, 1 9, 2 9, 2 10, 1 10))",
@@ -1424,6 +1447,36 @@ def test_st_geometries_members_keep_the_input_type(constructor, expected):
     assert item_name == input_name == "geoarrow.wkb"
     assert expected <= set(item_meta)
     assert item_meta == input_meta
+
+
+@pytest.mark.parametrize("constructor", ["ST_GeomFromText", "ST_GeogFromWKT"])
+@pytest.mark.parametrize(
+    ("function", "member"), [("ST_Geometries", "part"), ("ST_Dump", "part.geom")]
+)
+def test_geometry_list_item_crs(constructor, function, member):
+    # A CRS column produces item_crs inputs. Unnested members must retain that
+    # CRS and their spatial metadata so other geometry functions can use them.
+    con = sedonadb.connect()
+    result = con.sql(
+        f"""
+        WITH input AS (
+            SELECT ST_SetSRID({constructor}(wkt), srid) AS geom
+            FROM (VALUES
+                ('MULTIPOINT (1 2, 3 4)', 4326),
+                ('POINT (5 6)', 4269),
+                ('POINT (7 8)', 0)
+            ) AS t(wkt, srid)
+        ), parts AS (
+            SELECT UNNEST({function}(geom)) AS part FROM input
+        )
+        SELECT ST_AsText({member}) AS wkt, ST_SRID({member}) AS srid
+        FROM parts ORDER BY wkt
+        """
+    ).to_arrow_table()
+    assert result.to_pydict() == {
+        "wkt": ["POINT (1 2)", "POINT (3 4)", "POINT (5 6)", "POINT (7 8)"],
+        "srid": [4326, 4326, 4269, 0],
+    }
 
 
 def _extension(field):
@@ -2154,16 +2207,7 @@ def test_st_geohash_precision_wider_than_i64(precision_sql):
 
 @pytest.mark.parametrize("lat", [100, 91, 270, -91, -100])
 def test_st_geohash_geography_rejects_out_of_range_latitude(lat):
-    # s2geography bounds a geography with an S2LatLngRect, whose latitudes are
-    # constrained to [-90, 90] by construction, so an out-of-range latitude is
-    # clamped inside S2 before the domain check can see it. Without the raw
-    # planar bound taken alongside it, every latitude here encoded as the pole:
-    # POINT (50 100), POINT (50 91) and POINT (50 270) all returned
-    # 'vpgxczbzuryp', which is the hash of the genuine POINT (50 90).
-    #
-    # Only reachable in a build with the s2geography feature; the Rust unit
-    # tests substitute the planar bounder, which does no clamping and so cannot
-    # exercise this at all.
+    # Validate the original latitude before S2 can clamp it to a pole.
     if "s2geography" not in sedonadb.__features__:
         pytest.skip("Geography bounds require a build with feature s2geography")
 
@@ -2174,11 +2218,8 @@ def test_st_geohash_geography_rejects_out_of_range_latitude(lat):
 
 
 def test_st_geohash_geography_keeps_the_poles_and_wrapping():
-    # The other side of the check above: latitudes that really are in range
-    # still encode, including the poles themselves, and longitude wrapping is
-    # untouched. Longitude deliberately keeps using the spherical bounds --
-    # S2 normalizes it into [-180, 180], which is the same wrapping applied to
-    # a geometry -- so 190 and -170 agree.
+    # A polar point keeps its input longitude even though its spherical bounds
+    # cover every longitude. Out-of-range longitudes still wrap as usual.
     if "s2geography" not in sedonadb.__features__:
         pytest.skip("Geography bounds require a build with feature s2geography")
 
@@ -2190,14 +2231,18 @@ def test_st_geohash_geography_keeps_the_poles_and_wrapping():
         "SELECT ST_GeoHash(ST_GeogFromText('POINT (50 -90)'), 12)", "j0581b0bh2n0"
     )
     eng.assert_query_result(
+        "SELECT ST_GeoHash(ST_GeogFromText('POINT (50 90)')) = "
+        "ST_GeoHash(ST_Point(50, 90))",
+        True,
+    )
+    eng.assert_query_result(
         "SELECT ST_GeoHash(ST_GeogFromText('POINT (190 50)'), 12)", "b0zh7w1z0gs3"
     )
     eng.assert_query_result(
         "SELECT ST_GeoHash(ST_GeogFromText('POINT (-170 50)'), 12)", "b0zh7w1z0gs3"
     )
 
-    # A non-point geography takes the same path through its bounding box: this
-    # linestring reaches latitude 100, so it is rejected rather than clamped.
+    # Non-points hash the center of their spherical bounds after validation.
     eng.assert_query_result(
         "SELECT ST_GeoHash(ST_GeogFromText('LINESTRING (50 80, 60 100)'), 12)", None
     )
@@ -2348,6 +2393,27 @@ def test_st_geomfromtext(eng, wkt, expected):
     eng.assert_query_result(f"SELECT ST_GeomFromText({val_or_null(wkt)})", expected)
 
 
+@pytest.mark.parametrize(
+    "storage_type", [pa.string(), pa.large_string(), pa.string_view()]
+)
+def test_st_geomfromtext_string_storage(storage_type):
+    eng = SedonaDB()
+    eng.create_table_arrow(
+        "wkt_input",
+        pa.table(
+            {
+                "wkt": pa.array(
+                    ["POINT (1 2)", None, "LINESTRING EMPTY"], type=storage_type
+                )
+            }
+        ),
+    )
+    eng.assert_query_result(
+        "SELECT ST_GeomFromText(wkt) FROM wkt_input",
+        [("POINT (1 2)",), (None,), ("LINESTRING EMPTY",)],
+    )
+
+
 @pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
 @pytest.mark.parametrize(
     ("wkt", "srid", "expected"),
@@ -2390,7 +2456,7 @@ def test_st_geomfromewkt(eng, ewkt, expected, expected_srid):
         ewkt = f"'{ewkt}'"
     eng = eng.create_or_skip()
     eng.assert_query_result(
-        f"SELECT ST_AsText(ST_GeomFromEWKT({val_or_null(ewkt)}))",
+        f"SELECT replace(ST_AsText(ST_GeomFromEWKT({val_or_null(ewkt)})), ' (', '(')",
         expected,
     )
     eng.assert_query_result(
@@ -2693,7 +2759,10 @@ def test_st_geomfromwkbunchecked_invalid_wkb(eng):
     )
 
     # Using invalid WKB elsewhere may result in undefined behavior.
-    with pytest.raises(sedonadb._lib.SedonaError, match="failed to fill whole buffer"):
+    with pytest.raises(
+        sedonadb._lib.SedonaError,
+        match="Expected uint32 but found end of buffer",
+    ):
         eng.execute_and_collect("SELECT ST_AsText(ST_GeomFromWKBUnchecked(0x01))")
 
 
@@ -2953,6 +3022,28 @@ def test_st_hasm(eng, geom, expected):
     eng.assert_query_result(f"SELECT ST_HasM({geom_or_null(geom)})", expected)
 
 
+@pytest.mark.parametrize(
+    ("geom", "has_z", "has_m"),
+    [
+        ("GEOMETRYCOLLECTION (POINT (0 0), POINT Z (1 1 1))", True, False),
+        ("GEOMETRYCOLLECTION (POINT (0 0), POINT M (1 1 1))", False, True),
+        ("GEOMETRYCOLLECTION (POINT (0 0), POINT M EMPTY)", False, True),
+        (
+            "GEOMETRYCOLLECTION (POINT (0 0), GEOMETRYCOLLECTION (POINT ZM (1 1 1 1)))",
+            True,
+            True,
+        ),
+        ("GEOMETRYCOLLECTION (POINT (0 0), POINT (1 1))", False, False),
+    ],
+)
+def test_st_haszm_of_a_later_member(geom, has_z, has_m):
+    # A collection has Z (or M) when any member does, empty or not, as in
+    # GEOS. PostGIS can't mix dimensions in a collection, so SedonaDB only.
+    eng = SedonaDB.create_or_skip()
+    eng.assert_query_result(f"SELECT ST_HasZ({geom_or_null(geom)})", has_z)
+    eng.assert_query_result(f"SELECT ST_HasM({geom_or_null(geom)})", has_m)
+
+
 @pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
 @pytest.mark.parametrize(
     ("geom", "expected"),
@@ -2978,6 +3069,13 @@ def test_st_hasm(eng, geom, expected):
             "GEOMETRYCOLLECTION (POINT (0 0), LINESTRING (0 0, 1 1), POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0)))",
             False,
         ),
+        ("MULTILINESTRING (EMPTY)", True),
+        ("MULTIPOLYGON (EMPTY)", True),
+        ("GEOMETRYCOLLECTION (POINT EMPTY)", True),
+        ("GEOMETRYCOLLECTION (POINT EMPTY, LINESTRING EMPTY)", True),
+        ("GEOMETRYCOLLECTION (GEOMETRYCOLLECTION (POINT EMPTY))", True),
+        ("MULTILINESTRING (EMPTY, (0 0, 1 1))", False),
+        ("GEOMETRYCOLLECTION (POINT EMPTY, POINT (1 2))", False),
     ],
 )
 def test_st_isempty(eng, geom, expected):
@@ -3045,6 +3143,56 @@ def test_st_isclosed(eng, geom, expected):
 def test_st_iscollection(eng, geom, expected):
     eng = eng.create_or_skip()
     eng.assert_query_result(f"SELECT ST_IsCollection({geom_or_null(geom)})", expected)
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+@pytest.mark.parametrize(
+    ("geom", "expected_cw", "expected_ccw"),
+    [
+        (None, None, None),
+        ("POLYGON ((0 0, 0 1, 1 1, 1 0, 0 0))", True, False),
+        ("POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))", False, True),
+        (
+            "POLYGON ((0 0, 0 4, 4 4, 4 0, 0 0), (1 1, 2 1, 2 2, 1 2, 1 1))",
+            True,
+            False,
+        ),
+        (
+            "POLYGON ((0 0, 0 4, 4 4, 4 0, 0 0), (1 1, 1 2, 2 2, 2 1, 1 1))",
+            False,
+            False,
+        ),
+        (
+            "MULTIPOLYGON (((0 0, 0 1, 1 1, 1 0, 0 0)), ((5 5, 6 5, 6 6, 5 6, 5 5)))",
+            False,
+            False,
+        ),
+        (
+            "GEOMETRYCOLLECTION (POINT (1 1), POLYGON ((0 0, 0 1, 1 1, 1 0, 0 0)))",
+            True,
+            False,
+        ),
+        ("LINESTRING (0 0, 1 1)", True, True),
+        ("POLYGON EMPTY", True, True),
+        ("GEOMETRYCOLLECTION EMPTY", True, True),
+        (
+            "POLYGON ((10000000 10000000, 10000000.1 10000000, 10000000.1 10000000.1, 10000000 10000000.1, 10000000 10000000))",
+            False,
+            True,
+        ),
+        (
+            "POLYGON ((10000000 10000000, 10000000 10000000.1, 10000000.1 10000000.1, 10000000.1 10000000, 10000000 10000000))",
+            True,
+            False,
+        ),
+    ],
+)
+def test_st_ispolygoncw_ccw(eng, geom, expected_cw, expected_ccw):
+    eng = eng.create_or_skip()
+    eng.assert_query_result(f"SELECT ST_IsPolygonCW({geom_or_null(geom)})", expected_cw)
+    eng.assert_query_result(
+        f"SELECT ST_IsPolygonCCW({geom_or_null(geom)})", expected_ccw
+    )
 
 
 @pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
@@ -3161,6 +3309,24 @@ def test_st_linemerge_directed(eng, geom, expected):
     eng.assert_query_result(
         f"SELECT ST_LineMerge({geom_or_null(geom)}, true)",
         expected,
+    )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+def test_st_linemerge_directed_per_row(eng):
+    # directed is read for each row, and a missing one gives a missing result
+    eng = eng.create_or_skip()
+    eng.assert_query_result(
+        """SELECT ST_LineMerge(ST_GeomFromText(wkt), directed) FROM (VALUES
+            (1, 'MULTILINESTRING ((0 0, 1 0), (1 1, 1 0))', false),
+            (2, 'MULTILINESTRING ((0 0, 1 0), (1 1, 1 0))', true),
+            (3, 'MULTILINESTRING ((0 0, 1 0), (1 1, 1 0))', NULL)
+        ) AS t(id, wkt, directed) ORDER BY id""",
+        [
+            ("LINESTRING (0 0, 1 0, 1 1)",),
+            ("MULTILINESTRING ((0 0, 1 0), (1 1, 1 0))",),
+            (None,),
+        ],
     )
 
 
@@ -4440,7 +4606,7 @@ def test_st_minimum_clearance_line(eng, geom, expected):
         ("POINT (0 0)", "Valid Geometry"),
         ("POLYGON ((0 0, 0 1, 1 1, 1 0, 0 0))", "Valid Geometry"),
         ("POLYGON ((0 0, 1 1, 0 1, 1 0, 0 0))", "Self-intersection%"),
-        ("Polygon((0 0, 2 0, 1 1, 2 2, 0 2, 1 1, 0 0))", "Ring Self-intersection%"),
+        ("POLYGON((0 0, 2 0, 1 1, 2 2, 0 2, 1 1, 0 0))", "Ring Self-intersection%"),
     ],
 )
 def test_st_isvalidreason(eng, geom, expected):

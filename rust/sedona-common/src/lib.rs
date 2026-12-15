@@ -23,3 +23,6 @@ pub mod error;
 pub mod option;
 
 pub use option::*;
+
+/// Major version of the workspace's `datafusion-proto` dependency, used for FFI expression exchange.
+pub const DATAFUSION_PROTO_MAJOR_VERSION: &str = "55";

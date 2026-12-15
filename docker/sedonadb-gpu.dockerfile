@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-FROM nvidia/cuda:13.1.2-devel-ubuntu24.04
+FROM nvidia/cuda:13.5.0-devel-ubuntu26.04
 
 # Install system dependencies (initial set; clang added from LLVM apt repo below)
 RUN apt-get update && apt-get install -y \
@@ -37,6 +37,7 @@ RUN apt-get update && apt-get install -y \
     clang++-18 \
     libc++-18-dev \
     libc++abi-18-dev \
+    libunwind-18-dev \
     lld-18 \
     python3-venv \
     && rm -rf /var/lib/apt/lists/*

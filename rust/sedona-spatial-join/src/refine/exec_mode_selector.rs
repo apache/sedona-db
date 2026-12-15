@@ -43,6 +43,15 @@ pub(crate) trait SelectOptimalMode: Send + Sync {
     /// * `Option<ExecutionMode>` - The optimal execution mode to use, or `None` if the
     ///   execution mode cannot be determined without probe statistics.
     fn select_without_probe_stats(&self, build_stats: &GeoStatistics) -> Option<ExecutionMode>;
+
+    /// Whether `select` or `select_without_probe_stats` may return `PrepareBuild` for some
+    /// statistics.
+    ///
+    /// The index of a spatial partition selects the execution mode again from the combined
+    /// statistics of the build partitions it holds, so build geometries may be prepared even
+    /// when the statistics of their own partition lead to another mode. Refiners keep their
+    /// memory estimate for prepared build geometries when this returns true.
+    fn may_select_prepare_build(&self) -> bool;
 }
 
 /// Select the optimal execution mode for the refinement phase of spatial join
@@ -131,6 +140,10 @@ mod tests {
             _build_stats: &GeoStatistics,
         ) -> Option<ExecutionMode> {
             None
+        }
+
+        fn may_select_prepare_build(&self) -> bool {
+            true
         }
     }
 

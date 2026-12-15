@@ -62,48 +62,8 @@ local function render_sql_example(sql_code)
 end
 
 local function render_meta_content(doc)
-  -- Use Pandoc's JSON encoding (may not work perfectly)
-  local json_content = pandoc.json.encode(doc.meta)
-
-  -- Create a temporary file for the JSON
-  local temp_file = os.tmpname()
-
-  -- Write JSON content to temporary file
-  local temp_handle = io.open(temp_file, "w")
-  if not temp_handle then
-    return pandoc.Para{pandoc.Str("Error: Could not create temporary file")}
-  end
-
-  temp_handle:write(json_content)
-  temp_handle:close()
-
-  -- Pass JSON directly to _render_meta.py (JSON is valid YAML)
-  local cmd = string.format("python3 _render_meta.py - < '%s'", temp_file)
-
-  local handle = io.popen(cmd, "r")
-  if not handle then
-    os.remove(temp_file)
-    return pandoc.Para{pandoc.Str("Error: Could not execute _render_meta.py")}
-  end
-
-  local result = handle:read("*all")
-  local success, _, exit_code = handle:close()
-  os.remove(temp_file)
-
-  -- If non-zero exit code, emit error to stderr
-  if not success or (exit_code and exit_code ~= 0) then
-    if result and result ~= "" then
-      io.stderr:write(result)
-    end
-  end
-
-  -- Parse the markdown result and return as pandoc blocks
-  if result and result ~= "" then
-    local doc_result = pandoc.read(result, "markdown")
-    return doc_result.blocks
-  end
-
-  return {}
+  local result = pandoc.pipe("python3", {"_render_meta.py", "-"}, pandoc.json.encode(doc.meta))
+  return pandoc.read(result, "markdown").blocks
 end
 
 function Pandoc(doc)

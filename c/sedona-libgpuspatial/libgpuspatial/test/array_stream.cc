@@ -113,7 +113,7 @@ class ColumnArrayStream {
 arrow::Status ReadParquetFromFile(
     arrow::fs::FileSystem* fs,     // 1. Filesystem pointer (e.g., LocalFileSystem)
     const std::string& file_path,  // 2. Single file path instead of a folder
-    int64_t batch_size, const char* column_name,
+    const std::string& column_name, int64_t batch_size,
     std::vector<std::shared_ptr<arrow::Array>>& out_arrays) {
   // 1. Get FileInfo for the single path
   ARROW_ASSIGN_OR_RAISE(auto file_info, fs->GetFileInfo(file_path));
@@ -150,7 +150,8 @@ arrow::Status ReadParquetFromFile(
     // Extract the specified column and add to the output vector
     std::shared_ptr<arrow::Array> column_array = batch->GetColumnByName(column_name);
     if (!column_array) {
-      return arrow::Status::Invalid("Column not found: ", column_name);
+      return arrow::Status::Invalid("Column '", column_name,
+                                    "' not found in: ", file_path);
     }
     out_arrays.push_back(column_array);
   }
@@ -159,14 +160,40 @@ arrow::Status ReadParquetFromFile(
 }
 
 std::vector<std::shared_ptr<arrow::Array>> ReadParquet(const std::string& path,
+                                                       const std::string& column_name,
                                                        int batch_size) {
   using namespace TestUtils;
 
   auto fs = std::make_shared<arrow::fs::LocalFileSystem>();
-
   std::vector<std::shared_ptr<arrow::Array>> build_arrays;
-  ARROW_THROW_NOT_OK(
-      ReadParquetFromFile(fs.get(), path, batch_size, "geometry", build_arrays));
+
+  auto file_info_res = fs->GetFileInfo(path);
+  ARROW_THROW_NOT_OK(file_info_res.status());
+  auto file_info = file_info_res.ValueOrDie();
+
+  if (file_info.type() == arrow::fs::FileType::File) {
+    ARROW_THROW_NOT_OK(
+        ReadParquetFromFile(fs.get(), path, column_name, batch_size, build_arrays));
+  } else if (file_info.type() == arrow::fs::FileType::Directory) {
+    arrow::fs::FileSelector selector;
+    selector.base_dir = path;
+    selector.recursive = false;
+    auto file_infos_res = fs->GetFileInfo(selector);
+    ARROW_THROW_NOT_OK(file_infos_res.status());
+    auto file_infos = file_infos_res.ValueOrDie();
+    std::sort(file_infos.begin(), file_infos.end(),
+              [](const auto& a, const auto& b) { return a.path() < b.path(); });
+    for (const auto& info : file_infos) {
+      if (info.type() == arrow::fs::FileType::File && info.extension() == "parquet") {
+        ARROW_THROW_NOT_OK(ReadParquetFromFile(fs.get(), info.path(), column_name,
+                                               batch_size, build_arrays));
+      }
+    }
+  } else {
+    ARROW_THROW_NOT_OK(
+        arrow::Status::Invalid("Path is neither a file nor a directory: ", path));
+  }
+
   return build_arrays;
 }
 }  // namespace gpuspatial

@@ -21,6 +21,66 @@
 
 This page details several nuances of using SQL in SedonaDB.
 
+## Geometry Comparison and Equality
+
+Geometry and geography values require explicit comparison semantics. SQL
+comparison operators (`=`, `<>`, `<`, `<=`, `>`, `>=`, and
+`IS [NOT] DISTINCT FROM`) reject these types. This also applies to equality
+joins, `IN`, `BETWEEN`, `ANY`/`ALL`, and the implicit comparisons in simple
+`CASE`, `NULLIF`, `LEAST`, and `GREATEST` expressions.
+
+Choose the operation that expresses your intent:
+
+- Use `ST_Equals(a, b)` for spatial equality.
+- Use `ST_AsBinary(a) = ST_AsBinary(b)` for exact WKB byte equality.
+  Binary comparisons distinguish different encodings of the same shape and
+  do not compare column CRS metadata.
+- Use `ST_AsBinary(geom)` as the key for WKB byte ordering or deduplication.
+- Use `SD_Order(geom)` for a spatial ordering key. With S2 enabled,
+  `ORDER BY geom` uses this key automatically.
+
+Operations that implicitly group or deduplicate geometry values also require
+explicit keys: `GROUP BY`, `SELECT DISTINCT`, `DISTINCT ON`, distinct
+aggregates, window `PARTITION BY`, and `UNION`, `INTERSECT`, and `EXCEPT`.
+`INTERSECT ALL` and `EXCEPT ALL` still compare values and have the same
+restriction. `UNION ALL` remains supported. For example:
+
+```sql
+SELECT ARRAY_AGG(
+    DISTINCT ST_AsBinary(geom)
+    ORDER BY ST_AsBinary(geom)
+)
+FROM features;
+```
+
+The resulting array contains binary values. Convert the values back to
+geometry explicitly if needed, supplying the appropriate CRS.
+
+`MIN(geom)` and `MAX(geom)` are also rejected. Use `MIN(ST_AsBinary(geom))`
+for the minimum WKB bytes, or select a geometry with an explicit spatial
+ordering:
+
+```sql
+SELECT geom FROM features ORDER BY SD_Order(geom), id LIMIT 1;
+```
+
+Spatial ordering keys can be shared by different geometries. For pagination,
+use the same keys in both the filter and `ORDER BY`, including a unique
+tie-breaker. For non-null geometry and ID columns, a subsequent page can use
+parameters `$1` (the last spatial key) and `$2` (the last ID):
+
+```sql
+SELECT *
+FROM features
+WHERE SD_Order(geom) > $1
+   OR (SD_Order(geom) = $1 AND id > $2)
+ORDER BY SD_Order(geom), id
+LIMIT 100;
+```
+
+Null checks (`geom IS NULL`, `geom IS NOT NULL`), numeric comparisons such as
+`ST_X(geom) > 0`, and spatial predicates remain supported.
+
 ## Creating Arrays of Spatial Types in SQL
 
 When constructing an array of spatial objects (like `ST_POINT`) in SedonaDB, you must use bracket notation `[...]` instead of the standard `ARRAY()` function.

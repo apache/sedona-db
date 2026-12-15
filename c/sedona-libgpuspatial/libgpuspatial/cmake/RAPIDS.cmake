@@ -1,5 +1,5 @@
 # =============================================================================
-# Copyright (c) 2021-2025, NVIDIA CORPORATION.
+# Copyright (c) 2021-2026, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
 # in compliance with the License. You may obtain a copy of the License at
@@ -15,7 +15,7 @@
 # This is the preferred entry point for projects using rapids-cmake
 #
 # Enforce the minimum required CMake version for all users
-cmake_minimum_required(VERSION 3.30.4 FATAL_ERROR)
+cmake_minimum_required(VERSION 4.0 FATAL_ERROR)
 
 # Allow users to control which version is used
 if(NOT (rapids-cmake-branch OR rapids-cmake-version))
@@ -32,7 +32,7 @@ endif()
 # Allow users to control which branch is fetched
 if(NOT rapids-cmake-branch)
   # Define a default branch if the user doesn't set one
-  set(rapids-cmake-branch "release/${rapids-cmake-version}")
+  set(rapids-cmake-branch "main")
 endif()
 
 # Allow users to control the exact URL passed to FetchContent
@@ -71,9 +71,12 @@ if(rapids-cmake-fetch-via-git)
   fetchcontent_declare(rapids-cmake
                        GIT_REPOSITORY "${rapids-cmake-url}"
                        GIT_TAG "${rapids-cmake-value-to-clone}")
+  message(STATUS "Fetching rapids-cmake from ${rapids-cmake-url}@${rapids-cmake-value-to-clone}"
+  )
 else()
   string(APPEND rapids-cmake-url "${rapids-cmake-value-to-clone}")
   fetchcontent_declare(rapids-cmake URL "${rapids-cmake-url}")
+  message(STATUS "Fetching rapids-cmake from ${rapids-cmake-url}")
 endif()
 fetchcontent_getproperties(rapids-cmake)
 if(rapids-cmake_POPULATED)

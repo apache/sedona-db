@@ -43,7 +43,7 @@ pub use spatial_predicate::SpatialPredicate;
 
 // Re-export refiner trait and types for extension crates
 pub use index::IndexQueryResult;
-pub use refine::IndexQueryResultRefiner;
+pub use refine::{IndexQueryResultRefiner, PreparedProbe};
 
 // Re-export option types from sedona-common for convenience
 pub use sedona_common::option::*;

@@ -17,11 +17,11 @@
 
 #pragma once
 #include "rmm/mr/cuda_async_memory_resource.hpp"
-#include "rmm/mr/device_memory_resource.hpp"
+#include "rmm/mr/per_device_resource.hpp"
 #include "rmm/mr/pool_memory_resource.hpp"
 #include "rmm/mr/tracking_resource_adaptor.hpp"
 
-#include <memory>
+#include <optional>
 namespace gpuspatial {
 /** @brief An optional singleton memory manager to use asynchronous memory allocation and
  * memory pool with RAPIDS's RMM memory resources.
@@ -65,20 +65,13 @@ class MemoryManager {
 
   // --- Type Aliases ---
   using CudaMR = rmm::mr::cuda_async_memory_resource;
-  using PoolMR = rmm::mr::pool_memory_resource<CudaMR>;
-
-  // We have two possible tracker types depending on configuration
-  using PoolTracker = rmm::mr::tracking_resource_adaptor<PoolMR>;
-  using CudaTracker = rmm::mr::tracking_resource_adaptor<CudaMR>;
+  using PoolMR = rmm::mr::pool_memory_resource;
+  using Tracker = rmm::mr::tracking_resource_adaptor;
 
   // --- State ---
   bool is_initialized_ = false;
   bool use_pool_ = false;
 
-  std::unique_ptr<CudaMR> cuda_mr_;
-  std::unique_ptr<PoolMR> pool_mr_;
-  std::unique_ptr<rmm::mr::device_memory_resource> active_resource_;
-
-  void* raw_tracker_ptr_ = nullptr;
+  std::optional<Tracker> tracker_;
 };
 }  // namespace gpuspatial

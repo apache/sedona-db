@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 // Licensed to the Apache Software Foundation (ASF) under one
 // or more contributor license agreements.  See the NOTICE file
 // distributed with this work for additional information
@@ -32,6 +32,7 @@ use futures::TryStreamExt;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict, PyList};
 use sedona::context::{SedonaDataFrame, SedonaWriteOptions};
+use sedona::is_object_store_option;
 use sedona::projected_reader::simplify_record_batch_reader;
 use sedona::show::{DisplayMode, DisplayTableOptions};
 use sedona_extension::runtime::RuntimeHandle;
@@ -485,77 +486,27 @@ impl InternalDataFrame {
     ) -> Result<(), PySedonaError> {
         // sort_by needs to be SortExpr. A Vec<String> can unambiguously be interpreted as
         // field names (ascending), but other types of expressions aren't supported here yet.
-        // We need to special-case geometry columns until we have a logical optimizer rule or
-        // sorting for user-defined types is supported.
-        let geometry_column_indices = self.inner.schema().geometry_column_indices()?;
-        let geometry_column_names = geometry_column_indices
-            .iter()
-            .map(|i| self.inner.schema().field(*i).name().as_str())
-            .collect::<HashSet<&str>>();
-
-        #[cfg(feature = "s2geography")]
-        let has_geography = true;
-        #[cfg(not(feature = "s2geography"))]
-        let has_geography = false;
-
-        let mut sort_by_expr = Vec::with_capacity(sort_by.len());
-        let mut needs_sd_order = false;
-        for name in sort_by {
-            let column = Expr::Column(Column::new_unqualified(name.clone()));
-            if geometry_column_names.contains(name.as_str()) {
-                if has_geography {
-                    needs_sd_order = true;
-                    sort_by_expr.push((Some(name), column));
-                } else {
-                    return Err(PySedonaError::SedonaPython(
-                        "Use maturin develop --features 's2geography,pyo3/extension-module' for dev geography support"
-                            .to_string(),
-                    ));
-                }
-            } else {
-                sort_by_expr.push((None, column));
-            }
-        }
-
-        let order_udf = if needs_sd_order {
-            Some(
-                ctx.inner
-                    .ctx
-                    .state()
-                    .scalar_functions()
-                    .get("sd_order")
-                    .cloned()
-                    .ok_or_else(|| {
-                        PySedonaError::SedonaPython(
-                            "Can't order by geometry field when sd_order() is not available"
-                                .to_string(),
-                        )
-                    })?,
-            )
-        } else {
-            None
-        };
-
-        let sort_by_expr = sort_by_expr
+        let sort_by_expr = sort_by
             .into_iter()
-            .map(|(geometry_name, column)| {
-                if geometry_name.is_some() {
-                    SortExpr::new(order_udf.as_ref().unwrap().call(vec![column]), true, false)
-                } else {
-                    SortExpr::new(column, true, false)
-                }
-            })
+            .map(|name| SortExpr::new(Expr::Column(Column::new_unqualified(name)), true, false))
             .collect::<Vec<_>>();
-
-        let write_options = SedonaWriteOptions::new()
-            .with_partition_by(partition_by)
-            .with_sort_by(sort_by_expr)
-            .with_single_file_output(single_file_output);
 
         let options_map = options
             .iter()
             .map(|(k, v)| Ok((k.extract::<String>()?, v.extract::<String>()?)))
             .collect::<Result<HashMap<_, _>, PySedonaError>>()?;
+
+        // Object store options (e.g., aws.region) configure where a remote path
+        // is written; the rest configure the Parquet writer.
+        let (storage_options, options_map): (HashMap<_, _>, HashMap<_, _>) = options_map
+            .into_iter()
+            .partition(|(k, _)| is_object_store_option(k));
+
+        let write_options = SedonaWriteOptions::new()
+            .with_partition_by(partition_by)
+            .with_sort_by(sort_by_expr)
+            .with_single_file_output(single_file_output)
+            .with_storage_options(storage_options);
 
         // Create GeoParquet options
         let mut writer_options = TableGeoParquetOptions::default();

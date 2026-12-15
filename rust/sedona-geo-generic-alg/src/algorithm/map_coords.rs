@@ -37,12 +37,11 @@ pub trait MapCoords<T: CoordNum, NT: CoordNum> {
     /// ```
     /// use sedona_geo_generic_alg::MapCoords;
     /// use sedona_geo_generic_alg::{Coord, Point};
-    /// use approx::assert_relative_eq;
     ///
     /// let p1 = Point::new(10., 20.);
     /// let p2 = p1.map_coords(|Coord { x, y }| Coord { x: x + 1000., y: y * 2. });
     ///
-    /// assert_relative_eq!(p2, Point::new(1010., 40.), epsilon = 1e-6);
+    /// assert_eq!(p2, Point::new(1010., 40.));
     /// ```
     ///
     /// Note that the input and output numeric types need not match.
@@ -54,7 +53,6 @@ pub trait MapCoords<T: CoordNum, NT: CoordNum> {
     /// ```
     /// # use geo::{Coord, Point};
     /// # use geo::MapCoords;
-    /// # use approx::assert_relative_eq;
     ///
     /// let SCALE_FACTOR: f64 = 1000000.0;
     /// let floating_point_geom: Point<f64> = Point::new(10.15f64, 20.05f64);
@@ -77,7 +75,6 @@ pub trait MapCoords<T: CoordNum, NT: CoordNum> {
     /// # Examples
     ///
     /// ```
-    /// use approx::assert_relative_eq;
     /// use sedona_geo_generic_alg::MapCoords;
     /// use sedona_geo_generic_alg::{Coord, Point};
     ///
@@ -87,7 +84,7 @@ pub trait MapCoords<T: CoordNum, NT: CoordNum> {
     ///         Ok(Coord { x: x + 1000., y: y * 2. })
     ///     }).unwrap();
     ///
-    /// assert_relative_eq!(p2, Point::new(1010., 40.), epsilon = 1e-6);
+    /// assert_eq!(p2, Point::new(1010., 40.));
     /// ```
     fn try_map_coords<E>(
         &self,
@@ -106,12 +103,11 @@ pub trait MapCoordsInPlace<T> {
     /// ```
     /// use sedona_geo_generic_alg::MapCoordsInPlace;
     /// use sedona_geo_generic_alg::{Coord, Point};
-    /// use approx::assert_relative_eq;
     ///
     /// let mut p = Point::new(10., 20.);
     /// p.map_coords_in_place(|Coord { x, y }| Coord { x: x + 1000., y: y * 2. });
     ///
-    /// assert_relative_eq!(p, Point::new(1010., 40.), epsilon = 1e-6);
+    /// assert_eq!(p, Point::new(1010., 40.));
     /// ```
     fn map_coords_in_place(&mut self, func: impl Fn(Coord<T>) -> Coord<T> + Copy)
     where
@@ -889,10 +885,9 @@ mod test {
     #[test]
     fn line() {
         let line = Line::from([(0., 0.), (1., 2.)]);
-        assert_relative_eq!(
+        assert_eq!(
             line.map_coords(|Coord { x, y }| (x * 2., y).into()),
-            Line::from([(0., 0.), (2., 2.)]),
-            epsilon = 1e-6
+            Line::from([(0., 0.), (2., 2.)])
         );
     }
 
@@ -900,18 +895,18 @@ mod test {
     fn linestring() {
         let line1: LineString<f32> = LineString::from(vec![(0., 0.), (1., 2.)]);
         let line2 = line1.map_coords(|Coord { x, y }| (x + 10., y - 100.).into());
-        assert_relative_eq!(line2.0[0], Coord::from((10., -100.)), epsilon = 1e-6);
-        assert_relative_eq!(line2.0[1], Coord::from((11., -98.)), epsilon = 1e-6);
+        assert_eq!(line2.0[0], Coord::from((10., -100.)));
+        assert_eq!(line2.0[1], Coord::from((11., -98.)));
     }
 
     #[test]
     fn polygon() {
         let exterior = LineString::from(vec![(0., 0.), (1., 1.), (1., 0.), (0., 0.)]);
         let interiors = vec![LineString::from(vec![
-            (0.1, 0.1),
-            (0.9, 0.9),
-            (0.9, 0.1),
-            (0.1, 0.1),
+            (0.25, 0.25),
+            (0.75, 0.75),
+            (0.75, 0.25),
+            (0.25, 0.25),
         ])];
         let p = Polygon::new(exterior, interiors);
 
@@ -920,14 +915,14 @@ mod test {
         let exterior2 =
             LineString::from(vec![(10., -100.), (11., -99.), (11., -100.), (10., -100.)]);
         let interiors2 = vec![LineString::from(vec![
-            (10.1, -99.9),
-            (10.9, -99.1),
-            (10.9, -99.9),
-            (10.1, -99.9),
+            (10.25, -99.75),
+            (10.75, -99.25),
+            (10.75, -99.75),
+            (10.25, -99.75),
         ])];
         let expected_p2 = Polygon::new(exterior2, interiors2);
 
-        assert_relative_eq!(p2, expected_p2, epsilon = 1e-6);
+        assert_eq!(p2, expected_p2);
     }
 
     #[test]
@@ -948,13 +943,12 @@ mod test {
         let line2: LineString<f32> = LineString::from(vec![(-1., 0.), (0., 0.), (1., 2.)]);
         let mline = MultiLineString::new(vec![line1, line2]);
         let mline2 = mline.map_coords(|Coord { x, y }| (x + 10., y - 100.).into());
-        assert_relative_eq!(
+        assert_eq!(
             mline2,
             MultiLineString::new(vec![
                 LineString::from(vec![(10., -100.), (11., -98.)]),
                 LineString::from(vec![(9., -100.), (10., -100.), (11., -98.)]),
-            ]),
-            epsilon = 1e-6
+            ])
         );
     }
 
@@ -989,7 +983,7 @@ mod test {
         let mp = MultiPolygon::new(vec![poly1, poly2]);
         let mp2 = mp.map_coords(|Coord { x, y }| (x * 2., y + 100.).into());
         assert_eq!(mp2.0.len(), 2);
-        assert_relative_eq!(
+        assert_eq!(
             mp2.0[0],
             polygon![
                 (x: 0., y: 100.),
@@ -999,7 +993,7 @@ mod test {
                 (x: 0., y: 100.),
             ],
         );
-        assert_relative_eq!(
+        assert_eq!(
             mp2.0[1],
             polygon![
                 exterior: [
@@ -1079,7 +1073,7 @@ mod test {
         assert!(bad.is_err());
         let good = good_ls.try_map_coords(f);
         assert!(good.is_ok());
-        assert_relative_eq!(
+        assert_eq!(
             good.unwrap(),
             vec![
                 Point::new(2., 101.),

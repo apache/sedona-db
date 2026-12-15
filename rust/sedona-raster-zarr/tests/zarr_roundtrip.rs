@@ -43,7 +43,7 @@ async fn read_all(uri: &str, arrays: Option<&[String]>) -> Result<StructArray, A
     let store: Arc<dyn object_store::ObjectStore> =
         Arc::new(object_store::local::LocalFileSystem::new());
     let storage = open_storage_from_uri(uri, store)?;
-    let reader = ZarrChunkReader::try_new(storage, uri, arrays, 1024).await?;
+    let reader = ZarrChunkReader::try_new(storage, uri, arrays, 1024, true).await?;
     let batches: Vec<_> = reader.collect::<Result<Vec<_>, _>>()?;
     assert!(
         batches.len() <= 1,

@@ -40,6 +40,29 @@ INNER JOIN
     ON ST_Contains(countries.geometry, cities.geometry)
 ```
 
+### Points on shared boundaries
+
+`ST_Contains(polygon, point)` does not match a point on the polygon's boundary.
+Use `ST_Covers(polygon, point)` to include boundary points. A point on a shared
+boundary can then match both polygons. If you need one district per station,
+check the number of matches before aggregating:
+
+```sql
+SELECT
+    s.station_id,
+    COUNT(d.district_id) AS district_matches
+FROM stations AS s
+LEFT JOIN districts AS d
+    ON ST_Covers(d.geometry, s.geometry)
+GROUP BY s.station_id
+```
+
+This example assumes unique, non-null identifiers in both input tables.
+Zero matches means the station is unassigned. More than one match means the
+assignment is ambiguous, for example because polygons share an edge or overlap.
+Resolve those records using a policy appropriate to your data instead of
+counting the same station in multiple districts.
+
 ## K-Nearest Neighbor (KNN) Join
 
 Use the specialized `ST_KNN` function to find the *k* nearest neighbors from one table for each geometry in another. This is useful for proximity analysis.
@@ -58,6 +81,19 @@ INNER JOIN
     cities AS cities_r
     ON ST_KNN(cities_l.geometry, cities_r.geometry, 5, false)
 ```
+
+### Ties
+
+When several objects are exactly as far from a query geometry as its *k*-th nearest neighbor, the join returns *k* of them by default. Pass `true` as the fifth argument of `ST_KNN` to return all of them instead (so possibly more than *k* rows for that query geometry), or `false` to return *k*:
+
+```sql
+SELECT h.name AS hotel, r.name AS restaurant
+FROM hotels AS h
+JOIN restaurants AS r
+    ON ST_KNN(h.geometry, r.geometry, 3, false, true)
+```
+
+Without the fifth argument, the `sedona.spatial_join.knn_include_tie_breakers` option decides (`false` unless set).
 
 ### KNN Join Caveats
 

@@ -258,8 +258,14 @@ def test_antimeridian_wrapping(eng, geog, expected_xmin, expected_xmax):
             "GEOMETRYCOLLECTION EMPTY",
             id="geometrycollection_empty",
         ),
-        # Point envelope returns a degenerate linestring
-        pytest.param("POINT (10 20)", "LINESTRING (10 20, 10 20)", id="point"),
+        # Geography bounds are expanded slightly. At six-decimal WKT precision,
+        # the distinct coordinates of thin polygons can round to the same values,
+        # making the displayed polygons appear invalid.
+        pytest.param(
+            "POINT (10 20)",
+            "POLYGON ((10 20, 10 20, 10 20, 10 20, 10 20))",
+            id="point",
+        ),
         pytest.param(
             "LINESTRING (1 2, 5 6)",
             "POLYGON ((1 2, 1 6, 5 6, 5 2, 1 2))",
@@ -362,7 +368,7 @@ def test_st_envelope_agg_zero_input(eng):
 
 @pytest.mark.parametrize("eng", [SedonaDB])
 def test_st_envelope_agg_collinear_points(eng):
-    """Test ST_Envelope_Agg with collinear points returns a linestring."""
+    """Test ST_Envelope_Agg with collinear points returns a thin polygon."""
     eng = eng.create_or_skip()
 
     eng.assert_query_result(
@@ -372,7 +378,7 @@ def test_st_envelope_agg_collinear_points(eng):
                 ('POINT (1 0)'),
                 ('POINT (2 0)')
         ) AS t(geog)""",
-        "LINESTRING (0 0, 2 0)",
+        "POLYGON ((0 0, 0 0, 2 0, 2 0, 0 0))",
         wkt_precision=6,
     )
 
@@ -381,15 +387,16 @@ def test_st_envelope_agg_collinear_points(eng):
 def test_st_envelope_agg_antimeridian(eng):
     eng = eng.create_or_skip()
 
-    # Points on opposite sides of the antimeridian - wraps around as
-    # line because latitudes are identical
+    # Points on opposite sides of the antimeridian form two thin polygons
+    # because their latitude bounds differ slightly before WKT rounding.
     eng.assert_query_result(
         """SELECT ST_Envelope_Agg(ST_GeogFromText(geog)) FROM (
             VALUES
                 ('POINT (170 0)'),
                 ('POINT (-170 0)')
         ) AS t(geog)""",
-        "MULTILINESTRING ((170 0, 180 0), (-180 0, -170 0))",
+        "MULTIPOLYGON (((170 0, 170 0, 180 0, 180 0, 170 0)), "
+        "((-180 0, -180 0, -170 0, -170 0, -180 0)))",
         wkt_precision=6,
     )
 

@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_array::{Array, Float64Array, Int32Array, RecordBatch, StringArray};
@@ -33,8 +34,8 @@ use datafusion_expr::{ColumnarValue, Expr, JoinType};
 use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::joins::NestedLoopJoinExec;
 use datafusion_physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
-    SendableRecordBatchStream,
+    ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
+    PlanProperties, SendableRecordBatchStream, StatisticsArgs,
 };
 use geo::{Distance, Euclidean};
 use geo_types::{Coord, Rect};
@@ -385,6 +386,15 @@ impl ExecutionPlan for StatsOverrideExec {
         vec![&self.inner]
     }
 
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+        ) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
@@ -406,10 +416,21 @@ impl ExecutionPlan for StatsOverrideExec {
         self.inner.execute(partition, context)
     }
 
-    fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
         match partition {
-            None => Ok(self.stats.clone()),
-            Some(partition) => self.inner.partition_statistics(Some(partition)),
+            None => vec![ChildStats::Skip],
+            Some(partition) => vec![ChildStats::At(Some(partition))],
+        }
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        match args.partition() {
+            None => Ok(Arc::clone(&self.stats)),
+            Some(_) => Ok(Arc::clone(&input_stats[0])),
         }
     }
 }
@@ -541,6 +562,7 @@ async fn test_range_join_with_conf(
     execution_mode: ExecutionMode,
     #[values(SpatialLibrary::Geo, SpatialLibrary::Geos, SpatialLibrary::Tg)]
     spatial_library: SpatialLibrary,
+    #[values(None, Some(0))] yield_interval_ms: Option<u64>,
 ) -> Result<()> {
     let test_data = get_default_test_data().await;
     let expected_results = get_expected_range_join_results().await;
@@ -549,6 +571,10 @@ async fn test_range_join_with_conf(
     let options = SpatialJoinOptions {
         spatial_library,
         execution_mode,
+        debug: SpatialJoinDebugOptions {
+            yield_interval_ms,
+            ..Default::default()
+        },
         ..Default::default()
     };
     for (idx, sql) in RANGE_JOIN_SQLS.iter().enumerate() {
@@ -605,8 +631,17 @@ async fn test_spatial_join_with_filter() -> Result<()> {
     let ((left_schema, left_partitions), (right_schema, right_partitions)) =
         create_test_data_with_size_range((0.1, 10.0), WKB_GEOMETRY)?;
 
-    for max_batch_size in [10, 30, 100] {
-        let options = SpatialJoinOptions::default();
+    for (max_batch_size, yield_interval_ms) in [10, 30, 100]
+        .into_iter()
+        .flat_map(|size| [(size, None), (size, Some(0))])
+    {
+        let options = SpatialJoinOptions {
+            debug: SpatialJoinDebugOptions {
+                yield_interval_ms,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         test_spatial_join_query(&left_schema, &right_schema, left_partitions.clone(), right_partitions.clone(), &options, max_batch_size,
             "SELECT * FROM L JOIN R ON ST_Intersects(L.geometry, R.geometry) AND L.dist < R.dist ORDER BY L.id, R.id").await?;
         test_spatial_join_query(&left_schema, &right_schema, left_partitions.clone(), right_partitions.clone(), &options, max_batch_size,
@@ -1047,11 +1082,13 @@ async fn test_spatial_partitioned_outer_join(
         JoinType::RightAnti
     )]
     join_type: JoinType,
+    #[values(None, Some(0))] yield_interval_ms: Option<u64>,
 ) -> Result<()> {
     let debug = SpatialJoinDebugOptions {
         num_spatial_partitions: NumSpatialPartitionsConfig::Fixed(4),
         force_spill: true,
         memory_for_intermittent_usage: None,
+        yield_interval_ms,
         ..Default::default()
     };
     let options = SpatialJoinOptions {
@@ -1077,11 +1114,13 @@ async fn test_mark_joins(
 #[tokio::test]
 async fn test_spatial_partitioned_mark_joins(
     #[values(JoinType::LeftMark, JoinType::RightMark)] join_type: JoinType,
+    #[values(None, Some(0))] yield_interval_ms: Option<u64>,
 ) -> Result<()> {
     let debug = SpatialJoinDebugOptions {
         num_spatial_partitions: NumSpatialPartitionsConfig::Fixed(4),
         force_spill: true,
         memory_for_intermittent_usage: None,
+        yield_interval_ms,
         ..Default::default()
     };
     let options = SpatialJoinOptions {
@@ -1531,6 +1570,7 @@ async fn test_knn_join_correctness(
 async fn test_knn_join_with_filter_correctness(
     #[values(1, 2, 3, 4)] num_partitions: usize,
     #[values(10, 30, 1000)] max_batch_size: usize,
+    #[values(None, Some(0))] yield_interval_ms: Option<u64>,
 ) -> Result<()> {
     let ((left_schema, left_partitions), (right_schema, right_partitions)) =
         create_knn_test_data((0.1, 10.0), WKB_GEOMETRY)?;
@@ -1538,6 +1578,7 @@ async fn test_knn_join_with_filter_correctness(
     let options = SpatialJoinOptions {
         debug: SpatialJoinDebugOptions {
             num_spatial_partitions: NumSpatialPartitionsConfig::Fixed(num_partitions),
+            yield_interval_ms,
             ..Default::default()
         },
         ..Default::default()
@@ -1637,6 +1678,321 @@ async fn test_knn_join_with_filter_correctness(
     Ok(())
 }
 
+/// The ids of every row, those with a missing geometry (which match nothing) too.
+fn ids_of(partitions: &[Vec<RecordBatch>]) -> Vec<i32> {
+    partitions
+        .iter()
+        .flatten()
+        .flat_map(|batch| {
+            let ids = batch.column(batch.schema().index_of("id").unwrap());
+            let ids = ids.as_any().downcast_ref::<Int32Array>().unwrap();
+            ids.values().to_vec()
+        })
+        .collect()
+}
+
+/// A KNN join condition of `L` and `R`, with `L` or `R` as the query side, and an extra
+/// condition that leaves rows of both sides without a match; and the pairs of `L.id` and `R.id`
+/// it matches.
+fn knn_join_with_unmatched_rows(
+    left_partitions: &[Vec<RecordBatch>],
+    right_partitions: &[Vec<RecordBatch>],
+    query_is_left: bool,
+) -> (String, Vec<(i32, i32)>) {
+    let k = 3;
+    let keep_pair = |l_id: i32, r_id: i32| l_id.rem_euclid(7) == r_id.rem_euclid(7);
+    let (knn, matches) = if query_is_left {
+        let matches = compute_knn_ground_truth_with_pair_filter(
+            left_partitions,
+            right_partitions,
+            k,
+            keep_pair,
+        );
+        let matches: Vec<_> = matches.into_iter().map(|(l, r, _)| (l, r)).collect();
+        (
+            format!("ST_KNN(L.geometry, R.geometry, {k}, false)"),
+            matches,
+        )
+    } else {
+        let matches = compute_knn_ground_truth_with_pair_filter(
+            right_partitions,
+            left_partitions,
+            k,
+            |r_id, l_id| keep_pair(l_id, r_id),
+        );
+        let matches: Vec<_> = matches.into_iter().map(|(r, l, _)| (l, r)).collect();
+        (
+            format!("ST_KNN(R.geometry, L.geometry, {k}, false)"),
+            matches,
+        )
+    };
+    let left_ids: HashSet<i32> = matches.iter().map(|(l, _)| *l).collect();
+    let right_ids: HashSet<i32> = matches.iter().map(|(_, r)| *r).collect();
+    assert!(
+        ids_of(left_partitions)
+            .iter()
+            .any(|l| !left_ids.contains(l))
+    );
+    assert!(
+        ids_of(right_partitions)
+            .iter()
+            .any(|r| !right_ids.contains(r))
+    );
+    (format!("{knn} AND (L.id % 7) = (R.id % 7)"), matches)
+}
+
+/// The rows a join of `L` and `R` of `join_type` gives for the KNN `matches` (pairs of `L.id`
+/// and `R.id`): `(L.id, R.id)` with `None` for the side an unmatched row has nothing of, or the
+/// one id a semi or anti join gives (as the first of the pair).
+fn knn_join_rows_of_join_type(
+    matches: &[(i32, i32)],
+    left_ids: &[i32],
+    right_ids: &[i32],
+    join_type: JoinType,
+) -> Vec<(Option<i32>, Option<i32>)> {
+    let matched_left: HashSet<i32> = matches.iter().map(|(l, _)| *l).collect();
+    let matched_right: HashSet<i32> = matches.iter().map(|(_, r)| *r).collect();
+    let pairs = matches.iter().map(|(l, r)| (Some(*l), Some(*r)));
+    let unmatched_left = left_ids
+        .iter()
+        .filter(|l| !matched_left.contains(l))
+        .map(|l| (Some(*l), None));
+    let unmatched_right = right_ids
+        .iter()
+        .filter(|r| !matched_right.contains(r))
+        .map(|r| (None, Some(*r)));
+    let one_side = |ids: &[i32], keep: &dyn Fn(&i32) -> bool| {
+        ids.iter()
+            .filter(|id| keep(id))
+            .map(|id| (Some(*id), None))
+            .collect::<Vec<_>>()
+    };
+    let mut rows: Vec<_> = match join_type {
+        JoinType::Left => pairs.chain(unmatched_left).collect(),
+        JoinType::Right => pairs.chain(unmatched_right).collect(),
+        JoinType::Full => pairs.chain(unmatched_left).chain(unmatched_right).collect(),
+        JoinType::LeftSemi => one_side(left_ids, &|l| matched_left.contains(l)),
+        JoinType::LeftAnti => one_side(left_ids, &|l| !matched_left.contains(l)),
+        JoinType::RightSemi => one_side(right_ids, &|r| matched_right.contains(r)),
+        JoinType::RightAnti => one_side(right_ids, &|r| !matched_right.contains(r)),
+        _ => unreachable!("not tested with {join_type}"),
+    };
+    rows.sort();
+    rows
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_knn_join_with_join_types_correctness(
+    #[values(
+        JoinType::Left,
+        JoinType::Right,
+        JoinType::Full,
+        JoinType::LeftSemi,
+        JoinType::LeftAnti,
+        JoinType::RightSemi,
+        JoinType::RightAnti
+    )]
+    join_type: JoinType,
+    #[values(true, false)] query_is_left: bool,
+    #[values(1, 3)] num_partitions: usize,
+    #[values(10, 1000)] max_batch_size: usize,
+) -> Result<()> {
+    // An outer, semi or anti join keeps or drops the rows without a match by the side they are
+    // on, whichever side the query side is.
+    let ((left_schema, left_partitions), (right_schema, right_partitions)) =
+        create_knn_test_data((0.1, 10.0), WKB_GEOMETRY)?;
+    let options = SpatialJoinOptions {
+        debug: SpatialJoinDebugOptions {
+            num_spatial_partitions: NumSpatialPartitionsConfig::Fixed(num_partitions),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (on, matches) =
+        knn_join_with_unmatched_rows(&left_partitions, &right_partitions, query_is_left);
+    let sql = match join_type {
+        JoinType::Left => format!("SELECT L.id, R.id FROM L LEFT JOIN R ON {on}"),
+        JoinType::Right => format!("SELECT L.id, R.id FROM L RIGHT JOIN R ON {on}"),
+        JoinType::Full => format!("SELECT L.id, R.id FROM L FULL OUTER JOIN R ON {on}"),
+        JoinType::LeftSemi => format!("SELECT L.id FROM L LEFT SEMI JOIN R ON {on}"),
+        JoinType::LeftAnti => format!("SELECT L.id FROM L LEFT ANTI JOIN R ON {on}"),
+        JoinType::RightSemi => format!("SELECT R.id FROM L RIGHT SEMI JOIN R ON {on}"),
+        JoinType::RightAnti => format!("SELECT R.id FROM L RIGHT ANTI JOIN R ON {on}"),
+        _ => unreachable!(),
+    };
+    let expected = knn_join_rows_of_join_type(
+        &matches,
+        &ids_of(&left_partitions),
+        &ids_of(&right_partitions),
+        join_type,
+    );
+
+    let result = run_spatial_join_query(
+        &left_schema,
+        &right_schema,
+        left_partitions,
+        right_partitions,
+        Some(options),
+        max_batch_size,
+        &sql,
+    )
+    .await;
+    // Over several spatial partitions only the outer joins that keep the query side's
+    // unmatched rows are supported; the rest return an error, not wrong rows or a panic.
+    let supported_partitioned = matches!(
+        (join_type, query_is_left),
+        (JoinType::Left, true) | (JoinType::Right, false)
+    );
+    if num_partitions > 1 && !supported_partitioned {
+        let err = result.expect_err("expected an error over several spatial partitions");
+        assert!(err.to_string().contains("apache/sedona-db#1541"), "{err}");
+        return Ok(());
+    }
+    let batch = result?;
+    let ids = |i: usize| {
+        let ids = batch
+            .column(i)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        ids.iter().collect::<Vec<_>>()
+    };
+    let mut actual: Vec<_> = if batch.num_columns() == 2 {
+        ids(0).into_iter().zip(ids(1)).collect()
+    } else {
+        ids(0).into_iter().map(|id| (id, None)).collect()
+    };
+    actual.sort();
+
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_knn_mark_joins(
+    #[values(JoinType::LeftMark, JoinType::RightMark)] join_type: JoinType,
+    #[values(true, false)] query_is_left: bool,
+) -> Result<()> {
+    // SQL has no mark join: the KNN join is planned as a LEFT JOIN, then made a mark join, which
+    // marks each row of its side by whether it has a match, whichever side the query side is.
+    let ((left_schema, left_partitions), (right_schema, right_partitions)) =
+        create_knn_test_data((0.1, 10.0), WKB_GEOMETRY)?;
+    let (on, matches) =
+        knn_join_with_unmatched_rows(&left_partitions, &right_partitions, query_is_left);
+    let (ids, matched): (Vec<i32>, HashSet<i32>) = match join_type {
+        JoinType::LeftMark => (
+            ids_of(&left_partitions),
+            matches.iter().map(|(l, _)| *l).collect(),
+        ),
+        _ => (
+            ids_of(&right_partitions),
+            matches.iter().map(|(_, r)| *r).collect(),
+        ),
+    };
+    let mut expected: Vec<_> = ids.iter().map(|id| (*id, matched.contains(id))).collect();
+    expected.sort();
+
+    let options = SpatialJoinOptions::default();
+    let ctx = setup_context(Some(options.clone()), 10)?;
+    ctx.register_table(
+        "L",
+        Arc::new(MemTable::try_new(left_schema, left_partitions)?),
+    )?;
+    ctx.register_table(
+        "R",
+        Arc::new(MemTable::try_new(right_schema, right_partitions)?),
+    )?;
+    let df = ctx
+        .sql(&format!("SELECT * FROM L LEFT JOIN R ON {on}"))
+        .await?;
+    let plan = df.create_physical_plan().await?;
+    let spatial_join_execs = collect_spatial_join_exec(&plan)?;
+    assert_eq!(spatial_join_execs.len(), 1);
+    let exec = spatial_join_execs[0];
+    let mark_exec = SpatialJoinExec::try_new(
+        exec.left.clone(),
+        exec.right.clone(),
+        exec.on.clone(),
+        exec.filter.clone(),
+        &join_type,
+        None,
+        &options,
+    )?;
+
+    let batches = datafusion_physical_plan::collect(Arc::new(mark_exec), ctx.task_ctx()).await?;
+    let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    let id_column = batch.schema().index_of("id")?;
+    let ids = batch
+        .column(id_column)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let marks = batch.column(batch.num_columns() - 1);
+    let marks = marks
+        .as_any()
+        .downcast_ref::<arrow_array::BooleanArray>()
+        .unwrap();
+    let mut actual: Vec<_> = ids
+        .values()
+        .iter()
+        .copied()
+        .zip(marks.values().iter())
+        .collect();
+    actual.sort();
+
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+/// The queries of apache/sedona-db#1515: a LEFT JOIN on ST_KNN keeps a query row none of whose
+/// nearest neighbours passes the other conditions, with nulls for the candidates' columns,
+/// whatever their types.
+#[tokio::test]
+async fn test_knn_left_join_keeps_unmatched_query_rows() -> Result<()> {
+    let ctx = setup_context(Some(SpatialJoinOptions::default()), 8192)?;
+    let query = |rids: [&str; 2], on: &str| {
+        format!(
+            "WITH l AS (SELECT * FROM (VALUES (1, ST_Point(0.0, 0.0)), (2, ST_Point(100.0, 0.0))) AS t(id, geom)), \
+             r AS (SELECT * FROM (VALUES ({}, ST_Point(1.0, 0.0)), ({}, ST_Point(5.0, 0.0))) AS t(rid, geom)) \
+             SELECT l.id, r.rid FROM l LEFT JOIN r ON {on} ORDER BY l.id",
+            rids[0], rids[1]
+        )
+    };
+    let rows = async |sql: String| -> Result<String> {
+        let batches = ctx.sql(&sql).await?.collect().await?;
+        Ok(datafusion::arrow::util::pretty::pretty_format_batches(&batches)?.to_string())
+    };
+
+    let unmatched = rows(query(
+        ["10", "30"],
+        "ST_KNN(l.geom, r.geom, 1) AND ST_Distance(l.geom, r.geom) <= 10",
+    ))
+    .await?;
+    assert_eq!(
+        unmatched,
+        "+----+-----+\n\
+         | id | rid |\n\
+         +----+-----+\n\
+         | 1  | 10  |\n\
+         | 2  |     |\n\
+         +----+-----+"
+    );
+
+    let other_types = rows(query(["'a'", "'c'"], "ST_KNN(l.geom, r.geom, 1)")).await?;
+    assert_eq!(
+        other_types,
+        "+----+-----+\n\
+         | id | rid |\n\
+         +----+-----+\n\
+         | 1  | a   |\n\
+         | 2  | c   |\n\
+         +----+-----+"
+    );
+    Ok(())
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_knn_join_include_tie_breakers(
@@ -1651,8 +2007,10 @@ async fn test_knn_join_include_tie_breakers(
     // Spacing by 10 keeps other probes' candidates far enough away that they never interfere.
     //
     // With k=1:
-    // - knn_include_tie_breakers=false should return exactly 1 match per probe row.
-    // - knn_include_tie_breakers=true should return 2 matches per probe row (both ties).
+    // - no tie-breakers should return exactly 1 match per probe row.
+    // - tie-breakers should return 2 matches per probe row (both ties).
+    // ST_KNN's fifth argument asks for tie-breakers or not; without it, the
+    // knn_include_tie_breakers option does.
     //
     // The exact choice of which tied row is returned when tie-breakers are disabled is not
     // asserted (it is allowed to be either tied candidate).
@@ -1735,12 +2093,6 @@ async fn test_knn_join_include_tie_breakers(
     let left_partitions = vec![left_batches];
     let right_partitions = vec![right_batches];
 
-    let sql = format!(
-        "SELECT L.id AS l_id, R.id AS r_id \
-            FROM L JOIN R \
-            ON ST_KNN(ST_GeomFromWKT(L.wkt), ST_GeomFromWKT(R.wkt), {k}, false)"
-    );
-
     let base_options = SpatialJoinOptions {
         debug: SpatialJoinDebugOptions {
             num_spatial_partitions: NumSpatialPartitionsConfig::Fixed(num_partitions),
@@ -1749,100 +2101,79 @@ async fn test_knn_join_include_tie_breakers(
         ..Default::default()
     };
 
-    // Without tie-breakers: exactly 1 match per probe row.
-    let out_no_ties = run_spatial_join_query(
-        &schema,
-        &schema,
-        left_partitions.clone(),
-        right_partitions.clone(),
-        Some(SpatialJoinOptions {
-            knn_include_tie_breakers: false,
-            ..base_options.clone()
-        }),
-        max_batch_size,
-        &sql,
-    )
-    .await?;
-    let combined = arrow::compute::concat_batches(&out_no_ties.schema(), &[out_no_ties])?;
+    // ST_KNN's fifth argument decides over the session's option; without it, the option does.
+    for option in [false, true] {
+        for argument in [None, Some(false), Some(true)] {
+            let tie_argument = argument.map(|a| format!(", {a}")).unwrap_or_default();
+            let sql = format!(
+                "SELECT L.id AS l_id, R.id AS r_id \
+                    FROM L JOIN R \
+                    ON ST_KNN(ST_GeomFromWKT(L.wkt), ST_GeomFromWKT(R.wkt), {k}, false{tie_argument})"
+            );
+            let out = run_spatial_join_query(
+                &schema,
+                &schema,
+                left_partitions.clone(),
+                right_partitions.clone(),
+                Some(SpatialJoinOptions {
+                    knn_include_tie_breakers: option,
+                    ..base_options.clone()
+                }),
+                max_batch_size,
+                &sql,
+            )
+            .await?;
+            let combined = arrow::compute::concat_batches(&out.schema(), &[out])?;
+            let l_ids = combined
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int32Array>()
+                .unwrap();
+            let r_ids = combined
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow_array::Int32Array>()
+                .unwrap();
 
-    let l_ids = combined
-        .column(0)
-        .as_any()
-        .downcast_ref::<arrow_array::Int32Array>()
-        .unwrap();
-    let r_ids = combined
-        .column(1)
-        .as_any()
-        .downcast_ref::<arrow_array::Int32Array>()
-        .unwrap();
+            let mut per_left: std::collections::HashMap<i32, Vec<i32>> =
+                std::collections::HashMap::new();
+            for i in 0..combined.num_rows() {
+                per_left
+                    .entry(l_ids.value(i))
+                    .or_default()
+                    .push(r_ids.value(i));
+            }
+            assert_eq!(per_left.len() as i32, num_probe_rows);
 
-    let mut per_left: std::collections::HashMap<i32, Vec<i32>> = std::collections::HashMap::new();
-    for i in 0..combined.num_rows() {
-        per_left
-            .entry(l_ids.value(i))
-            .or_default()
-            .push(r_ids.value(i));
-    }
-
-    assert_eq!(per_left.len() as i32, num_probe_rows);
-    for l_id in 0..num_probe_rows {
-        let r_list = per_left.get(&l_id).unwrap();
-        assert_eq!(
-            r_list.len(),
-            1,
-            "expected exactly 1 match for l_id={l_id} when tie-breakers are disabled"
-        );
-        let base = l_id * 10;
-        let r_id = r_list[0];
-        assert!(
-            r_id == base + 1 || r_id == base + 2,
-            "expected a tied nearest neighbor for l_id={l_id}, got r_id={r_id}"
-        );
-    }
-
-    // With tie-breakers: exactly 2 matches per probe row (both tied candidates).
-    let out_with_ties = run_spatial_join_query(
-        &schema,
-        &schema,
-        left_partitions.clone(),
-        right_partitions.clone(),
-        Some(SpatialJoinOptions {
-            knn_include_tie_breakers: true,
-            ..base_options
-        }),
-        max_batch_size,
-        &sql,
-    )
-    .await?;
-    let combined = arrow::compute::concat_batches(&out_with_ties.schema(), &[out_with_ties])?;
-    let l_ids = combined
-        .column(0)
-        .as_any()
-        .downcast_ref::<arrow_array::Int32Array>()
-        .unwrap();
-    let r_ids = combined
-        .column(1)
-        .as_any()
-        .downcast_ref::<arrow_array::Int32Array>()
-        .unwrap();
-
-    let mut per_left: std::collections::HashMap<i32, Vec<i32>> = std::collections::HashMap::new();
-    for i in 0..combined.num_rows() {
-        per_left
-            .entry(l_ids.value(i))
-            .or_default()
-            .push(r_ids.value(i));
-    }
-    assert_eq!(per_left.len() as i32, num_probe_rows);
-    for l_id in 0..num_probe_rows {
-        let mut r_list = per_left.get(&l_id).unwrap().clone();
-        r_list.sort();
-        let base = l_id * 10;
-        assert_eq!(
-            r_list,
-            vec![base + 1, base + 2],
-            "expected both tied nearest neighbors for l_id={l_id}"
-        );
+            let include_tie_breakers = argument.unwrap_or(option);
+            for l_id in 0..num_probe_rows {
+                let mut r_list = per_left.get(&l_id).unwrap().clone();
+                r_list.sort();
+                let base = l_id * 10;
+                if include_tie_breakers {
+                    // Exactly 2 matches per probe row (both tied candidates).
+                    assert_eq!(
+                        r_list,
+                        vec![base + 1, base + 2],
+                        "expected both tied nearest neighbors for l_id={l_id} \
+                         (option={option}, argument={argument:?})"
+                    );
+                } else {
+                    // Exactly 1 match per probe row.
+                    assert_eq!(
+                        r_list.len(),
+                        1,
+                        "expected exactly 1 match for l_id={l_id} \
+                         (option={option}, argument={argument:?})"
+                    );
+                    let r_id = r_list[0];
+                    assert!(
+                        r_id == base + 1 || r_id == base + 2,
+                        "expected a tied nearest neighbor for l_id={l_id}, got r_id={r_id}"
+                    );
+                }
+            }
+        }
     }
 
     Ok(())
@@ -2087,4 +2418,1014 @@ async fn plan_for_filter_pushdown_test(sql: &str) -> Result<Arc<dyn ExecutionPla
 
     let df = ctx.sql(sql).await?;
     df.create_physical_plan().await
+}
+
+/// Regression for apache/sedona-db#1515: LEFT JOIN on ST_KNN must keep unmatched
+/// probe (SQL-left) rows with NULL right columns, and must not emit unmatched
+/// build (SQL-right) candidates into the left schema.
+#[tokio::test]
+async fn test_knn_left_join_unmatched_probe_keeps_left_columns() -> Result<()> {
+    let options = SpatialJoinOptions {
+        spatial_join_reordering: false,
+        ..Default::default()
+    };
+    let ctx = setup_context(Some(options), 30)?;
+
+    // Silent-wrong case from #1515: distance filter drops the only KNN hit for
+    // left id=2, so that probe row must appear with NULL rid — not a leftover
+    // candidate id shifted into the left column.
+    let sql = r#"
+        WITH l AS (
+            SELECT * FROM (VALUES
+                (1, ST_Point(0.0, 0.0)),
+                (2, ST_Point(100.0, 0.0))
+            ) AS t(id, geom)
+        ),
+        r AS (
+            SELECT * FROM (VALUES
+                (10, ST_Point(1.0, 0.0)),
+                (30, ST_Point(5.0, 0.0))
+            ) AS t(rid, geom)
+        )
+        SELECT l.id, r.rid
+        FROM l LEFT JOIN r
+          ON ST_KNN(l.geom, r.geom, 1) AND ST_Distance(l.geom, r.geom) <= 10
+        ORDER BY l.id
+    "#;
+
+    let batches = ctx.sql(sql).await?.collect().await?;
+    let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    assert_eq!(
+        batch.num_rows(),
+        2,
+        "expected one result row per left probe"
+    );
+
+    let ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow_array::Int64Array>()
+        .expect("l.id should be Int64");
+    let rids = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<arrow_array::Int64Array>()
+        .expect("r.rid should be Int64");
+
+    assert_eq!(ids.value(0), 1);
+    assert_eq!(rids.value(0), 10);
+    assert_eq!(ids.value(1), 2, "unmatched left id must stay on the left");
+    assert!(
+        rids.is_null(1),
+        "unmatched left row must have NULL right columns"
+    );
+
+    Ok(())
+}
+
+/// Regression for apache/sedona-db#1515: when left/right key types differ, wrongly
+/// emitting unmatched build rows into left columns fails with a schema error.
+#[tokio::test]
+async fn test_knn_left_join_unmatched_with_mismatched_key_types() -> Result<()> {
+    let options = SpatialJoinOptions {
+        spatial_join_reordering: false,
+        ..Default::default()
+    };
+    let ctx = setup_context(Some(options), 30)?;
+
+    let sql = r#"
+        WITH l AS (
+            SELECT * FROM (VALUES
+                (1, ST_Point(0.0, 0.0)),
+                (2, ST_Point(100.0, 0.0))
+            ) AS t(id, geom)
+        ),
+        r AS (
+            SELECT * FROM (VALUES
+                ('a', ST_Point(1.0, 0.0)),
+                -- Far candidate that is never the 1-NN of either left row, so it
+                -- remains an unmatched build row (Utf8). Before the fix this was
+                -- emitted into the Int64 left column and failed schema checks.
+                ('c', ST_Point(1000.0, 0.0))
+            ) AS t(rid, geom)
+        )
+        SELECT l.id, r.rid
+        FROM l LEFT JOIN r ON ST_KNN(l.geom, r.geom, 1)
+        ORDER BY l.id
+    "#;
+
+    let batches = ctx.sql(sql).await?.collect().await?;
+    let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    assert_eq!(batch.num_rows(), 2);
+
+    let ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow_array::Int64Array>()
+        .expect("l.id should be Int64");
+    let rids = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("r.rid should be Utf8");
+
+    assert_eq!(ids.value(0), 1);
+    assert_eq!(rids.value(0), "a");
+    assert_eq!(ids.value(1), 2);
+    // Both left points are closer to 'a' than to far 'c'.
+    assert_eq!(rids.value(1), "a");
+
+    Ok(())
+}
+
+/// Partitioned+spill regression for #1519: query-side ON filter under Fixed(4).
+///
+/// Maintainer @zhangfengcdt observed a panic with `ST_KNN(...) AND l.id % 2 = 0`
+/// when `num_spatial_partitions = Fixed(4)`. Unmatched probe emission must not
+/// feed null-padded rows into KNNResultsMerger::ingest; emit them after merge.
+#[tokio::test]
+async fn test_knn_left_join_partitioned_query_filter_keeps_unmatched() -> Result<()> {
+    let debug = SpatialJoinDebugOptions {
+        num_spatial_partitions: NumSpatialPartitionsConfig::Fixed(4),
+        force_spill: true,
+        memory_for_intermittent_usage: None,
+        ..Default::default()
+    };
+    let options = SpatialJoinOptions {
+        spatial_join_reordering: false,
+        debug,
+        ..Default::default()
+    };
+    let ctx = setup_context(Some(options), 30)?;
+
+    // Place the unmatched (odd) row in the middle of the probe batch.
+    let left_vals = (0..20)
+        .map(|i| format!("({i}, ST_Point({i}.0, 0.0))"))
+        .collect::<Vec<_>>()
+        .join(",\n                ");
+    let right_vals = (0..20)
+        .map(|i| format!("({i}, ST_Point({i}.0, 0.1))"))
+        .collect::<Vec<_>>()
+        .join(",\n                ");
+
+    let sql = format!(
+        r#"
+        WITH l AS (
+            SELECT * FROM (VALUES
+                {left_vals}
+            ) AS t(id, geom)
+        ),
+        r AS (
+            SELECT * FROM (VALUES
+                {right_vals}
+            ) AS t(rid, geom)
+        )
+        SELECT l.id, r.rid
+        FROM l LEFT JOIN r
+          ON ST_KNN(l.geom, r.geom, 1) AND l.id % 2 = 0
+        ORDER BY l.id
+        "#
+    );
+    let batches = ctx.sql(&sql).await?.collect().await?;
+    let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    assert_eq!(
+        batch.num_rows(),
+        20,
+        "expected one result row per left probe under Fixed(4)+spill"
+    );
+
+    let ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow_array::Int64Array>()
+        .expect("l.id should be Int64");
+    let rids = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<arrow_array::Int64Array>()
+        .expect("r.rid should be Int64");
+
+    for i in 0..20 {
+        assert_eq!(ids.value(i), i as i64);
+        if i % 2 == 0 {
+            assert!(!rids.is_null(i), "even left id={i} should match its 1-NN");
+            assert_eq!(rids.value(i), i as i64);
+        } else {
+            assert!(
+                rids.is_null(i),
+                "odd left id={i} must stay unmatched with NULL rid"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Partitioned+spill regression for #1519: object-side ON filter under Fixed(4).
+///
+/// Maintainer observed dropped left rows with `ST_KNN(...) AND r.rid % 3 = 0`.
+/// After merge, probes whose filtered neighbors were all eliminated must still
+/// appear as unmatched LEFT rows.
+#[tokio::test]
+async fn test_knn_left_join_partitioned_object_filter_keeps_unmatched() -> Result<()> {
+    let debug = SpatialJoinDebugOptions {
+        num_spatial_partitions: NumSpatialPartitionsConfig::Fixed(4),
+        force_spill: true,
+        memory_for_intermittent_usage: None,
+        ..Default::default()
+    };
+    let options = SpatialJoinOptions {
+        spatial_join_reordering: false,
+        debug,
+        ..Default::default()
+    };
+    let ctx = setup_context(Some(options), 30)?;
+
+    let left_vals = (0..20)
+        .map(|i| format!("({i}, ST_Point({i}.0, 0.0))"))
+        .collect::<Vec<_>>()
+        .join(",\n                ");
+    let right_vals = (0..20)
+        .map(|i| format!("({i}, ST_Point({i}.0, 0.1))"))
+        .collect::<Vec<_>>()
+        .join(",\n                ");
+
+    let sql = format!(
+        r#"
+        WITH l AS (
+            SELECT * FROM (VALUES
+                {left_vals}
+            ) AS t(id, geom)
+        ),
+        r AS (
+            SELECT * FROM (VALUES
+                {right_vals}
+            ) AS t(rid, geom)
+        )
+        SELECT l.id, r.rid
+        FROM l LEFT JOIN r
+          ON ST_KNN(l.geom, r.geom, 1) AND r.rid % 3 = 0
+        ORDER BY l.id
+        "#
+    );
+    let batches = ctx.sql(&sql).await?.collect().await?;
+    let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    assert_eq!(
+        batch.num_rows(),
+        20,
+        "expected one result row per left probe under Fixed(4)+spill"
+    );
+
+    let ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow_array::Int64Array>()
+        .expect("l.id should be Int64");
+    let rids = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<arrow_array::Int64Array>()
+        .expect("r.rid should be Int64");
+
+    for i in 0..20 {
+        assert_eq!(ids.value(i), i as i64);
+        if i % 3 == 0 {
+            assert!(
+                !rids.is_null(i),
+                "left id={i} whose 1-NN rid%3==0 should match"
+            );
+            assert_eq!(rids.value(i), i as i64);
+        } else {
+            assert!(
+                rids.is_null(i),
+                "left id={i} must stay unmatched when its 1-NN fails the object filter"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Same distance-filter unmatched case as the single-partition #1515 regression,
+/// but with Fixed(4)+spill so the unmatched row sits mid-batch through the merger.
+#[tokio::test]
+async fn test_knn_left_join_partitioned_distance_filter_unmatched_mid_batch() -> Result<()> {
+    let debug = SpatialJoinDebugOptions {
+        num_spatial_partitions: NumSpatialPartitionsConfig::Fixed(4),
+        force_spill: true,
+        memory_for_intermittent_usage: None,
+        ..Default::default()
+    };
+    let options = SpatialJoinOptions {
+        spatial_join_reordering: false,
+        debug,
+        ..Default::default()
+    };
+    let ctx = setup_context(Some(options), 30)?;
+
+    // Unmatched probe id=2 is deliberately in the middle of the probe batch.
+    let sql = r#"
+        WITH l AS (
+            SELECT * FROM (VALUES
+                (1, ST_Point(0.0, 0.0)),
+                (2, ST_Point(100.0, 0.0)),
+                (3, ST_Point(2.0, 0.0))
+            ) AS t(id, geom)
+        ),
+        r AS (
+            SELECT * FROM (VALUES
+                (10, ST_Point(1.0, 0.0)),
+                (30, ST_Point(5.0, 0.0))
+            ) AS t(rid, geom)
+        )
+        SELECT l.id, r.rid
+        FROM l LEFT JOIN r
+          ON ST_KNN(l.geom, r.geom, 1) AND ST_Distance(l.geom, r.geom) <= 10
+        ORDER BY l.id
+    "#;
+    let batches = ctx.sql(sql).await?.collect().await?;
+    let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    assert_eq!(batch.num_rows(), 3);
+
+    let ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow_array::Int64Array>()
+        .expect("l.id should be Int64");
+    let rids = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<arrow_array::Int64Array>()
+        .expect("r.rid should be Int64");
+
+    assert_eq!(ids.value(0), 1);
+    assert_eq!(rids.value(0), 10);
+    assert_eq!(ids.value(1), 2, "unmatched mid-batch left id must stay");
+    assert!(
+        rids.is_null(1),
+        "unmatched mid-batch row must have NULL rid"
+    );
+    assert_eq!(ids.value(2), 3);
+    assert_eq!(rids.value(2), 10);
+
+    Ok(())
+}
+
+/// Partitioned+spill regression for #1519: all-NULL candidate geometries.
+///
+/// Maintainer @jiayuasu observed that under Fixed(4)+force_spill, probes with
+/// zero raw KNN candidates never reach KNNResultsMerger, so the unmatched-index
+/// path cannot emit outer rows. Base returns three NULL-padded rows; head
+/// returned none.
+#[tokio::test]
+async fn test_knn_left_join_partitioned_all_null_candidates_keeps_unmatched() -> Result<()> {
+    let debug = SpatialJoinDebugOptions {
+        num_spatial_partitions: NumSpatialPartitionsConfig::Fixed(4),
+        force_spill: true,
+        memory_for_intermittent_usage: None,
+        ..Default::default()
+    };
+    let options = SpatialJoinOptions {
+        spatial_join_reordering: false,
+        debug,
+        ..Default::default()
+    };
+    let ctx = setup_context(Some(options), 3)?;
+
+    let sql = r#"
+        WITH l AS (
+          SELECT id, ST_Point(x, 0.0) AS geom
+          FROM (VALUES (1, 0.0), (2, 10.0), (3, 20.0)) AS t(id, x)
+        ), r AS (
+          SELECT rid, ST_GeomFromText(wkt) AS geom
+          FROM (VALUES
+            (100, CAST(NULL AS VARCHAR)),
+            (101, CAST(NULL AS VARCHAR)),
+            (102, CAST(NULL AS VARCHAR))
+          ) AS t(rid, wkt)
+        )
+        SELECT l.id, r.rid
+        FROM r RIGHT JOIN l ON ST_KNN(l.geom, r.geom, 1)
+        ORDER BY l.id
+    "#;
+    let batches = ctx.sql(sql).await?.collect().await?;
+    let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    assert_eq!(
+        batch.num_rows(),
+        3,
+        "all-NULL candidates under Fixed(4)+spill must keep left rows"
+    );
+
+    let ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow_array::Int64Array>()
+        .expect("l.id should be Int64");
+    let rids = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<arrow_array::Int64Array>()
+        .expect("r.rid should be Int64");
+
+    assert_eq!(ids.value(0), 1);
+    assert!(rids.is_null(0));
+    assert_eq!(ids.value(1), 2);
+    assert!(rids.is_null(1));
+    assert_eq!(ids.value(2), 3);
+    assert!(rids.is_null(2));
+
+    Ok(())
+}
+
+/// Same all-NULL candidates case with k=0 (always zero raw neighbors).
+#[tokio::test]
+async fn test_knn_left_join_partitioned_k0_all_null_candidates_keeps_unmatched() -> Result<()> {
+    let debug = SpatialJoinDebugOptions {
+        num_spatial_partitions: NumSpatialPartitionsConfig::Fixed(4),
+        force_spill: true,
+        memory_for_intermittent_usage: None,
+        ..Default::default()
+    };
+    let options = SpatialJoinOptions {
+        spatial_join_reordering: false,
+        debug,
+        ..Default::default()
+    };
+    let ctx = setup_context(Some(options), 3)?;
+
+    let sql = r#"
+        WITH l AS (
+          SELECT id, ST_Point(x, 0.0) AS geom
+          FROM (VALUES (1, 0.0), (2, 10.0), (3, 20.0)) AS t(id, x)
+        ), r AS (
+          SELECT rid, ST_GeomFromText(wkt) AS geom
+          FROM (VALUES
+            (100, CAST(NULL AS VARCHAR)),
+            (101, CAST(NULL AS VARCHAR)),
+            (102, CAST(NULL AS VARCHAR))
+          ) AS t(rid, wkt)
+        )
+        SELECT l.id, r.rid
+        FROM r RIGHT JOIN l ON ST_KNN(l.geom, r.geom, 0)
+        ORDER BY l.id
+    "#;
+    let batches = ctx.sql(sql).await?.collect().await?;
+    let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    assert_eq!(
+        batch.num_rows(),
+        3,
+        "k=0 under Fixed(4)+spill must keep left rows"
+    );
+
+    let ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow_array::Int64Array>()
+        .expect("l.id should be Int64");
+    let rids = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<arrow_array::Int64Array>()
+        .expect("r.rid should be Int64");
+
+    for i in 0..3 {
+        assert_eq!(ids.value(i), (i as i64) + 1);
+        assert!(rids.is_null(i));
+    }
+
+    Ok(())
+}
+
+// A spatial join must return `Poll::Pending` now and then while it works, even when it has
+// no output yet. A query is cancelled by dropping its stream, which only takes effect at
+// such a point (#1554).
+
+fn circle_wkt(cx: f64, cy: f64, r: f64, n: usize) -> String {
+    let mut coords: Vec<String> = (0..n)
+        .map(|i| {
+            let a = 2.0 * std::f64::consts::PI * (i as f64) / (n as f64);
+            format!("{} {}", cx + r * a.cos(), cy + r * a.sin())
+        })
+        .collect();
+    coords.push(coords[0].clone());
+    format!("POLYGON (({}))", coords.join(", "))
+}
+
+/// `n` grid points, 101 per row and 0.4 apart, all inside
+/// `circle_wkt(50.0, 50.0, 45.0, 64)` for `n` up to 15,000.
+fn grid_points(n: usize) -> Vec<String> {
+    (0..n)
+        .map(|i| {
+            let x = 30.0 + (i % 101) as f64 * 0.4;
+            let y = 30.0 + (i / 101) as f64 * 0.4;
+            format!("POINT ({x} {y})")
+        })
+        .collect()
+}
+
+/// A one-batch table with an `id` column and a `geometry` column from WKT.
+fn wkt_table(ids: Vec<i32>, wkts: &[String]) -> Result<Arc<dyn TableProvider>> {
+    wkt_table_in_batches(ids, wkts, wkts.len())
+}
+
+/// Like [`wkt_table`], in batches of `rows_per_batch` rows.
+fn wkt_table_in_batches(
+    ids: Vec<i32>,
+    wkts: &[String],
+    rows_per_batch: usize,
+) -> Result<Arc<dyn TableProvider>> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        WKB_GEOMETRY.to_storage_field("geometry", true)?,
+    ]));
+    let wkts: Vec<Option<&str>> = wkts.iter().map(|wkt| Some(wkt.as_str())).collect();
+    let batches = ids
+        .chunks(rows_per_batch)
+        .zip(wkts.chunks(rows_per_batch))
+        .map(|(ids, wkts)| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(ids.to_vec())),
+                    sedona_testing::create::create_array_storage(wkts, &WKB_GEOMETRY),
+                ],
+            )
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(Arc::new(MemTable::try_new(schema, vec![batches])?))
+}
+
+/// Options that make the join yield at every check instead of after 10 ms of work, so
+/// that tests can count the yields.
+fn yield_at_every_check() -> SpatialJoinOptions {
+    SpatialJoinOptions {
+        debug: SpatialJoinDebugOptions {
+            yield_interval_ms: Some(0),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[derive(Debug, Default)]
+struct PollCounts {
+    rows: usize,
+    pending: usize,
+    pending_after_first_batch: usize,
+    /// `Pending`s for which the task was woken during the poll itself, instead of by
+    /// Tokio after its timers and IO have run.
+    woken_during_poll: usize,
+}
+
+impl PollCounts {
+    /// Checks that the join's yields leave waking the task to Tokio. Waiting for the
+    /// build side (a `futures` `Shared` future) may wake the task once during a poll.
+    fn assert_yields_are_deferred(&self) {
+        assert!(self.woken_during_poll <= 1, "{self:?}");
+    }
+}
+
+/// A waker that counts its wakes and passes them on.
+struct CountingWaker {
+    inner: std::task::Waker,
+    wakes: std::sync::atomic::AtomicUsize,
+}
+
+impl std::task::Wake for CountingWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.wake_by_ref();
+    }
+}
+
+/// Polls `stream` to completion in a spawned Tokio task and counts how often it returns
+/// `Poll::Pending`. The task is polled again only when the stream has it woken, so each
+/// count is a real return to the scheduler, with a fresh task budget after it.
+async fn count_pending_polls(stream: SendableRecordBatchStream) -> Result<PollCounts> {
+    tokio::spawn(async move {
+        let mut stream = stream;
+        let mut counts = PollCounts::default();
+        loop {
+            let next = futures::future::poll_fn(|cx| {
+                let waker = Arc::new(CountingWaker {
+                    inner: cx.waker().clone(),
+                    wakes: std::sync::atomic::AtomicUsize::new(0),
+                });
+                let poll = futures::StreamExt::poll_next_unpin(
+                    &mut stream,
+                    &mut std::task::Context::from_waker(&Arc::clone(&waker).into()),
+                );
+                if poll.is_pending() {
+                    counts.pending += 1;
+                    if counts.rows > 0 {
+                        counts.pending_after_first_batch += 1;
+                    }
+                    if waker.wakes.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                        counts.woken_during_poll += 1;
+                    }
+                }
+                poll
+            })
+            .await;
+            match next {
+                None => return Ok(counts),
+                Some(batch) => counts.rows += batch?.num_rows(),
+            }
+        }
+    })
+    .await
+    .expect("polling task panicked")
+}
+
+/// Plans `sql` on one partition, so that the whole join runs in one stream.
+async fn single_partition_plan(ctx: &SessionContext, sql: &str) -> Result<Arc<dyn ExecutionPlan>> {
+    ctx.sql("SET datafusion.execution.target_partitions = 1")
+        .await?
+        .collect()
+        .await?;
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    assert_eq!(collect_spatial_join_exec(&plan)?.len(), 1);
+    Ok(plan)
+}
+
+/// Executes the [`single_partition_plan`] of `sql`.
+async fn single_partition_stream(
+    ctx: &SessionContext,
+    sql: &str,
+) -> Result<SendableRecordBatchStream> {
+    let plan = single_partition_plan(ctx, sql).await?;
+    datafusion_physical_plan::execute_stream(plan, ctx.task_ctx())
+}
+
+/// A selective range join (every probe row has a candidate, none matches) must yield
+/// while it refines.
+#[tokio::test]
+async fn test_range_join_yields_while_refining() -> Result<()> {
+    let ctx = setup_context(Some(yield_at_every_check()), 8192)?;
+    ctx.register_table(
+        "L",
+        wkt_table(vec![1], &[circle_wkt(50.0, 50.0, 45.0, 64)])?,
+    )?;
+    ctx.register_table("R", wkt_table((0..8192).collect(), &grid_points(8192))?)?;
+    let stream = single_partition_stream(
+        &ctx,
+        "SELECT L.id, R.id FROM L JOIN R ON ST_Touches(L.geometry, R.geometry)",
+    )
+    .await?;
+    let counts = count_pending_polls(stream).await?;
+    counts.assert_yields_are_deferred();
+    assert_eq!(counts.rows, 0);
+    // With the interval at 0, the join yields at every probe row.
+    assert!(counts.pending >= 8192, "{counts:?}");
+    Ok(())
+}
+
+/// One probe row with many candidates, none of them matching, must yield while its
+/// candidates are refined, not only before and after the row.
+#[tokio::test]
+async fn test_range_join_yields_within_a_probe_row() -> Result<()> {
+    let options = SpatialJoinOptions {
+        repartition_probe_side: false,
+        spatial_join_reordering: false,
+        ..yield_at_every_check()
+    };
+    let ctx = setup_context(Some(options), 8192)?;
+    // L stays the build side, so the one point of R is one probe row with 4,096
+    // candidates, fewer than the 16,384 that are refined in parallel. It touches none.
+    let circle = circle_wkt(50.0, 50.0, 45.0, 64);
+    ctx.register_table("L", wkt_table((0..4096).collect(), &vec![circle; 4096])?)?;
+    ctx.register_table("R", wkt_table(vec![1], &grid_points(1))?)?;
+    let stream = single_partition_stream(
+        &ctx,
+        "SELECT L.id, R.id FROM L JOIN R ON ST_Touches(L.geometry, R.geometry)",
+    )
+    .await?;
+    let counts = count_pending_polls(stream).await?;
+    counts.assert_yields_are_deferred();
+    assert_eq!(counts.rows, 0);
+    // With the interval at 0, the join yields before every piece of 64 candidates.
+    assert!(counts.pending >= 4096 / 64, "{counts:?}");
+    Ok(())
+}
+
+/// Probe rows with many candidates are refined in pieces, and, with the interval at 0,
+/// pause between them. Every library and execution mode must still find all the matches.
+#[rstest]
+#[tokio::test]
+async fn test_range_join_with_many_candidates_per_row(
+    #[values(SpatialLibrary::Geo, SpatialLibrary::Geos, SpatialLibrary::Tg)]
+    spatial_library: SpatialLibrary,
+    #[values(
+        ExecutionMode::PrepareNone,
+        ExecutionMode::PrepareBuild,
+        ExecutionMode::PrepareProbe,
+        ExecutionMode::Speculative(20)
+    )]
+    execution_mode: ExecutionMode,
+    #[values(None, Some(0))] yield_interval_ms: Option<u64>,
+) -> Result<()> {
+    let options = SpatialJoinOptions {
+        spatial_library,
+        execution_mode,
+        spatial_join_reordering: false,
+        debug: SpatialJoinDebugOptions {
+            yield_interval_ms,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ctx = setup_context(Some(options), 64)?;
+    // 400 squares of side 10 whose lower-left corners are 0.5 apart, and 256 points 1
+    // apart: most points are in more than 64 squares.
+    let squares: Vec<(f64, f64)> = (0..400)
+        .map(|i| ((i % 20) as f64 * 0.5, (i / 20) as f64 * 0.5))
+        .collect();
+    let points: Vec<(f64, f64)> = (0..256)
+        .map(|i| (0.25 + (i % 16) as f64, 0.25 + (i / 16) as f64))
+        .collect();
+    let square_wkts: Vec<String> = squares
+        .iter()
+        .map(|(x, y)| {
+            let (x2, y2) = (x + 10.0, y + 10.0);
+            format!("POLYGON (({x} {y}, {x} {y2}, {x2} {y2}, {x2} {y}, {x} {y}))")
+        })
+        .collect();
+    let point_wkts: Vec<String> = points
+        .iter()
+        .map(|(x, y)| format!("POINT ({x} {y})"))
+        .collect();
+    ctx.register_table("L", wkt_table((0..400).collect(), &square_wkts)?)?;
+    ctx.register_table(
+        "R",
+        wkt_table_in_batches((0..256).collect(), &point_wkts, 64)?,
+    )?;
+
+    let batches = ctx
+        .sql("SELECT L.id, R.id FROM L JOIN R ON ST_Intersects(L.geometry, R.geometry)")
+        .await?
+        .collect()
+        .await?;
+    let mut actual = Vec::new();
+    for batch in &batches {
+        let left = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        let right = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        actual.extend(
+            left.values()
+                .iter()
+                .copied()
+                .zip(right.values().iter().copied()),
+        );
+    }
+    actual.sort();
+
+    let mut expected = Vec::new();
+    for (l, (x, y)) in squares.iter().enumerate() {
+        for (r, (px, py)) in points.iter().enumerate() {
+            if x <= px && *px <= x + 10.0 && y <= py && *py <= y + 10.0 {
+                expected.push((l as i32, r as i32));
+            }
+        }
+    }
+    assert_eq!(expected.len(), 33_856);
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+/// A KNN join whose join filter rejects every neighbor produces no output; it must still
+/// yield while it probes.
+#[tokio::test]
+async fn test_knn_join_yields_while_probing() -> Result<()> {
+    let ctx = setup_context(Some(yield_at_every_check()), 8192)?;
+    ctx.register_table("L", wkt_table((0..16).collect(), &grid_points(16))?)?;
+    ctx.register_table("R", wkt_table((0..8192).collect(), &grid_points(8192))?)?;
+    let stream = single_partition_stream(
+        &ctx,
+        "SELECT L.id, R.id FROM L JOIN R ON ST_KNN(R.geometry, L.geometry, 1, false) AND L.id > R.id + 100000",
+    )
+    .await?;
+    let counts = count_pending_polls(stream).await?;
+    counts.assert_yields_are_deferred();
+    assert_eq!(counts.rows, 0);
+    // With the interval at 0, the join yields after every probe row.
+    assert!(counts.pending >= 8192, "{counts:?}");
+    Ok(())
+}
+
+/// A range join over many small probe batches whose rows hit nothing in the index does
+/// little work per batch and has no output; it must still yield between batches.
+#[tokio::test]
+async fn test_range_join_yields_between_probe_batches() -> Result<()> {
+    // Batches of 8 rows, so that the probe side reaches the join as 64 batches, and no
+    // probe-side shuffle, whose channel would return `Pending` between batches by itself.
+    let options = SpatialJoinOptions {
+        repartition_probe_side: false,
+        ..yield_at_every_check()
+    };
+    let ctx = setup_context(Some(options), 8)?;
+    ctx.register_table(
+        "L",
+        wkt_table(vec![1], &[circle_wkt(50.0, 50.0, 45.0, 64)])?,
+    )?;
+    // 512 points far from the circle: no probe row has a candidate, so no row is refined.
+    let far_points: Vec<String> = (0..512)
+        .map(|i| format!("POINT ({} 1000)", 1000 + i))
+        .collect();
+    ctx.register_table(
+        "R",
+        wkt_table_in_batches((0..512).collect(), &far_points, 8)?,
+    )?;
+    let stream = single_partition_stream(
+        &ctx,
+        "SELECT L.id, R.id FROM L JOIN R ON ST_Intersects(L.geometry, R.geometry)",
+    )
+    .await?;
+    let counts = count_pending_polls(stream).await?;
+    counts.assert_yields_are_deferred();
+    assert_eq!(counts.rows, 0);
+    assert!(counts.pending >= 64, "{counts:?}");
+    Ok(())
+}
+
+/// The check made once per index query also covers probe batches whose rows are never
+/// searched, such as empty geometries, and is the only check for indexes without a
+/// per-row loop: many such batches must still yield between batches.
+#[tokio::test]
+async fn test_range_join_yields_between_probe_batches_of_unsearched_rows() -> Result<()> {
+    let options = SpatialJoinOptions {
+        repartition_probe_side: false,
+        ..yield_at_every_check()
+    };
+    let ctx = setup_context(Some(options), 8)?;
+    ctx.register_table(
+        "L",
+        wkt_table(vec![1], &[circle_wkt(50.0, 50.0, 45.0, 64)])?,
+    )?;
+    // 512 empty points in batches of 8: an empty probe box is not searched.
+    let empty_points = vec!["POINT EMPTY".to_string(); 512];
+    ctx.register_table(
+        "R",
+        wkt_table_in_batches((0..512).collect(), &empty_points, 8)?,
+    )?;
+    let stream = single_partition_stream(
+        &ctx,
+        "SELECT L.id, R.id FROM L JOIN R ON ST_Intersects(L.geometry, R.geometry)",
+    )
+    .await?;
+    let counts = count_pending_polls(stream).await?;
+    counts.assert_yields_are_deferred();
+    assert_eq!(counts.rows, 0);
+    assert!(counts.pending >= 64, "{counts:?}");
+    Ok(())
+}
+
+/// Searching the index can take long even when it finds nothing: a probe box that
+/// crosses many index nodes without containing an entry. One probe batch of such rows
+/// must still yield while it is probed.
+#[tokio::test]
+async fn test_range_join_yields_while_searching_without_candidates() -> Result<()> {
+    let options = SpatialJoinOptions {
+        repartition_probe_side: false,
+        ..yield_at_every_check()
+    };
+    let ctx = setup_context(Some(options), 8192)?;
+    // A 64 x 64 grid of points, and lines that run between its rows: each line's box
+    // crosses the grid but contains no point.
+    let grid: Vec<String> = (0..4096)
+        .map(|i| format!("POINT ({} {})", i % 64, i / 64))
+        .collect();
+    ctx.register_table("L", wkt_table((0..4096).collect(), &grid)?)?;
+    let lines: Vec<String> = (0..1024)
+        .map(|i| format!("LINESTRING (0 {y}, 63 {y})", y = (i % 63) as f64 + 0.5))
+        .collect();
+    ctx.register_table("R", wkt_table((0..1024).collect(), &lines)?)?;
+    let stream = single_partition_stream(
+        &ctx,
+        "SELECT L.id, R.id FROM L JOIN R ON ST_Intersects(L.geometry, R.geometry)",
+    )
+    .await?;
+    let counts = count_pending_polls(stream).await?;
+    counts.assert_yields_are_deferred();
+    assert_eq!(counts.rows, 0);
+    // With the interval at 0, the join yields at every probe row, even though no search
+    // finds a candidate.
+    assert!(counts.pending >= 1024, "{counts:?}");
+    Ok(())
+}
+
+/// Emitting the unmatched rows of a large build side consumes no input, so the join must
+/// yield on its own between output batches.
+#[tokio::test]
+async fn test_unmatched_build_rows_yield() -> Result<()> {
+    let options = SpatialJoinOptions {
+        spatial_join_reordering: false,
+        ..Default::default()
+    };
+    // With a batch size of 8, the build side is collected in batches of 8 rows, and the
+    // unmatched build rows pass emits one batch per build batch: 1,024 batches.
+    let ctx = setup_context(Some(options), 8)?;
+    ctx.register_table("L", wkt_table((0..8192).collect(), &grid_points(8192))?)?;
+    ctx.register_table("R", wkt_table(vec![1], &["POINT (1000 1000)".to_string()])?)?;
+    let plan = single_partition_plan(
+        &ctx,
+        "SELECT L.id, R.id FROM L LEFT JOIN R ON ST_Intersects(L.geometry, R.geometry)",
+    )
+    .await?;
+
+    // L stays on the left, which is the build side, so its rows come from the unmatched
+    // build rows pass (a swapped plan would be a RIGHT join).
+    assert_eq!(
+        *collect_spatial_join_exec(&plan)?[0].join_type(),
+        JoinType::Left
+    );
+
+    let stream = datafusion_physical_plan::execute_stream(plan, ctx.task_ctx())?;
+    let counts = count_pending_polls(stream).await?;
+    counts.assert_yields_are_deferred();
+    assert_eq!(counts.rows, 8192);
+    assert!(
+        counts.pending_after_first_batch >= 1024 / 128 - 1,
+        "{counts:?}"
+    );
+    Ok(())
+}
+
+/// When every probe batch has output, such as an outer join that emits its unmatched probe
+/// rows, the join returns a batch after each probe batch, and the next one starts a new
+/// interval. A probe row that takes longer than the interval must be followed by a yield
+/// even when it is the last row of its batch.
+#[tokio::test]
+async fn test_outer_join_yields_after_the_last_probe_row_of_a_batch() -> Result<()> {
+    let options = SpatialJoinOptions {
+        repartition_probe_side: false,
+        spatial_join_reordering: false,
+        debug: SpatialJoinDebugOptions {
+            yield_interval_ms: Some(1),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ctx = setup_context(Some(options), 1)?;
+    // 16 points, one per probe batch, inside 4,096 identical circles: each point has 4,096
+    // candidates and touches none of them, which takes about 40 ms in a debug build and
+    // 4 ms in a release build, well over the interval of 1 ms.
+    let circle = circle_wkt(50.0, 50.0, 45.0, 256);
+    ctx.register_table("L", wkt_table((0..4096).collect(), &vec![circle; 4096])?)?;
+    ctx.register_table(
+        "R",
+        wkt_table_in_batches((0..16).collect(), &grid_points(16), 1)?,
+    )?;
+    let plan = single_partition_plan(
+        &ctx,
+        "SELECT L.id, R.id FROM L RIGHT JOIN R ON ST_Touches(L.geometry, R.geometry)",
+    )
+    .await?;
+
+    // R stays on the right, which is the probe side, so each of its rows is emitted
+    // unmatched at the end of its probe batch.
+    assert_eq!(
+        *collect_spatial_join_exec(&plan)?[0].join_type(),
+        JoinType::Right
+    );
+
+    let stream = datafusion_physical_plan::execute_stream(plan, ctx.task_ctx())?;
+    let counts = count_pending_polls(stream).await?;
+    counts.assert_yields_are_deferred();
+    assert_eq!(counts.rows, 16);
+    assert!(counts.pending >= 16, "{counts:?}");
+    Ok(())
+}
+
+/// A range join whose join filter rejects most matches can go through a whole probe batch
+/// in many short index queries without output; it must yield between them.
+#[tokio::test]
+async fn test_range_join_with_selective_filter_yields_within_batches() -> Result<()> {
+    // Batches of 64 rows: each index query stops after 64 matches, before the filter.
+    let ctx = setup_context(Some(yield_at_every_check()), 64)?;
+    // 16 identical circles: every point matches all of them.
+    let circle = circle_wkt(50.0, 50.0, 45.0, 64);
+    ctx.register_table("L", wkt_table((0..16).collect(), &vec![circle; 16])?)?;
+    ctx.register_table("R", wkt_table((0..8192).collect(), &grid_points(8192))?)?;
+    let stream = single_partition_stream(
+        &ctx,
+        "SELECT L.id, R.id FROM L JOIN R ON ST_Intersects(L.geometry, R.geometry) AND L.id > R.id + 100000",
+    )
+    .await?;
+    let counts = count_pending_polls(stream).await?;
+    counts.assert_yields_are_deferred();
+    assert_eq!(counts.rows, 0);
+    // 131,072 matches in index queries of 64: 2,048 queries in 128 probe batches.
+    assert!(counts.pending >= 1024, "{counts:?}");
+    Ok(())
 }

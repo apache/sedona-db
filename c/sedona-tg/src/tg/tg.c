@@ -1198,6 +1198,58 @@ static bool point_on_segment(struct tg_point p, struct tg_segment s) {
     return collinear(s.a.x, s.a.y, s.b.x, s.b.y, p.x, p.y);
 }
 
+// Returns the exact sign of the cross product (b-a) x (c-a): 1 when c is left
+// of the line through a and b, -1 when it is right, and 0 when it is on it.
+// Shewchuk's error bound decides most cases in plain arithmetic. Otherwise the
+// cross product is expanded into products of the input coordinates, each
+// product is split exactly into two doubles with fma, and the parts are summed
+// with Shewchuk's grow-expansion, so nearly collinear points are not rounded
+// onto the line.
+static int orient_exact(struct tg_point a, struct tg_point b,
+    struct tg_point c)
+{
+    double detleft = (a.x - c.x) * (b.y - c.y);
+    double detright = (a.y - c.y) * (b.x - c.x);
+    double det = detleft - detright;
+    double detsum = fabs(detleft) + fabs(detright);
+    if ((detleft > 0) != (detright > 0) || detleft == 0 || detright == 0 ||
+        fabs(det) > (3.0 + 16.0 * 0x1p-53) * 0x1p-53 * detsum)
+    {
+        return (det > 0) - (det < 0);
+    }
+    double factors[6][2] = {
+        { b.x, c.y }, { -b.x, a.y }, { -a.x, c.y },
+        { -b.y, c.x }, { b.y, a.x }, { a.y, c.x },
+    };
+    double sum[12];
+    int n = 0;
+    for (int i = 0; i < 12; i++) {
+        double x = factors[i/2][0];
+        double y = factors[i/2][1];
+        double p = x * y;
+        double q = i%2 == 0 ? p : fma(x, y, -p);
+        for (int j = 0; j < n; j++) {
+            double s = q + sum[j];
+            double sv = s - q;
+            sum[j] = (q - (s - sv)) + (sum[j] - sv);
+            q = s;
+        }
+        sum[n++] = q;
+    }
+    for (int i = n-1; i >= 0; i--) {
+        if (sum[i] != 0) {
+            return sum[i] > 0 ? 1 : -1;
+        }
+    }
+    return 0;
+}
+
+// Like point_on_segment, but p must be exactly on the segment.
+static bool point_on_segment_exact(struct tg_point p, struct tg_segment s) {
+    return tg_rect_covers_point(tg_segment_rect(s), p) &&
+        orient_exact(s.a, s.b, p) == 0;
+}
+
 static enum tg_raycast_result raycast(struct tg_segment seg,
     struct tg_point p)
 {
@@ -3526,6 +3578,100 @@ bool tg_line_intersects_rect(const struct tg_line *line, struct tg_rect rect) {
     return tg_rect_intersects_line(rect, line);
 }
 
+// Like tg_segment_covers_segment, but both points of b must be exactly on a.
+// Line covers line uses it throughout: a segment that only nearly contains a
+// part of the other line would otherwise cover it.
+static bool segment_covers_segment_exact(struct tg_segment a,
+    struct tg_segment b)
+{
+    return point_on_segment_exact(b.a, a) && point_on_segment_exact(b.b, a);
+}
+
+struct line_covers_segment_iter_ctx {
+    struct tg_segment rest; // the part of the segment not yet known covered
+    struct tg_point next;   // the furthest point along rest that is covered
+    int next_index;         // the line segment that reaches next
+    bool covers;
+    int index;              // the line segment that covered the rest
+};
+
+static bool line_covers_segment_iter(struct tg_segment seg, int index,
+    void *udata)
+{
+    struct line_covers_segment_iter_ctx *ctx = udata;
+    if (segment_covers_segment_exact(seg, ctx->rest)) {
+        ctx->covers = true;
+        ctx->index = index;
+        return false;
+    }
+    if (!point_on_segment_exact(ctx->rest.a, seg)) {
+        return true;
+    }
+    // The segment starts the rest but ends before rest.b. Keep the endpoint
+    // that reaches the furthest along rest. Both points must be exactly on
+    // the segments: once the walk moves through a vertex that is only nearly
+    // on them, the following segments can cover the rest by construction.
+    struct tg_point pts[2] = { seg.a, seg.b };
+    for (int i = 0; i < 2; i++) {
+        if (point_on_segment_exact(pts[i], ctx->rest) &&
+            tg_segment_covers_point((struct tg_segment){ ctx->rest.a, pts[i] },
+                ctx->next))
+        {
+            ctx->next = pts[i];
+            ctx->next_index = index;
+        }
+    }
+    return true;
+}
+
+// line_covers_segment returns true if every point of seg is on the line,
+// possibly spanning multiple line segments. index is the line segment to try
+// first. On success, index is set to the line segment that covers the end of
+// seg.
+static bool line_covers_segment(const struct tg_line *line,
+    struct tg_segment seg, int *index)
+{
+    int nsegs = tg_line_num_segments(line);
+    struct line_covers_segment_iter_ctx ctx = { .rest = seg,
+        .next_index = *index };
+    for (bool first = true; ; first = false) {
+        ctx.next = ctx.rest.a;
+        // Check the segments next to the last one before searching, so that
+        // a run of segments along seg does not search the whole line at each
+        // vertex. Skip zero-length segments, so that repeated vertices do not
+        // hide the neighbor. On the first step also check the last segment
+        // itself: it covered the end of the previous segment of the other
+        // line. After that it ends at rest.a and cannot reach further.
+        int last = ctx.next_index;
+        int step = first ? 1 : 2;
+        for (int k = last-1; last >= 0 && k <= last+1 && !ctx.covers;
+            k += step)
+        {
+            int away = k < last ? -1 : 1;
+            for (int probe = k; probe >= 0 && probe < nsegs; probe += away) {
+                struct tg_segment s = tg_line_segment_at(line, probe);
+                if (probe == last || !pteq(s.a, s.b)) {
+                    line_covers_segment_iter(s, probe, &ctx);
+                    break;
+                }
+            }
+        }
+        if (!ctx.covers && pteq(ctx.next, ctx.rest.a)) {
+            tg_line_search(line, (struct tg_rect){ ctx.rest.a, ctx.rest.a },
+                line_covers_segment_iter, &ctx);
+        }
+        if (ctx.covers) {
+            *index = ctx.index;
+            return true;
+        }
+        if (pteq(ctx.next, ctx.rest.a)) {
+            return false;
+        }
+        // Every step moves rest.a to a line vertex closer to rest.b.
+        ctx.rest.a = ctx.next;
+    }
+}
+
 /// Tests whether a line contains another line
 /// @see LineFuncs
 bool tg_line_covers_line(const struct tg_line *a, const struct tg_line *b) {
@@ -3534,38 +3680,30 @@ bool tg_line_covers_line(const struct tg_line *a, const struct tg_line *b) {
     if (!tg_rect_covers_rect(tg_line_rect(a), tg_line_rect(b))) {
         return false;
     }
-    // locate the first "other" segment that contains the first "line" segment.
     int ansegs = tg_line_num_segments(a);
-    int j = -1;
-    for (int k = 0; k < ansegs; k++) {
-        if (tg_segment_covers_segment(tg_line_segment_at(a, k),
-            tg_line_segment_at(b, 0)))
-        {
-            j = k;
-            break;
-        }
-    }
-    if (j == -1) {
-        return false;
-    }
     int bnsegs = tg_line_num_segments(b);
-    for (int i = 1; i < bnsegs && j < ansegs; i++) {
-        struct tg_segment aseg = tg_line_segment_at(a, j);
+    int j = 0;
+    for (int i = 0; i < bnsegs; i++) {
         struct tg_segment bseg = tg_line_segment_at(b, i);
-        if (tg_segment_covers_segment(aseg, bseg)) {
+        // Fast path for b following a, forward or reversed, one segment at a
+        // time.
+        if (segment_covers_segment_exact(tg_line_segment_at(a, j), bseg)) {
             continue;
         }
-        if (pteq(bseg.a, aseg.a)) {
-            // reverse it
-            if (j == 0) {
-                return false;
-            }
-            j--;
-            i--;
-        } else if (pteq(bseg.a, aseg.b)) {
-            // forward it
+        if (j+1 < ansegs &&
+            segment_covers_segment_exact(tg_line_segment_at(a, j+1), bseg))
+        {
             j++;
-            i--;
+            continue;
+        }
+        if (j > 0 &&
+            segment_covers_segment_exact(tg_line_segment_at(a, j-1), bseg))
+        {
+            j--;
+            continue;
+        }
+        if (!line_covers_segment(a, bseg, &j)) {
+            return false;
         }
     }
     return true;
@@ -3595,14 +3733,19 @@ static bool segment_touches0(struct tg_segment seg,
     if (!tg_segment_covers_point(seg, a)) {
         return false;
     }
-    if (!collinear(seg.a.x, seg.a.y, seg.b.x, seg.b.y, b.x, b.y)) {
+    if (orient_exact(seg.a, seg.b, b) != 0) {
         return true;
     }
+    // A zero-length segment {a, b} has no direction to overlap with. The
+    // overlap must be exact, or nearly collinear lines that only share a
+    // point would stop touching.
+    bool overlaps = !pteq(a, b) && point_on_segment_exact(b, seg);
+    struct tg_rect ab = tg_segment_rect((struct tg_segment){ a, b });
     if (pteq(seg.a, a)) {
-        return !tg_segment_covers_point((struct tg_segment){ a, b }, seg.b);
+        return !tg_rect_covers_point(ab, seg.b) && !overlaps;
     }
     if (pteq(seg.b, a)) {
-        return !tg_segment_covers_point((struct tg_segment){ a, b }, seg.a);
+        return !tg_rect_covers_point(ab, seg.a) && !overlaps;
     }
     return false;
 }
@@ -14157,6 +14300,15 @@ static bool wkb_type_match(const struct tg_geom *child, enum tg_geom_type type,
     return child->head.type == type && child_has_z == z && child_has_m == m;
 }
 
+// An empty member of a multi geometry or collection is left out. It adds nothing
+// to any predicate, a multipoint has no way to store an empty point (it would
+// become POINT (0 0)), and an empty line or polygon would be stored as NULL.
+static bool wkb_skip_empty_child(const struct tg_geom *child,
+    enum tg_geom_type type)
+{
+    return child->head.type == type && tg_geom_is_empty(child);
+}
+
 static size_t parse_wkb_multipoint(const uint8_t *wkb, size_t len, size_t i,
     bool swap, bool z, bool m, int depth, enum tg_index ix,
     struct tg_geom **gout)
@@ -14177,6 +14329,11 @@ static size_t parse_wkb_multipoint(const uint8_t *wkb, size_t len, size_t i,
             gerr = point;
             point = NULL;
             goto fail;
+        }
+        if (wkb_skip_empty_child(point, TG_POINT)) {
+            tg_geom_free(point);
+            point = NULL;
+            continue;
         }
         if (!wkb_type_match(point, TG_POINT, z, m)) {
             gerr = make_parse_error(wkb_invalid_child_type());
@@ -14256,6 +14413,11 @@ static size_t parse_wkb_multilinestring(const uint8_t *wkb, size_t len,
             gerr = child;
             child = NULL;
             goto fail;
+        }
+        if (wkb_skip_empty_child(child, TG_LINESTRING)) {
+            tg_geom_free(child);
+            child = NULL;
+            continue;
         }
         if (!wkb_type_match(child, TG_LINESTRING, z, m)) {
             gerr = make_parse_error(wkb_invalid_child_type());
@@ -14338,6 +14500,11 @@ static size_t parse_wkb_multipolygon(const uint8_t *wkb, size_t len,
             child = NULL;
             goto fail;
         }
+        if (wkb_skip_empty_child(child, TG_POLYGON)) {
+            tg_geom_free(child);
+            child = NULL;
+            continue;
+        }
         if (!wkb_type_match(child, TG_POLYGON, z, m)) {
             gerr = make_parse_error(wkb_invalid_child_type());
             goto fail;
@@ -14415,6 +14582,10 @@ static size_t parse_wkb_geometrycollection(const uint8_t *wkb, size_t len,
         if (!child || i == PARSE_FAIL || tg_geom_error(child)) {
             gerr = child;
             goto fail;
+        }
+        if (tg_geom_is_empty(child)) {
+            tg_geom_free(child);
+            continue;
         }
         if (!gvec_append(&geoms, child)) {
             tg_geom_free(child);

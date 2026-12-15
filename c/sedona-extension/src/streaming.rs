@@ -20,16 +20,19 @@
 //! This module provides [`StreamingRecordBatchReader`] for exporting DataFusion streams
 //! over FFI, and [`ffi_stream_to_sendable`] for importing FFI streams back into DataFusion.
 
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, SchemaRef};
 use datafusion_common::{exec_err, Result};
+use datafusion_execution::RecordBatchStream;
 use datafusion_physical_plan::SendableRecordBatchStream;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 
 use crate::runtime::RuntimeHandle;
 
@@ -379,35 +382,93 @@ pub unsafe fn ffi_stream_to_sendable(
         }
     });
 
-    // Track last check time for periodic cancellation checking
-    let mut last_check = Instant::now();
-
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |result| {
-        // Check for cancellation periodically (or every batch if no interval)
-        if let Some(ref checker) = cancel_checker {
-            let should_check = match check_interval {
-                Some(interval) => {
-                    let now = Instant::now();
-                    if now.duration_since(last_check) >= interval {
-                        last_check = now;
-                        true
-                    } else {
-                        false
-                    }
-                }
-                None => true, // No interval means check every batch
-            };
-
-            if should_check && checker() {
-                return exec_err!("Operation cancelled");
-            }
-        }
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(|result| {
         result.map_err(|e| datafusion_common::DataFusionError::ArrowError(Box::new(e), None))
     });
 
-    Ok(Box::pin(
-        datafusion_physical_plan::stream::RecordBatchStreamAdapter::new(schema, stream),
+    let sendable: SendableRecordBatchStream =
+        Box::pin(datafusion_physical_plan::stream::RecordBatchStreamAdapter::new(schema, stream));
+    Ok(wrap_stream_with_cancel_checker(
+        sendable,
+        cancel_checker,
+        check_interval,
     ))
+}
+
+struct CancelCheckedStream {
+    schema: SchemaRef,
+    inner: Option<SendableRecordBatchStream>,
+    cancel_checker: CancelChecker,
+    check_interval: Option<Duration>,
+    last_check: Instant,
+}
+
+impl CancelCheckedStream {
+    fn should_check(&mut self) -> bool {
+        match self.check_interval {
+            Some(interval) => {
+                let now = Instant::now();
+                if now.duration_since(self.last_check) >= interval {
+                    self.last_check = now;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        }
+    }
+}
+
+impl Stream for CancelCheckedStream {
+    type Item = Result<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.inner.is_none() {
+            return Poll::Ready(None);
+        }
+
+        if self.should_check() && (self.cancel_checker)() {
+            // Drop the inner stream immediately so async producers receive
+            // cancellation and subsequent polls yield end-of-stream.
+            self.inner = None;
+            return Poll::Ready(Some(exec_err!("Operation cancelled")));
+        }
+
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let poll = inner.poll_next_unpin(cx);
+        if matches!(poll, Poll::Ready(None)) {
+            self.inner = None;
+        }
+        poll
+    }
+}
+
+impl RecordBatchStream for CancelCheckedStream {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+}
+
+/// Wrap a [`SendableRecordBatchStream`] so it honors an optional cancellation
+/// checker and check interval.
+pub(crate) fn wrap_stream_with_cancel_checker(
+    stream: SendableRecordBatchStream,
+    cancel_checker: Option<CancelChecker>,
+    check_interval: Option<Duration>,
+) -> SendableRecordBatchStream {
+    match cancel_checker {
+        Some(cancel_checker) => Box::pin(CancelCheckedStream {
+            schema: stream.schema(),
+            inner: Some(stream),
+            cancel_checker,
+            check_interval,
+            last_check: Instant::now(),
+        }),
+        None => stream,
+    }
 }
 
 #[cfg(test)]

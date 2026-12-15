@@ -441,6 +441,43 @@ def test_write_geoparquet_1_1(con, geoarrow_data):
         assert "bbox" in df_roundtrip.columns
 
 
+def test_write_geoparquet_bbox_columns_option(con):
+    # Bounding box columns can be requested or omitted independently of the version
+    df = con.sql("SELECT ST_Point(1, 2) AS geometry")
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_parquet = Path(td) / "tmp.parquet"
+
+        df.to_parquet(tmp_parquet, geoparquet_version="1.1", write_bbox_columns=False)
+        geo_metadata = json.loads(
+            parquet.ParquetFile(tmp_parquet).metadata.metadata[b"geo"]
+        )
+        assert geo_metadata["version"] == "1.1.0"
+        assert "covering" not in geo_metadata["columns"]["geometry"]
+        assert parquet.ParquetFile(tmp_parquet).schema_arrow.names == ["geometry"]
+
+        df.to_parquet(tmp_parquet, geoparquet_version="2.0", write_bbox_columns=True)
+        geo_metadata = json.loads(
+            parquet.ParquetFile(tmp_parquet).metadata.metadata[b"geo"]
+        )
+        assert geo_metadata["version"] == "2.0.0"
+        assert geo_metadata["columns"]["geometry"]["covering"]["bbox"]["xmin"] == [
+            "bbox",
+            "xmin",
+        ]
+        assert parquet.ParquetFile(tmp_parquet).schema_arrow.names == [
+            "bbox",
+            "geometry",
+        ]
+
+        with pytest.raises(
+            SedonaError, match="Bounding box columns require GeoParquet 1.1 or 2.0"
+        ):
+            df.to_parquet(
+                tmp_parquet, geoparquet_version="1.0", write_bbox_columns=True
+            )
+
+
 def test_write_geoparquet_ensure_projjson_crs(con):
     df = con.sql("SELECT ST_Point(1, 2, 'EPSG:3857') AS geometry")
 
@@ -664,6 +701,30 @@ def test_read_parquet_validate_wkb_partial_invalid_rows(con, tmp_path):
         ).to_arrow_table()
 
 
+def test_prune_geography_equals_full_longitude(con, tmp_path):
+    if "s2geography" not in sedonadb.__features__:
+        pytest.skip("Python package built without s2geography")
+
+    path = tmp_path / "full_longitude.parquet"
+    line = "LINESTRING (179 0, 180 0)"
+    con.sql(
+        f"""SELECT ST_GeogFromText(wkt) AS g
+            FROM (VALUES ('{line}'), ('POINT (50 90)')) AS t(wkt)"""
+    ).to_parquet(path, geoparquet_version="2.0")
+
+    with parquet.ParquetFile(path) as f:
+        assert f.metadata.num_row_groups == 1
+        stats = f.metadata.row_group(0).column(0).geo_statistics
+        assert (stats.xmin, stats.xmax) == (-180, 180)
+
+    assert (
+        con.sql(
+            f"""SELECT * FROM "{path}" WHERE ST_Equals(g, ST_GeogFromText('{line}'))"""
+        ).count()
+        == 1
+    )
+
+
 def test_prune_geography_parquet():
     """Test that geography parquet files can be pruned with statistics crossing the antimeridian."""
     if "s2geography" not in sedonadb.__features__:
@@ -857,3 +918,25 @@ def test_st_accessor_with_multiple_non_geometry_columns_from_scan(con, tmp_path)
     assert result["c1"].to_pylist() == ["a", "a"]
     assert result["c2"].to_pylist() == ["b", "b"]
     assert result["_e"].to_pylist() == [False, False]  # Points are not empty
+
+
+@pytest.mark.parametrize("constructor", ["ST_GeomFromText", "ST_GeogFromText"])
+def test_write_sort_by_spatial_matches_sql(con, tmp_path, constructor):
+    if "s2geography" not in sedonadb.__features__:
+        pytest.skip("Spatial ordering requires the S2 kernel")
+
+    query = f"""
+        SELECT id, {constructor}(wkt, 4326) AS geom
+        FROM (VALUES
+            (1, 'POINT (30 10)'), (2, 'POINT (-100 40)'),
+            (3, NULL), (4, 'POINT (10 -40)'), (5, 'POINT (30 10)')
+        ) t(id, wkt)
+    """
+    path = tmp_path / "sorted.parquet"
+    con.sql(query).to_parquet(path, sort_by=["geom", "id"])
+    expected = (
+        con.sql(f"SELECT id FROM ({query}) ORDER BY sd_order(geom) NULLS LAST, id")
+        .to_arrow_table()["id"]
+        .to_pylist()
+    )
+    assert con.read_parquet(path).to_arrow_table()["id"].to_pylist() == expected

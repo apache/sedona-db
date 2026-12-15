@@ -20,19 +20,23 @@ use std::{
 };
 
 use crate::exec::{create_plan_from_sql, resolve_sedona_catalog_ddl};
-use crate::object_storage::ensure_object_store_registered_with_options;
+use crate::object_storage::{
+    ensure_object_store_registered_with_options, register_object_store_and_config_extensions,
+};
 use crate::read::{read_provider, resolve_read_format};
+use crate::type_planner::SedonaTypePlanner;
 use crate::url_table::install_sedona_url_table;
 use crate::{
     catalog::SedonaCatalogRegistry,
     random_geometry_provider::RandomGeometryFunction,
-    show::{show_batches, DisplayTableOptions},
+    show::{show_dataframe, DisplayTableOptions},
 };
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Schema};
 use async_trait::async_trait;
 use datafusion::datasource::file_format::{format_as_file_type, FileFormatFactory};
 use datafusion::datasource::{provider_as_source, MemTable, TableProvider};
+use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
 use datafusion::{
     common::plan_err,
     error::{DataFusionError, Result},
@@ -50,7 +54,7 @@ use datafusion_common::not_impl_err;
 use datafusion_common::TableReference;
 use datafusion_expr::dml::InsertOp;
 use datafusion_expr::sqlparser::dialect::{dialect_from_str, Dialect};
-use datafusion_expr::{AggregateUDFImpl, LogicalPlan, LogicalPlanBuilder, ScalarUDFImpl, SortExpr};
+use datafusion_expr::{AggregateUDFImpl, LogicalPlanBuilder, ScalarUDF, ScalarUDFImpl, SortExpr};
 use parking_lot::Mutex;
 use sedona_catalog::SedonaCatalogList;
 use sedona_common::{sedona_internal_datafusion_err, SedonaOptions};
@@ -82,12 +86,13 @@ use sedona_common::option::DEFAULT_RASTER_CACHE_MAX_BYTES;
 use sedona_query_planner::{
     optimizer::{
         register_ensure_loaded_optimizer, register_sedona_analyzer_rules,
-        register_spatial_join_logical_optimizer, register_vendored_optimizer_rules,
+        register_spatial_join_logical_optimizer, register_spatial_order_optimizer,
     },
     query_planner::SedonaQueryPlanner,
-    raster_batch_budget::RasterBatchBudgetRule,
+    raster_materialization::RasterMaterializationRule,
 };
 use sedona_raster::chunk_cache::{InMemoryChunkCache, RasterChunkCache};
+use sedona_raster::io_budget::RasterIoBudget;
 use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoaderConfig, RasterLoaderRegistry};
 
 /// Sedona SessionContext wrapper
@@ -110,6 +115,10 @@ pub struct SedonaContext {
     /// `RS_EnsureLoaded` UDF through the same config extension as the
     /// registry. See [`SedonaContext::raster_chunk_cache`].
     raster_chunk_cache: Arc<dyn RasterChunkCache>,
+    /// The session's budget of blocking raster file operations, shared by
+    /// the GDAL loader's pixel reads and `RS_FromPath`'s header opens. See
+    /// [`SedonaContext::raster_io_budget`].
+    raster_io_budget: RasterIoBudget,
 }
 
 impl SedonaContext {
@@ -117,11 +126,10 @@ impl SedonaContext {
     pub fn new() -> Self {
         // This will panic only if the default build settings are
         // incorrect which we test!
-        let state_builder = SessionStateBuilder::new_with_default_features();
-        // DataFusion #22620 workaround tracked by
-        // https://github.com/apache/sedona-db/issues/1232.
-        let state_builder = register_vendored_optimizer_rules(state_builder).unwrap();
+        let state_builder = SessionStateBuilder::new_with_default_features()
+            .with_type_planner(Arc::new(SedonaTypePlanner));
         let state_builder = register_sedona_analyzer_rules(state_builder).unwrap();
+        let state_builder = register_spatial_order_optimizer(state_builder).unwrap();
         Self::finish_new(SessionContext::new_with_state(state_builder.build()), false).unwrap()
     }
 
@@ -277,23 +285,35 @@ impl SedonaContext {
         let mut state_builder = SessionStateBuilder::new()
             .with_default_features()
             .with_runtime_env(runtime_env)
-            .with_config(session_config);
+            .with_config(session_config)
+            .with_type_planner(Arc::new(SedonaTypePlanner));
 
-        // DataFusion #22620 workaround tracked by
-        // https://github.com/apache/sedona-db/issues/1232.
-        state_builder = register_vendored_optimizer_rules(state_builder)?;
         state_builder = register_sedona_analyzer_rules(state_builder)?;
         state_builder = register_spatial_join_logical_optimizer(state_builder)?;
         state_builder = register_ensure_loaded_optimizer(state_builder)?;
-        // Re-batch raster materialization by estimated bytes rather than
-        // row count (see `sedona_query_planner::raster_batch_budget`).
-        state_builder = state_builder.with_physical_optimizer_rule(Arc::new(RasterBatchBudgetRule));
+        state_builder = register_spatial_order_optimizer(state_builder)?;
+        // Plan raster materialization: byte-bounded load batches, spread by
+        // raster source (see `sedona_query_planner::raster_materialization`).
+        state_builder =
+            state_builder.with_physical_optimizer_rule(Arc::new(RasterMaterializationRule));
+        // It runs after DataFusion's own `SanityCheckPlan`, so check again:
+        // a rewrite that broke a parent's ordering or distribution
+        // requirement fails at planning rather than returning wrong rows.
+        state_builder =
+            state_builder.with_physical_optimizer_rule(Arc::new(SanityCheckPlan::new()));
         state_builder = state_builder.with_query_planner(Arc::new(planner));
 
         let mut state = state_builder.build();
 
         // Register GeoParquet file format
         state.register_file_format(Arc::new(GeoParquetFormatFactory::new()), true)?;
+
+        // GeoTIFF is one concrete registration of the generic GDAL raster
+        // reader. Additional GDAL-supported extensions can use the same
+        // parameterized factory without changing the reader implementation.
+        for factory in sedona_raster_gdal::register::default_file_format_factories() {
+            state.register_file_format(factory, false)?;
+        }
 
         #[cfg(feature = "pointcloud")]
         {
@@ -352,6 +372,7 @@ impl SedonaContext {
             functions: RwLock::new(FunctionSet::new()),
             raster_loader_registry: Arc::new(RwLock::new(RasterLoaderRegistry::new())),
             raster_chunk_cache,
+            raster_io_budget: RasterIoBudget::default(),
         };
 
         // Work around https://github.com/apache/datafusion/issues/24933:
@@ -395,8 +416,8 @@ impl SedonaContext {
 
         // Stash a clone of the shared registry handle inside
         // `ConfigOptions` via the `RasterLoaderConfig` extension. The
-        // RS_EnsureLoaded async UDF reads from there at dispatch time —
-        // `AsyncScalarUDFImpl::invoke_async_with_args` only receives
+        // RS_EnsureLoaded UDF reads from there at dispatch time —
+        // `ScalarUDFImpl::invoke_with_args` only receives
         // `Arc<ConfigOptions>`, so this is the path that keeps the
         // registry reachable at the UDF's invocation site. Mirrors how
         // `SedonaRuntime` works inside `SedonaOptions`.
@@ -405,24 +426,31 @@ impl SedonaContext {
         // mutates the Arc held in `out.raster_loader_registry`) are immediately
         // visible to UDF reads through this config extension because
         // both handles share the same `RwLock`.
+        //
+        // The same extension carries the session's I/O budget, which the GDAL
+        // loader registered below also draws on, so `RS_FromPath`'s header
+        // opens and the loader's pixel reads are capped together. Its limit
+        // starts at `sedona.raster.io_concurrency` and is re-read at every
+        // call that uses it, so `SET` applies live.
+        if let Some(opts) = extensions.get::<SedonaOptions>() {
+            out.raster_io_budget.set_limit(opts.raster.io_concurrency);
+        }
         extensions.insert(
             RasterLoaderConfig::from_handle(Arc::clone(&out.raster_loader_registry))
-                .with_cache(Arc::clone(&out.raster_chunk_cache)),
+                .with_cache(Arc::clone(&out.raster_chunk_cache))
+                .with_io_budget(out.raster_io_budget.clone()),
         );
         drop(state);
 
-        // Register the RS_EnsureLoaded async UDF. It pulls the registry
-        // out of `args.config_options` at dispatch time, so it doesn't
-        // need to close over the Arc itself — the UDF instance is
+        // Register the RS_EnsureLoaded UDF. It pulls the registry out of
+        // `args.config_options` at dispatch time, so it doesn't need to
+        // close over the Arc itself — the UDF instance is
         // session-agnostic. The logical optimizer rule registered above
         // (`register_ensure_loaded_optimizer`) resolves this UDF from the
         // function registry at rewrite time, so it must be registered
         // before any query is planned.
-        {
-            use datafusion_expr::async_udf::AsyncScalarUDF;
-            let udf = AsyncScalarUDF::new(Arc::new(RsEnsureLoaded::new()));
-            out.ctx.register_udf(udf.into_scalar_udf());
-        };
+        out.ctx
+            .register_udf(ScalarUDF::new_from_impl(RsEnsureLoaded::new()));
 
         // Register the GDAL raster byte loader. `sedona-raster-gdal` is a
         // mandatory dep on `sedona`, but libgdal itself is dlopen'd
@@ -431,7 +459,9 @@ impl SedonaContext {
         // the loader's `load()` call will surface a clean "libgdal not
         // found" error when first invoked, but registration and import
         // succeed regardless.
-        out.register_raster_loader(Arc::new(sedona_raster_gdal::GdalLoader::new()));
+        out.register_raster_loader(Arc::new(
+            sedona_raster_gdal::GdalLoader::new().with_budget(out.raster_io_budget.clone()),
+        ));
 
         // Register table functions
         out.ctx.register_udtf(
@@ -443,6 +473,9 @@ impl SedonaContext {
 
         // Always register default function set
         out.register_function_set(sedona_functions::register::default_function_set());
+
+        // Use geoarrow-c's fast WKT/WKB parsers and Ryu-backed WKT writer.
+        out.register_scalar_kernels(sedona_geoarrow_c::register::scalar_kernels().into_iter())?;
 
         // Register geos scalar kernels if built with geos support
         #[cfg(feature = "geos")]
@@ -559,6 +592,16 @@ impl SedonaContext {
         &self.raster_chunk_cache
     }
 
+    /// The session's budget of blocking raster file operations in flight:
+    /// the GDAL loader's pixel reads and `RS_FromPath`'s header opens both
+    /// take a permit from it per file. Its limit follows
+    /// `sedona.raster.io_concurrency`, applied at the next call that uses it.
+    /// Exposed for observability ([`in_use`](RasterIoBudget::in_use),
+    /// [`peak_in_use`](RasterIoBudget::peak_in_use)).
+    pub fn raster_io_budget(&self) -> &RasterIoBudget {
+        &self.raster_io_budget
+    }
+
     fn functions(&self) -> Result<RwLockReadGuard<'_, FunctionSet>> {
         self.functions
             .read()
@@ -616,6 +659,15 @@ impl SedonaContext {
         let udf = functions.add_scalar_udf_impl(name, kernels)?.clone();
         drop(functions);
 
+        self.ctx.register_udf(udf.into());
+        Ok(())
+    }
+
+    /// Append overloads after validating metadata and volatility against the existing UDF.
+    pub fn append_sedona_scalar_udf(&self, udf: SedonaScalarUDF) -> Result<()> {
+        let mut functions = self.functions_mut()?;
+        let udf = functions.add_scalar_udf(udf)?.clone();
+        drop(functions);
         self.ctx.register_udf(udf.into());
         Ok(())
     }
@@ -896,7 +948,7 @@ impl Default for SedonaContext {
 pub trait SedonaDataFrame {
     /// Build a table of the first `limit` results in this DataFrame
     ///
-    /// This will limit and execute the query and build a table using [show_batches].
+    /// This will limit the query, project columns needed for display, and build a table.
     async fn show_sedona<'a>(
         self,
         ctx: &SedonaContext,
@@ -935,29 +987,9 @@ impl SedonaDataFrame for DataFrame {
         self,
         ctx: &SedonaContext,
         limit: Option<usize>,
-        mut options: DisplayTableOptions<'a>,
+        options: DisplayTableOptions<'a>,
     ) -> Result<String> {
-        let df = if matches!(
-            self.logical_plan(),
-            LogicalPlan::Explain(_) | LogicalPlan::DescribeTable(_) | LogicalPlan::Analyze(_)
-        ) {
-            // Show multi-line output without truncation for plans like `EXPLAIN`
-            options.max_row_height = usize::MAX;
-
-            // We don't want to apply an additional .limit() to plans like `Explain`
-            // as that will trigger an internal error: Unsupported logical plan: Explain must be root of the plan
-            self
-        } else {
-            // Apply limit if specified
-            self.limit(0, limit)?
-        };
-
-        let schema_without_qualifiers = df.schema().clone().strip_qualifiers();
-        let schema = schema_without_qualifiers.as_arrow();
-        let batches = df.collect().await?;
-        let mut out = Vec::new();
-        show_batches(ctx, &mut out, schema, batches, options)?;
-        String::from_utf8(out).map_err(|e| DataFusionError::External(Box::new(e)))
+        show_dataframe(ctx, self, limit, options).await
     }
 
     async fn write_geoparquet(
@@ -973,6 +1005,12 @@ impl SedonaDataFrame for DataFrame {
                 options.insert_op
             );
         }
+
+        // A remote output path (e.g., s3://) needs its object store registered.
+        // SQL COPY ... TO registers it while planning the statement
+        // (create_plan_from_sql); this plan is built directly, so the store is
+        // registered here, the same way.
+        register_object_store_and_config_extensions(ctx, &[path], &options.storage_options).await?;
 
         let format = if let Some(parquet_opts) = writer_options {
             Arc::new(GeoParquetFormatFactory::new_with_options(parquet_opts))
@@ -1070,6 +1108,9 @@ pub struct SedonaWriteOptions {
     /// Sets which columns should be used for sorting the output by name.
     /// Can be set to empty vec![] for non-sorted writes.
     pub sort_by: Vec<SortExpr>,
+    /// Options for the object store a remote output path is written to (e.g.,
+    /// `aws.region`), as for reading
+    pub storage_options: HashMap<String, String>,
 }
 
 impl From<SedonaWriteOptions> for DataFrameWriteOptions {
@@ -1090,6 +1131,7 @@ impl SedonaWriteOptions {
             single_file_output: false,
             partition_by: vec![],
             sort_by: vec![],
+            storage_options: HashMap::new(),
         }
     }
 
@@ -1114,6 +1156,12 @@ impl SedonaWriteOptions {
     /// Sets the sort_by columns for output sorting
     pub fn with_sort_by(mut self, sort_by: Vec<SortExpr>) -> Self {
         self.sort_by = sort_by;
+        self
+    }
+
+    /// Sets the options for the object store a remote output path is written to
+    pub fn with_storage_options(mut self, storage_options: HashMap<String, String>) -> Self {
+        self.storage_options = storage_options;
         self
     }
 }
@@ -1183,27 +1231,31 @@ mod tests {
         // Regression for https://github.com/apache/sedona-db/issues/1232.
         use datafusion::{functions::core::expr_fn::get_field, prelude::col};
 
-        let ctx = SedonaContext::new();
-        let df = ctx
-            .sql(
-                r#"
-                SELECT ST_Dump(
-                    ST_GeomFromText('MULTIPOINT (0 0, 1 1)')
-                ) AS dump
-                "#,
-            )
-            .await
-            .unwrap()
-            .unnest_columns(&["dump"])
-            .unwrap()
-            .select(vec![get_field(col("dump"), "geom").alias("geometry")])
-            .unwrap();
+        for ctx in [
+            SedonaContext::new(),
+            SedonaContext::new_local_interactive().await.unwrap(),
+        ] {
+            let df = ctx
+                .sql(
+                    r#"
+                    SELECT ST_Dump(
+                        ST_GeomFromText('MULTIPOINT (0 0, 1 1)')
+                    ) AS dump
+                    "#,
+                )
+                .await
+                .unwrap()
+                .unnest_columns(&["dump"])
+                .unwrap()
+                .select(vec![get_field(col("dump"), "geom").alias("geometry")])
+                .unwrap();
 
-        let batches = df.collect().await.unwrap();
-        assert_eq!(
-            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
-            2
-        );
+            let batches = df.collect().await.unwrap();
+            assert_eq!(
+                batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+                2
+            );
+        }
     }
 
     #[tokio::test]
@@ -1460,8 +1512,7 @@ mod tests {
             .await
             .unwrap();
         let plan = pretty_format_batches(&explain).unwrap().to_string();
-        assert!(plan.contains("EnsureLoadedExec"), "{plan}");
-        assert!(!plan.contains("AsyncFuncExec"), "{plan}");
+        assert!(plan.contains("RasterBatchSplitExec"), "{plan}");
 
         let batches = ctx
             .sql("SELECT RS_EnsureLoaded(rast) AS r FROM tiles")
@@ -1487,14 +1538,52 @@ mod tests {
             .await?;
         assert_batches_eq!(
             [
-                "+--------------+",
-                "| geom         |",
-                "+--------------+",
-                "| POINT(30 10) |",
-                "+--------------+",
+                "+---------------+",
+                "| geom          |",
+                "+---------------+",
+                "| POINT (30 10) |",
+                "+---------------+",
             ],
             &batches
         );
+
+        Ok(())
+    }
+
+    #[cfg(feature = "gdal")]
+    #[tokio::test]
+    async fn gdal_raster_file_format_reads_metadata_and_native_tiles() -> Result<()> {
+        let ctx = SedonaContext::new_local_interactive().await?;
+        let path = sedona_testing::data::test_raster("landsat8.tif")?;
+
+        let batches = ctx
+            .sql(&format!(
+                "SELECT RS_Width(raster) AS width, RS_Height(raster) AS height FROM '{path}'"
+            ))
+            .await?
+            .collect()
+            .await?;
+        assert_batches_eq!(
+            [
+                "+-------+--------+",
+                "| width | height |",
+                "+-------+--------+",
+                "| 512   | 512    |",
+                "+-------+--------+",
+            ],
+            &batches
+        );
+
+        let options = HashMap::from([("tile".to_string(), "true".to_string())]);
+        let tiled = ctx.read(&path, &options, None, false).await?;
+        let schema = tiled.schema().as_arrow();
+        assert_eq!(schema.fields().len(), 1);
+        assert_eq!(schema.field(0).name(), "raster");
+        assert_eq!(
+            SedonaType::from_storage_field(schema.field(0))?,
+            SedonaType::Raster
+        );
+        assert_eq!(tiled.count().await?, 4);
 
         Ok(())
     }
@@ -1675,6 +1764,85 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_geoparquet_local_and_file_url() {
+        let tmpdir = tempdir().unwrap();
+        let ctx = SedonaContext::new();
+        let path = tmpdir.path().join("local.parquet");
+        let url = format!("file://{}", tmpdir.path().join("url.parquet").display());
+        for target in [path.to_string_lossy().to_string(), url] {
+            ctx.sql("SELECT 1 as one")
+                .await
+                .unwrap()
+                .write_geoparquet(&ctx, &target, SedonaWriteOptions::new(), None)
+                .await
+                .unwrap();
+        }
+        assert!(path.exists());
+        assert!(tmpdir.path().join("url.parquet").exists());
+    }
+
+    #[cfg(feature = "aws")]
+    #[tokio::test]
+    async fn write_geoparquet_registers_the_remote_object_store() {
+        // The store for a remote output path is registered with the given
+        // options before writing (an invalid one is rejected by the store's
+        // configuration, without any network access); without registration
+        // the write found no object store at all.
+        let ctx = SedonaContext::new();
+        let options = SedonaWriteOptions::new().with_storage_options(HashMap::from([(
+            "aws.not_an_option".to_string(),
+            "true".to_string(),
+        )]));
+        let err = ctx
+            .sql("SELECT 1 as one")
+            .await
+            .unwrap()
+            .write_geoparquet(&ctx, "s3://bucket/out.parquet", options, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("not_an_option") && err.contains("AwsOptions"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_geoparquet_applies_options_to_a_registered_store() {
+        // A store registered earlier for the bucket (by an anonymous read, say)
+        // must not swallow the write's own options: the invalid one here is
+        // only rejected if they are applied.
+        let ctx = SedonaContext::new();
+        let anonymous = HashMap::from([
+            ("aws.skip_signature".to_string(), "true".to_string()),
+            ("aws.region".to_string(), "us-west-2".to_string()),
+        ]);
+        ensure_object_store_registered_with_options(
+            &mut ctx.ctx.state(),
+            "s3://bucket/in.parquet",
+            Some(&anonymous),
+        )
+        .await
+        .unwrap();
+        let options = SedonaWriteOptions::new().with_storage_options(HashMap::from([(
+            "aws.not_an_option".to_string(),
+            "true".to_string(),
+        )]));
+        let err = ctx
+            .sql("SELECT 1 as one")
+            .await
+            .unwrap()
+            .write_geoparquet(&ctx, "s3://bucket/out.parquet", options, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("not_an_option") && err.contains("AwsOptions"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -2248,6 +2416,43 @@ mod tests {
         ctx.ctx.register_batch("t", batch).unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn raster_io_budget_is_shared_and_follows_the_session_setting() {
+        let ctx = SedonaContext::new();
+        let budget = ctx.raster_io_budget().clone();
+        assert_eq!(
+            budget.limit(),
+            sedona_common::option::DEFAULT_RASTER_IO_CONCURRENCY
+        );
+        let state = ctx.ctx.state();
+        let extension = state
+            .config()
+            .options()
+            .extensions
+            .get::<RasterLoaderConfig>()
+            .unwrap();
+        assert!(extension.io_budget().ptr_eq(&budget));
+
+        let path = sedona_testing::data::test_raster("test4.tiff").unwrap();
+        let run = |sql: String| {
+            let ctx = ctx.ctx.clone();
+            async move { ctx.sql(&sql).await.unwrap().collect().await.unwrap() }
+        };
+
+        // RS_FromPath applies the setting before it opens.
+        run("SET sedona.raster.io_concurrency = 3".to_string()).await;
+        run(format!("SELECT RS_Width(RS_FromPath('{path}'))")).await;
+        assert_eq!(budget.limit(), 3);
+        assert!(budget.peak_in_use() >= 1);
+
+        // So does RS_EnsureLoaded, before the GDAL loader reads pixels.
+        run("SET sedona.raster.io_concurrency = 5".to_string()).await;
+        run(format!("SELECT RS_EnsureLoaded(RS_FromPath('{path}'))")).await;
+        assert_eq!(budget.limit(), 5);
+        assert_eq!(budget.in_use(), 0);
+        assert_eq!(budget.available(), 5);
+    }
+
     #[tokio::test]
     async fn rs_ensureloaded_serves_repeated_queries_from_the_chunk_cache() {
         use arrow_buffer::Buffer;
@@ -2320,5 +2525,73 @@ mod tests {
         assert_eq!(loader.requests.load(Ordering::Relaxed), 2);
         assert_eq!(ctx.raster_chunk_cache().stats().entries, 0);
         assert_eq!(ctx.ctx.runtime_env().memory_pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_ffi_use_async_default_and_sql_override() {
+        use sedona_common::option::SedonaOptions;
+
+        let ctx = SedonaContext::new_local_interactive().await.unwrap();
+        let show_default = ctx
+            .sql("SHOW sedona.ffi.use_async")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_batches_eq!(
+            [
+                "+----------------------+-------+",
+                "| name                 | value |",
+                "+----------------------+-------+",
+                "| sedona.ffi.use_async | true  |",
+                "+----------------------+-------+",
+            ],
+            &show_default
+        );
+        assert!(
+            ctx.ctx
+                .state()
+                .config_options()
+                .extensions
+                .get::<SedonaOptions>()
+                .unwrap()
+                .ffi
+                .use_async
+        );
+
+        ctx.sql("SET sedona.ffi.use_async TO false")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let show_override = ctx
+            .sql("SHOW sedona.ffi.use_async")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_batches_eq!(
+            [
+                "+----------------------+-------+",
+                "| name                 | value |",
+                "+----------------------+-------+",
+                "| sedona.ffi.use_async | false |",
+                "+----------------------+-------+",
+            ],
+            &show_override
+        );
+        assert!(
+            !ctx.ctx
+                .state()
+                .config_options()
+                .extensions
+                .get::<SedonaOptions>()
+                .unwrap()
+                .ffi
+                .use_async
+        );
     }
 }

@@ -195,19 +195,19 @@ def coerce_duration_scalar(dtype, scalar):
 _OVERFLOW_MESSAGE = "duration arithmetic overflowed the 64-bit tick range"
 
 
-def _overflow_check(in_range):
+def _overflow_check(in_range, message=_OVERFLOW_MESSAGE):
     """An int64 expression that is 0 where `in_range` holds and raises where not.
 
     A lazy expression has no way to raise for a particular row except by
     failing to evaluate there, so the failure is a cast: rows in range (or
-    null) cast the string "0", and rows out of range cast the overflow
-    message, which fails with that message in the error. Adding the result
-    leaves in-range values unchanged.
+    null) cast the string "0", and rows out of range cast `message`, which
+    fails with that message in the error. Adding the result leaves in-range
+    values unchanged.
     """
     from sedonadb.expr import lit
 
     flag = in_range.funcs.nullif(lit(True)).cast(pa.string())
-    text = flag.funcs.replace(lit("false"), lit(_OVERFLOW_MESSAGE))
+    text = flag.funcs.replace(lit("false"), lit(message))
     return text.funcs.coalesce(lit("0")).cast(pa.int64())
 
 
@@ -260,14 +260,13 @@ def duration_arith_expr(dtype, expr, op, other):
     if is_int and not -(2**63) <= int(value) < 2**63:
         raise OverflowError(f"{value} overflows the signed 64-bit tick range")
 
-    # Among floats, only the identities ±1.0 take the exact integer path:
-    # float64 cannot represent every int64 tick, so the float round trip
-    # would corrupt (or, at the extremes, null) a value the operation was
-    # supposed to return unchanged. Every other float stays on the float
-    # path — pandas computes those in float too, losing sub-tick precision
-    # above 2**53, and matching those in-range results matters more than
-    # improving on them.
-    exact = is_int or value in (1.0, -1.0)
+    # An integral-valued float (3.0) takes the exact integer path, as an
+    # integer does: float64 cannot represent every int64 tick, so the float
+    # round trip loses sub-tick precision above 2**53 (and would corrupt even
+    # the identities ±1.0). pandas computes these exactly too, as of pandas
+    # 3.1; earlier versions computed them in float. One past the tick range
+    # stays on the float path, whose range check raises for it.
+    exact = is_int or (float(value).is_integer() and abs(value) < 2**63)
     if exact:
         factor = int(value)
         if op == "*":

@@ -163,10 +163,16 @@ impl LasOptions {
 mod test {
     use std::sync::Arc;
 
+    use arrow_array::{
+        Array, RecordBatch,
+        cast::AsArray,
+        types::{Float64Type, UInt8Type, UInt16Type},
+    };
     use datafusion::{
         execution::SessionStateBuilder,
         prelude::{SessionConfig, SessionContext},
     };
+    use datafusion_common::arrow::compute::concat_batches;
 
     use crate::las::{
         format::{Extension, LasFormatFactory},
@@ -186,41 +192,125 @@ mod test {
         SessionContext::new_with_state(state).enable_url_table()
     }
 
+    async fn collect_batch(ctx: &SessionContext, sql: &str) -> RecordBatch {
+        let df = ctx.sql(sql).await.unwrap();
+        let schema = Arc::clone(df.schema().inner());
+        let batches = df.collect().await.unwrap();
+        concat_batches(&schema, &batches).unwrap()
+    }
+
+    fn expected_wkb_point_z(x: f64, y: f64, z: f64) -> [u8; 29] {
+        let mut wkb = [0_u8; 29];
+        wkb[0] = 0x01; // Little-endian
+        wkb[1..5].copy_from_slice(&1001_u32.to_le_bytes()); // Point Z
+        wkb[5..13].copy_from_slice(&x.to_le_bytes());
+        wkb[13..21].copy_from_slice(&y.to_le_bytes());
+        wkb[21..29].copy_from_slice(&z.to_le_bytes());
+        wkb
+    }
+
     #[tokio::test]
     async fn projection() {
-        let ctx = setup_context();
+        // Expected values come from `tests/data/generate.py`:
+        // - Single point at (0.5, 0.5, 0.5) with intensity = 0 and classification = 0
+        // - 30 extra-byte attributes across 10 types (42 bytes * 3 = 126 bytes total),
+        //   starting with `uint8_plain` = 21 (byte 0), `uint8_scaled` = 21, and
+        //   `uint8_nodata` = null (sentinel 42).
+        let expected_wkb = expected_wkb_point_z(0.5, 0.5, 0.5);
 
-        // default options
-        let df = ctx
-            .sql("SELECT x, y, z FROM 'tests/data/extra.las'")
-            .await
-            .unwrap();
+        for path in ["tests/data/extra.las", "tests/data/extra.laz"] {
+            let ctx = setup_context();
 
-        assert_eq!(df.schema().fields().len(), 3);
+            // default options (plain geometry, ignore extra bytes)
+            let batch = collect_batch(&ctx, &format!("SELECT x, y, z FROM '{path}'")).await;
 
-        let df = ctx
-            .sql("SELECT x, y, z FROM 'tests/data/extra.laz'")
-            .await
-            .unwrap();
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(batch.num_columns(), 3);
+            assert_eq!(batch.column(0).as_primitive::<Float64Type>().value(0), 0.5);
+            assert_eq!(batch.column(1).as_primitive::<Float64Type>().value(0), 0.5);
+            assert_eq!(batch.column(2).as_primitive::<Float64Type>().value(0), 0.5);
 
-        assert_eq!(df.schema().fields().len(), 3);
+            // overwrite options (wkb geometry, typed extra bytes)
+            // Regression check for issue 824: `geometry`, `intensity`, and `uint8_plain`
+            // match the Arrow types of unprojected WKB columns 0..3 (`geometry`,
+            // `intensity`, `return_number`), so skipping file-level projection returns
+            // the right schema with `return_number` (0) instead of `uint8_plain` (21).
+            ctx.sql("SET las.geometry_encoding = 'wkb'").await.unwrap();
+            ctx.sql("SET las.extra_bytes = 'typed'").await.unwrap();
 
-        // overwrite options
-        ctx.sql("SET las.geometry_encoding = 'wkb'").await.unwrap();
-        ctx.sql("SET las.extra_bytes = 'blob'").await.unwrap();
+            let batch = collect_batch(
+                &ctx,
+                &format!("SELECT geometry, intensity, uint8_plain FROM '{path}'"),
+            )
+            .await;
 
-        let df = ctx
-            .sql("SELECT geometry, extra_bytes FROM 'tests/data/extra.las'")
-            .await
-            .unwrap();
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(batch.num_columns(), 3);
+            assert_eq!(batch.column(0).as_binary::<i32>().value(0), expected_wkb);
+            assert_eq!(batch.column(1).as_primitive::<UInt16Type>().value(0), 0);
+            assert_eq!(batch.column(2).as_primitive::<UInt8Type>().value(0), 21);
 
-        assert_eq!(df.schema().fields().len(), 2);
+            let batch = collect_batch(
+                &ctx,
+                &format!("SELECT uint8_scaled, uint8_nodata FROM '{path}'"),
+            )
+            .await;
 
-        let df = ctx
-            .sql("SELECT geometry, extra_bytes FROM 'tests/data/extra.laz'")
-            .await
-            .unwrap();
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(batch.num_columns(), 2);
+            assert_eq!(batch.column(0).as_primitive::<UInt8Type>().value(0), 21);
+            assert!(batch.column(1).is_null(0));
 
-        assert_eq!(df.schema().fields().len(), 2);
+            // overwrite options (wkb geometry, blob extra bytes)
+            ctx.sql("SET las.extra_bytes = 'blob'").await.unwrap();
+
+            let batch =
+                collect_batch(&ctx, &format!("SELECT geometry, extra_bytes FROM '{path}'")).await;
+
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(batch.num_columns(), 2);
+            assert_eq!(batch.column(0).as_binary::<i32>().value(0), expected_wkb);
+            let extra_blob = batch.column(1).as_fixed_size_binary().value(0);
+            assert_eq!(extra_blob.len(), 126);
+            assert_eq!(extra_blob[0], 21);
+
+            // overwrite options (native GeoArrow geometry, ignore extra bytes)
+            ctx.sql("SET las.geometry_encoding = 'native'")
+                .await
+                .unwrap();
+            ctx.sql("SET las.extra_bytes = 'ignore'").await.unwrap();
+
+            let batch = collect_batch(
+                &ctx,
+                &format!("SELECT classification, geometry FROM '{path}'"),
+            )
+            .await;
+
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(batch.num_columns(), 2);
+            assert_eq!(batch.column(0).as_primitive::<UInt8Type>().value(0), 0);
+            let geom = batch.column(1).as_struct();
+            assert_eq!(
+                geom.column_by_name("x")
+                    .unwrap()
+                    .as_primitive::<Float64Type>()
+                    .value(0),
+                0.5
+            );
+            assert_eq!(
+                geom.column_by_name("y")
+                    .unwrap()
+                    .as_primitive::<Float64Type>()
+                    .value(0),
+                0.5
+            );
+            assert_eq!(
+                geom.column_by_name("z")
+                    .unwrap()
+                    .as_primitive::<Float64Type>()
+                    .value(0),
+                0.5
+            );
+        }
     }
 }

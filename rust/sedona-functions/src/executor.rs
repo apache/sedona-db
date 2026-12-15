@@ -16,7 +16,8 @@
 // under the License.
 use std::iter::zip;
 
-use arrow_array::ArrayRef;
+use arrow_array::{Array, ArrayRef};
+use arrow_buffer::NullBuffer;
 use arrow_schema::DataType;
 use datafusion_common::cast::{
     as_binary_array, as_binary_view_array, as_large_binary_array, as_struct_array,
@@ -349,6 +350,79 @@ impl GeometryFactory for PointXYGeometryFactory {
 pub type PointXYExecutor<'a, 'b> =
     GenericExecutor<'a, 'b, PointXYGeometryFactory, PointXYGeometryFactory>;
 
+fn scale_by_valid(total: usize, num_rows: usize, num_valid_rows: usize) -> usize {
+    if num_rows == 0 || num_valid_rows == num_rows {
+        total
+    } else {
+        ((total as u128) * (num_valid_rows as u128) / (num_rows as u128)) as usize
+    }
+}
+
+pub(crate) fn visible_wkb_bytes(
+    arg_type: &SedonaType,
+    arg: &ColumnarValue,
+    num_rows: usize,
+    mask: Vec<NullBuffer>,
+) -> Result<usize> {
+    debug_assert!(
+        mask.iter().all(|m| m.len() == num_rows),
+        "all masks must have length == num_rows"
+    );
+
+    let num_valid_rows = if mask.is_empty() {
+        num_rows
+    } else if mask.len() == 1 {
+        mask[0].len() - mask[0].null_count()
+    } else {
+        (0..num_rows)
+            .filter(|i| mask.iter().all(|m| m.is_valid(*i)))
+            .count()
+    };
+
+    match arg {
+        ColumnarValue::Array(array) => match arg_type {
+            SedonaType::Wkb(_, _) => {
+                let binary = as_binary_array(array)?;
+                let offsets = binary.offsets();
+                let total = (offsets[offsets.len() - 1] - offsets[0]) as usize;
+                Ok(scale_by_valid(total, num_rows, num_valid_rows))
+            }
+            SedonaType::WkbLarge(_, _) => {
+                let binary = as_large_binary_array(array)?;
+                let offsets = binary.offsets();
+                let total = (offsets[offsets.len() - 1] - offsets[0]) as usize;
+                Ok(scale_by_valid(total, num_rows, num_valid_rows))
+            }
+            SedonaType::WkbView(_, _) => {
+                let binary = as_binary_view_array(array)?;
+
+                let total: usize = binary
+                    .views()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| binary.is_valid(*i))
+                    .map(|(_, view)| *view as u32 as usize)
+                    .sum();
+                Ok(scale_by_valid(total, num_rows, num_valid_rows))
+            }
+            _ => {
+                let mut total = 0usize;
+                array.iter_as_wkb_bytes(arg_type, array.len(), |maybe_wkb| {
+                    if let Some(wkb) = maybe_wkb {
+                        total += wkb.len();
+                    }
+                    Ok(())
+                })?;
+                Ok(scale_by_valid(total, num_rows, num_valid_rows))
+            }
+        },
+        ColumnarValue::Scalar(scalar) => {
+            let size = scalar.scalar_as_wkb_bytes()?.map_or(0, |wkb| wkb.len());
+            Ok(size * num_valid_rows)
+        }
+    }
+}
+
 /// Trait for iterating over a container type as geometry scalars
 ///
 /// Currently the only scalar type supported is [Wkb]; however, for future
@@ -621,7 +695,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use arrow_array::{builder::BinaryBuilder, create_array};
+    use arrow_array::{
+        BinaryArray, BinaryViewArray, LargeBinaryArray, builder::BinaryBuilder, create_array,
+    };
     use arrow_schema::DataType;
     use datafusion_common::{cast::as_binary_view_array, scalar::ScalarValue};
     use datafusion_expr::ColumnarValue;
@@ -716,6 +792,159 @@ mod tests {
             })
             .unwrap();
         assert_eq!(wkt_out, " 0: POINT(1 2) 1: None 2: POINT(1 2)");
+    }
+
+    #[rstest]
+    #[test]
+    fn visible_wkb_bytes_counts_visible_values() {
+        let values = vec![
+            Some(&b"abc"[..]),
+            None,
+            Some(&b"0123456789abcdefg"[..]),
+            Some(&b""[..]),
+        ];
+        let binary = BinaryArray::from_iter(values.clone());
+        let large = LargeBinaryArray::from_iter(values.clone());
+        let view = BinaryViewArray::from_iter(values);
+        let array = |a: ArrayRef| ColumnarValue::Array(a);
+
+        assert_eq!(
+            visible_wkb_bytes(&WKB_GEOMETRY, &array(Arc::new(binary.clone())), 4, vec![]).unwrap(),
+            20
+        );
+        assert_eq!(
+            visible_wkb_bytes(
+                &WKB_LARGE_GEOMETRY,
+                &array(Arc::new(large.clone())),
+                4,
+                vec![]
+            )
+            .unwrap(),
+            20
+        );
+        assert_eq!(
+            visible_wkb_bytes(
+                &WKB_VIEW_GEOMETRY,
+                &array(Arc::new(view.clone())),
+                4,
+                vec![]
+            )
+            .unwrap(),
+            20
+        );
+
+        assert_eq!(
+            visible_wkb_bytes(
+                &WKB_GEOMETRY,
+                &array(Arc::new(binary.slice(1, 2))),
+                2,
+                vec![]
+            )
+            .unwrap(),
+            17
+        );
+        assert_eq!(
+            visible_wkb_bytes(
+                &WKB_LARGE_GEOMETRY,
+                &array(Arc::new(large.slice(1, 2))),
+                2,
+                vec![]
+            )
+            .unwrap(),
+            17
+        );
+        assert_eq!(
+            visible_wkb_bytes(
+                &WKB_VIEW_GEOMETRY,
+                &array(Arc::new(view.slice(1, 2))),
+                2,
+                vec![]
+            )
+            .unwrap(),
+            17
+        );
+
+        let scalar = |v: ScalarValue| ColumnarValue::Scalar(v);
+        assert_eq!(
+            visible_wkb_bytes(
+                &WKB_GEOMETRY,
+                &scalar(ScalarValue::Binary(Some(vec![1, 2, 3]))),
+                1,
+                vec![]
+            )
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            visible_wkb_bytes(
+                &WKB_LARGE_GEOMETRY,
+                &scalar(ScalarValue::LargeBinary(Some(vec![1, 2, 3, 4]))),
+                1,
+                vec![]
+            )
+            .unwrap(),
+            4
+        );
+        assert_eq!(
+            visible_wkb_bytes(
+                &WKB_VIEW_GEOMETRY,
+                &scalar(ScalarValue::BinaryView(Some(vec![1; 17]))),
+                1,
+                vec![]
+            )
+            .unwrap(),
+            17
+        );
+        assert_eq!(
+            visible_wkb_bytes(&WKB_GEOMETRY, &scalar(ScalarValue::Binary(None)), 1, vec![])
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn visible_wkb_bytes_scales_by_mask() {
+        let binary = BinaryArray::from_iter(vec![
+            Some(POINT.as_slice()),
+            Some(POINT.as_slice()),
+            Some(POINT.as_slice()),
+            Some(POINT.as_slice()),
+        ]);
+        let mask = NullBuffer::from(vec![true, false, true, false]);
+        let result = visible_wkb_bytes(
+            &WKB_GEOMETRY,
+            &ColumnarValue::Array(Arc::new(binary)),
+            4,
+            vec![mask],
+        )
+        .unwrap();
+        assert_eq!(result, 42);
+    }
+
+    #[test]
+    fn visible_wkb_bytes_all_null_mask_is_zero() {
+        let binary = BinaryArray::from_iter(vec![
+            Some(POINT.as_slice()),
+            Some(POINT.as_slice()),
+            Some(POINT.as_slice()),
+        ]);
+        let mask = NullBuffer::from(vec![false, false, false]);
+        let result = visible_wkb_bytes(
+            &WKB_GEOMETRY,
+            &ColumnarValue::Array(Arc::new(binary)),
+            3,
+            vec![mask],
+        )
+        .unwrap();
+        assert_eq!(result, 0);
+    }
+
+    #[test]
+    fn visible_wkb_bytes_scalar_with_null_mask_is_zero() {
+        let scalar = ColumnarValue::Scalar(ScalarValue::Binary(Some(POINT.to_vec())));
+        let mask = NullBuffer::from(vec![false, false, false, false]);
+        let result = visible_wkb_bytes(&WKB_GEOMETRY, &scalar, 4, vec![mask]).unwrap();
+        assert_eq!(result, 0);
     }
 
     #[rstest]

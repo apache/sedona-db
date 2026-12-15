@@ -51,9 +51,9 @@ Spatial Join Types:
 
 External dependencies:
 
-- CUDA >= 12.0, Assuming you have CUDA installed.
+- CUDA >= 13.5, Assuming you have CUDA installed.
 
-- CMake >= 3.30.4
+- CMake >= 4.0
 
 ```bash
 wget https://github.com/Kitware/CMake/releases/download/v3.31.8/cmake-3.31.8-linux-x86_64.sh

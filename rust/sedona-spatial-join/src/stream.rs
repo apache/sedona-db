@@ -40,6 +40,7 @@ use std::collections::HashMap;
 use std::iter::zip;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::evaluated_batch::EvaluatedBatch;
 use crate::evaluated_batch::evaluated_batch_stream::SendableEvaluatedBatchStream;
@@ -56,10 +57,11 @@ use crate::probe::partitioned_stream_provider::PartitionedProbeStreamProvider;
 use crate::spatial_predicate::SpatialPredicate;
 use crate::utils::join_utils::{
     adjust_indices_with_visited_info, apply_join_filter_to_indices, build_batch_from_indices,
-    get_final_indices_from_bit_map, need_probe_multi_partition_bitmap,
-    need_produce_result_in_final,
+    build_side_for_predicate, emission_join_type, get_final_indices_from_bit_map,
+    need_probe_multi_partition_bitmap, need_produce_result_in_final,
 };
 use crate::utils::once_fut::{OnceAsync, OnceFut};
+use crate::utils::yield_timer::{YieldTimer, yield_interval};
 use arrow::array::RecordBatch;
 use arrow::datatypes::{Schema, SchemaRef};
 use sedona_common::option::SpatialJoinOptions;
@@ -126,6 +128,10 @@ pub(crate) struct SpatialJoinStream {
     knn_results_merger: Option<Box<KNNResultsMerger>>,
     /// Current offset in the probe side partition
     probe_offset: usize,
+    /// When the current call to `poll_next` started. The iterator of a probe batch
+    /// starts its yield timer from it, so that many small probe batches in one poll
+    /// add up to one interval.
+    poll_started_at: Instant,
 }
 
 impl SpatialJoinStream {
@@ -181,6 +187,7 @@ impl SpatialJoinStream {
             join_metrics,
             state: SpatialJoinStreamState::WaitPrepareSpatialJoinComponents,
             runtime_env,
+            poll_started_at: Instant::now(),
             options: sedona_options.spatial_join,
             metrics_set: metrics.clone(),
             target_output_batch_size,
@@ -335,6 +342,7 @@ impl SpatialJoinStream {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Result<RecordBatch>>> {
+        self.poll_started_at = Instant::now();
         loop {
             return match &self.state {
                 SpatialJoinStreamState::WaitPrepareSpatialJoinComponents => {
@@ -382,7 +390,7 @@ impl SpatialJoinStream {
                     handle_state!(ready!(self.setup_unmatched_build_batch_processing(*desc)))
                 }
                 SpatialJoinStreamState::ProcessUnmatchedBuildBatch(_, _) => {
-                    handle_state!(ready!(self.process_unmatched_build_batch()))
+                    handle_state!(ready!(self.process_unmatched_build_batch(cx)))
                 }
                 SpatialJoinStreamState::PrepareForNextPartition(partition_id, is_last_stream) => {
                     handle_state!(ready!(
@@ -438,7 +446,8 @@ impl SpatialJoinStream {
         {
             self.knn_results_merger = Some(Box::new(KNNResultsMerger::try_new(
                 knn.k as usize,
-                self.options.knn_include_tie_breakers,
+                knn.include_tie_breakers
+                    .unwrap_or(self.options.knn_include_tie_breakers),
                 self.target_output_batch_size,
                 Arc::clone(&self.runtime_env),
                 self.spill_compression,
@@ -534,7 +543,11 @@ impl SpatialJoinStream {
 
             // Initialize visited_multi_probe_side if needed
             if matches!(partition_desc.partition, SpatialPartition::Multi) {
-                let need_probe_bitmap = need_probe_multi_partition_bitmap(self.join_type);
+                let build_side = build_side_for_predicate(&self.spatial_predicate);
+                let need_probe_bitmap = need_probe_multi_partition_bitmap(emission_join_type(
+                    self.join_type,
+                    build_side,
+                ));
 
                 if self.visited_multi_probe_side.is_none() && need_probe_bitmap {
                     let num_rows =
@@ -658,8 +671,11 @@ impl SpatialJoinStream {
                 .set(spatial_index.get_actual_execution_mode().to_usize());
         }
 
-        // Initial setup for processing unmatched build batches
-        if need_produce_result_in_final(self.join_type) {
+        // Initial setup for processing unmatched build batches.
+        // Use emission join type so KNN LEFT (build=Right) does not emit unmatched
+        // candidates as if they were unmatched SQL-left rows (see #1515).
+        let build_side = build_side_for_predicate(&self.spatial_predicate);
+        if need_produce_result_in_final(emission_join_type(self.join_type, build_side)) {
             // Only produce left-outer batches if this is the last partition that finished probing.
             // This mechanism is similar to the one in NestedLoopJoinStream.
             if !is_last_stream {
@@ -700,14 +716,22 @@ impl SpatialJoinStream {
 
     fn process_unmatched_build_batch(
         &mut self,
+        cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<StatefulStreamResult<Option<RecordBatch>>>> {
+        // This pass produces output without reading input, so nothing else consumes task
+        // budget while it runs. Consume one unit per batch so that the join yields to the
+        // scheduler regularly and a cancelled query stops.
+        let coop = ready!(tokio::task::coop::poll_proceed(cx));
+
         let (partition_desc, batch_opt, is_complete) = match &mut self.state {
             SpatialJoinStreamState::ProcessUnmatchedBuildBatch(desc, iterator) => {
+                let build_side = build_side_for_predicate(&self.spatial_predicate);
+                let emission_jt = emission_join_type(self.join_type, build_side);
                 let batch_opt = match iterator.next_batch(
                     &self.schema,
-                    self.join_type,
+                    emission_jt,
                     &self.column_indices,
-                    JoinSide::Left,
+                    build_side,
                 ) {
                     Ok(opt) => opt,
                     Err(e) => return Poll::Ready(Err(e)),
@@ -724,6 +748,8 @@ impl SpatialJoinStream {
 
         match batch_opt {
             Some(batch) => {
+                coop.made_progress();
+
                 // Update metrics
                 self.join_metrics.output_batches.add(1);
                 self.join_metrics.output_rows.add(batch.num_rows());
@@ -830,19 +856,25 @@ impl SpatialJoinStream {
 
         // For KNN joins, we may have swapped build/probe sides, so build_side might be Right;
         // For regular joins, build_side is always Left.
-        let build_side = match &self.spatial_predicate {
-            SpatialPredicate::KNearestNeighbors(knn) => knn.probe_side.negate(),
-            _ => JoinSide::Left,
-        };
+        // Emission helpers assume build corresponds to "left" in Left/Right join naming,
+        // so remap join_type when build_side is Right (KNN with SQL-left probe).
+        let build_side = build_side_for_predicate(&self.spatial_predicate);
+        let emission_jt = emission_join_type(self.join_type, build_side);
 
         // Move out the knn_results_merger to the iterator, we'll move it back when the iterator is complete
         // by calling `SpatialJoinBatchIterator::take_knn_results_merger`.
         let knn_results_merger = std::mem::take(&mut self.knn_results_merger);
 
+        // Partitioned KNN feeds batches through KNNResultsMerger, which requires
+        // batch.len() == filtered probe_indices.len(). Emitting unmatched rows into
+        // that batch panics (#1519). Unmatched probe emission for outer joins happens
+        // after the merger reports empty-filtered probe indices instead.
+        let produce_unmatched_probe_rows = is_last_build_partition && knn_results_merger.is_none();
+
         let iterator = SpatialJoinBatchIterator::new(SpatialJoinBatchIteratorParams {
             schema: self.schema.clone(),
             filter: self.filter.clone(),
-            join_type: self.join_type,
+            join_type: emission_jt,
             column_indices: self.column_indices.clone(),
             build_side,
             spatial_index: spatial_index.clone(),
@@ -853,9 +885,10 @@ impl SpatialJoinStream {
             options: self.options.clone(),
             visited_probe_side,
             probe_offset,
-            produce_unmatched_probe_rows: is_last_build_partition,
+            produce_unmatched_probe_rows,
             probe_evaluated_batch: Arc::new(probe_evaluated_batch),
             knn_results_merger,
+            poll_started_at: self.poll_started_at,
         })?;
         Ok(Box::new(iterator))
     }
@@ -930,6 +963,11 @@ pub(crate) struct SpatialJoinBatchIterator {
 }
 
 struct ProbeProgress {
+    /// When to yield to the scheduler. It starts with the poll of the stream that fetched
+    /// this probe batch, and is checked once per pass of
+    /// [SpatialJoinBatchIterator::next_batch_inner] and after each KNN probe row. Range
+    /// probe rows are timed by the spatial index's own timer.
+    yield_timer: YieldTimer,
     /// Index of the probe row to be probed by [SpatialJoinBatchIterator::probe_range] or
     /// [SpatialJoinBatchIterator::probe_knn].
     current_probe_idx: usize,
@@ -957,6 +995,13 @@ struct KNNProbeProgress {
     /// Accumulated comparable (e.g. squared) distances of the KNN results.
     /// Should have the same length as `build_batch_positions`.
     distances: Vec<f64>,
+    /// Local probe indices that produced zero raw KNN candidates in this batch
+    /// (null probe WKB, k=0, or all-NULL build geometries). Only recorded while
+    /// the merger is producing final batches; feeding them into intermediate
+    /// spills breaks cross-partition top-k merging. Fed to the merger so
+    /// outer-join unmatched emission can cover them without putting null-padded
+    /// rows into merger ingest input.
+    empty_raw_probe_indices: Vec<u32>,
     /// KNN results merger.
     knn_results_merger: Box<KNNResultsMerger>,
 }
@@ -1081,10 +1126,15 @@ pub(crate) struct SpatialJoinBatchIteratorParams {
     /// The KNN result merger for merging KNN results across partitions.
     /// Only available when running KNN join with multiple build partitions.
     pub knn_results_merger: Option<Box<KNNResultsMerger>>,
+    /// When the poll of the stream that fetched this probe batch started: the iterator's
+    /// yield timer starts from it.
+    pub poll_started_at: Instant,
 }
 
 impl SpatialJoinBatchIterator {
     pub(crate) fn new(params: SpatialJoinBatchIteratorParams) -> Result<Self> {
+        let yield_timer =
+            YieldTimer::starting_at(yield_interval(&params.options), params.poll_started_at);
         Ok(Self {
             schema: params.schema,
             filter: params.filter,
@@ -1102,6 +1152,7 @@ impl SpatialJoinBatchIterator {
             offset_in_partition: params.probe_offset,
             produce_unmatched_probe_rows: params.produce_unmatched_probe_rows,
             progress: Some(ProbeProgress {
+                yield_timer,
                 current_probe_idx: 0,
                 last_produced_probe_idx: -1,
                 build_batch_positions: Vec::new(),
@@ -1109,6 +1160,7 @@ impl SpatialJoinBatchIterator {
                 pos: 0,
                 knn: params.knn_results_merger.map(|merger| KNNProbeProgress {
                     distances: Vec::new(),
+                    empty_raw_probe_indices: Vec::new(),
                     knn_results_merger: merger,
                 }),
             }),
@@ -1123,7 +1175,10 @@ impl SpatialJoinBatchIterator {
         res
     }
 
-    async fn next_batch_inner(&self, progress: &mut ProbeProgress) -> Result<Option<RecordBatch>> {
+    async fn next_batch_inner(
+        &mut self,
+        progress: &mut ProbeProgress,
+    ) -> Result<Option<RecordBatch>> {
         let num_rows = self.probe_evaluated_batch.num_rows();
         loop {
             // Check if we have produced results for the entire probe batch
@@ -1136,14 +1191,26 @@ impl SpatialJoinBatchIterator {
                 && progress.probe_indices.len() < self.max_batch_size
             {
                 match &self.spatial_predicate {
-                    SpatialPredicate::KNearestNeighbors(_) => self.probe_knn(progress)?,
+                    SpatialPredicate::KNearestNeighbors(_) => self.probe_knn(progress).await?,
                     _ => self.probe_range(progress).await?,
                 }
             }
 
+            // Each pass of this loop probes up to `max_batch_size` results, which a join
+            // filter may then drop, so a whole probe batch can go by without output, and a
+            // poll can go through many probe batches without output. Yield once the stream
+            // has worked for the yield interval: the timer started with the poll that
+            // fetched this batch, so this also yields between small probe batches. The check
+            // follows the probe so that it also covers the last probe of a batch: when the
+            // batch has output, the stream returns it after this pass, and the next batch's
+            // timer starts with the next poll.
+            if progress.yield_timer.due() {
+                progress.yield_timer.yield_now().await;
+            }
+
             // Produce result batch from accumulated results
             let joined_batch_opt = if progress.pos < progress.probe_indices.len() {
-                let joined_batch_opt = self.produce_result_batch(progress)?;
+                let joined_batch_opt = self.produce_result_batch(progress).await?;
                 if progress.probe_indices.len() - progress.pos < self.max_batch_size {
                     // Drain produced portion of probe_indices to make it shorter, so that we can
                     // probe more rows using self.probe() in the next iteration.
@@ -1152,7 +1219,7 @@ impl SpatialJoinBatchIterator {
                 joined_batch_opt
             } else {
                 // No more accumulated results even after probing, we must have reached the end
-                self.produce_last_result_batch(progress)?
+                self.produce_last_result_batch(progress).await?
             };
 
             if let Some(batch) = joined_batch_opt {
@@ -1161,7 +1228,7 @@ impl SpatialJoinBatchIterator {
         }
     }
 
-    async fn probe_range(&self, progress: &mut ProbeProgress) -> Result<()> {
+    async fn probe_range(&mut self, progress: &mut ProbeProgress) -> Result<()> {
         let num_rows = self.probe_evaluated_batch.num_rows();
         let range = progress.current_probe_idx..num_rows;
 
@@ -1198,7 +1265,10 @@ impl SpatialJoinBatchIterator {
 
     /// Process more probe rows and fill in the build_batch_positions and probe_indices
     /// until we have filled in enough results or processed all probe rows.
-    fn probe_knn(&self, progress: &mut ProbeProgress) -> Result<()> {
+    ///
+    /// This only reads `self`, but takes `&mut self`: the future awaiting it must be
+    /// `Send`, and holding `&self` across an await would need `Self: Sync`.
+    async fn probe_knn(&mut self, progress: &mut ProbeProgress) -> Result<()> {
         let geom_array = &self.probe_evaluated_batch.geom_array;
         let wkbs = geom_array.wkbs();
 
@@ -1209,6 +1279,14 @@ impl SpatialJoinBatchIterator {
             let wkb_opt = &wkbs[progress.current_probe_idx];
 
             let Some(wkb) = wkb_opt else {
+                if let Some(knn) = progress
+                    .knn
+                    .as_mut()
+                    .filter(|knn| knn.knn_results_merger.is_producing_final())
+                {
+                    knn.empty_raw_probe_indices
+                        .push(progress.current_probe_idx as u32);
+                }
                 // Move to next probe index
                 progress.current_probe_idx += 1;
                 continue;
@@ -1219,7 +1297,9 @@ impl SpatialJoinBatchIterator {
                 // For KNN, call query_knn only once per probe geometry (not per rect)
                 let k = knn_predicate.k;
                 let use_spheroid = knn_predicate.use_spheroid;
-                let include_tie_breakers = self.options.knn_include_tie_breakers;
+                let include_tie_breakers = knn_predicate
+                    .include_tie_breakers
+                    .unwrap_or(self.options.knn_include_tie_breakers);
 
                 let join_result_metrics = self.spatial_index.query_knn(
                     wkb,
@@ -1230,10 +1310,24 @@ impl SpatialJoinBatchIterator {
                     progress.knn.as_mut().map(|knn| &mut knn.distances),
                 )?;
 
-                progress.probe_indices.extend(std::iter::repeat_n(
-                    progress.current_probe_idx as u32,
-                    join_result_metrics.count,
-                ));
+                if join_result_metrics.count == 0 {
+                    // Only on the final merge pass: intermediate zero-hit probes
+                    // must stay absent from spill so later partitions can supply
+                    // neighbors without duplicate/out-of-order spill indices.
+                    if let Some(knn) = progress
+                        .knn
+                        .as_mut()
+                        .filter(|knn| knn.knn_results_merger.is_producing_final())
+                    {
+                        knn.empty_raw_probe_indices
+                            .push(progress.current_probe_idx as u32);
+                    }
+                } else {
+                    progress.probe_indices.extend(std::iter::repeat_n(
+                        progress.current_probe_idx as u32,
+                        join_result_metrics.count,
+                    ));
+                }
 
                 self.join_metrics
                     .join_result_candidates
@@ -1257,6 +1351,12 @@ impl SpatialJoinBatchIterator {
             }
             progress.current_probe_idx += 1;
 
+            // When a join filter drops most neighbors, this loop can run for a long time
+            // without output. Yield regularly so that a cancelled query stops.
+            if progress.yield_timer.step() {
+                progress.yield_timer.yield_now().await;
+            }
+
             // Early exit if we have enough results
             if progress.build_batch_positions.len() >= self.max_batch_size {
                 break;
@@ -1266,11 +1366,15 @@ impl SpatialJoinBatchIterator {
         Ok(())
     }
 
-    fn produce_result_batch(&self, progress: &mut ProbeProgress) -> Result<Option<RecordBatch>> {
+    async fn produce_result_batch(
+        &mut self,
+        progress: &mut ProbeProgress,
+    ) -> Result<Option<RecordBatch>> {
         let need_merge_knn_results = progress.knn.is_some();
 
         let Some((build_indices, probe_indices, distances)) =
-            progress.indices_for_next_batch(self.build_side, self.join_type, self.max_batch_size)
+            // join_type is already the emission join type (build treated as "left").
+            progress.indices_for_next_batch(JoinSide::Left, self.join_type, self.max_batch_size)
         else {
             // No more results to produce
             return Ok(None);
@@ -1308,18 +1412,32 @@ impl SpatialJoinBatchIterator {
         let batch_opt = if let Some(knn) = progress.knn.as_mut() {
             let probe_indices_slice = probe_indices_array.values().as_ref();
             let unfiltered_distances = unfiltered_distances.unwrap_or(Vec::new());
-            knn.knn_results_merger.ingest(
-                batch,
-                probe_indices_slice
-                    .iter()
-                    .map(|i| (*i as usize) + self.offset_in_partition)
-                    .collect(),
-                filtered_distances.unwrap_or(Vec::new()),
-                unfiltered_probe_indices
-                    .iter()
-                    .map(|i| (*i as usize) + self.offset_in_partition)
-                    .collect(),
-                unfiltered_distances,
+            let empty_raw: Vec<usize> = knn
+                .empty_raw_probe_indices
+                .drain(..)
+                .map(|i| (i as usize) + self.offset_in_partition)
+                .collect();
+            let merged = knn
+                .knn_results_merger
+                .ingest(
+                    batch,
+                    probe_indices_slice
+                        .iter()
+                        .map(|i| (*i as usize) + self.offset_in_partition)
+                        .collect(),
+                    filtered_distances.unwrap_or(Vec::new()),
+                    unfiltered_probe_indices
+                        .iter()
+                        .map(|i| (*i as usize) + self.offset_in_partition)
+                        .collect(),
+                    unfiltered_distances,
+                    empty_raw,
+                )
+                .await?;
+            self.append_knn_unmatched_probe_rows(
+                merged,
+                knn.knn_results_merger
+                    .take_pending_unmatched_probe_indices(),
             )?
         } else {
             Some(batch)
@@ -1335,8 +1453,8 @@ impl SpatialJoinBatchIterator {
     /// There might be unmatched results at the tail of the probe row range that has not been produced,
     /// even after all matched build/probe row indices have been produced. This function produces
     /// those unmatched results as a final batch.
-    fn produce_last_result_batch(
-        &self,
+    async fn produce_last_result_batch(
+        &mut self,
         progress: &mut ProbeProgress,
     ) -> Result<Option<RecordBatch>> {
         // Ensure all probe rows have been probed, and all pending results have been produced
@@ -1344,16 +1462,47 @@ impl SpatialJoinBatchIterator {
         assert_eq!(progress.current_probe_idx, num_rows);
         assert_eq!(progress.pos, progress.probe_indices.len());
 
-        // For partitioned KNN joins, flush any pending buffered probe index first.
-        // If this produces a batch, return it and let the caller poll again.
+        // For partitioned KNN joins, ingest any remaining zero-raw probes, then
+        // flush pending buffered probe indices. If this produces a batch, return
+        // it and let the caller poll again.
         if let Some(knn) = progress.knn.as_mut() {
+            let empty_raw: Vec<usize> = knn
+                .empty_raw_probe_indices
+                .drain(..)
+                .map(|i| (i as usize) + self.offset_in_partition)
+                .collect();
+            let ingested = if !empty_raw.is_empty() {
+                knn.knn_results_merger
+                    .ingest(
+                        RecordBatch::new_empty(self.schema.clone()),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        empty_raw,
+                    )
+                    .await?
+            } else {
+                None
+            };
             let end_offset_in_partition = self.offset_in_partition + num_rows;
-            if let Some(batch) = knn
+            let flushed = knn
                 .knn_results_merger
-                .produce_batch_until(end_offset_in_partition)?
-                && batch.num_rows() > 0
-            {
-                return Ok(Some(batch));
+                .produce_batch_until(end_offset_in_partition)
+                .await?;
+            let pending = knn
+                .knn_results_merger
+                .take_pending_unmatched_probe_indices();
+            let combined = match (ingested, flushed) {
+                (Some(a), Some(b)) => {
+                    Some(arrow::compute::concat_batches(a.schema_ref(), [&a, &b])?)
+                }
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            let batch_opt = self.append_knn_unmatched_probe_rows(combined, pending)?;
+            if batch_opt.iter().any(|b| b.num_rows() > 0) {
+                return Ok(batch_opt);
             }
         }
 
@@ -1381,6 +1530,75 @@ impl SpatialJoinBatchIterator {
         } else {
             Ok(None)
         }
+    }
+
+    /// Whether this iterator's emission join type must keep unmatched probe rows.
+    fn needs_unmatched_probe_emission(&self) -> bool {
+        matches!(self.join_type, JoinType::Right | JoinType::Full)
+    }
+
+    /// Build null-padded outer-join rows for probe indices that finished KNN merge
+    /// with no filtered neighbors, and concatenate them onto an optional matched batch.
+    fn append_knn_unmatched_probe_rows(
+        &self,
+        matched: Option<RecordBatch>,
+        global_unmatched_indices: Vec<usize>,
+    ) -> Result<Option<RecordBatch>> {
+        if !self.needs_unmatched_probe_emission() || global_unmatched_indices.is_empty() {
+            return Ok(matched.filter(|b| b.num_rows() > 0));
+        }
+
+        let num_rows = self.probe_evaluated_batch.num_rows();
+        let mut local_indices: Vec<u32> = global_unmatched_indices
+            .into_iter()
+            .filter_map(|global| {
+                global
+                    .checked_sub(self.offset_in_partition)
+                    .filter(|&local| local < num_rows)
+                    .map(|local| local as u32)
+            })
+            .collect();
+        local_indices.sort_unstable();
+        local_indices.dedup();
+
+        let unmatched = self.build_unmatched_probe_batch(&local_indices)?;
+        match (matched, unmatched) {
+            (Some(m), Some(u)) if m.num_rows() > 0 && u.num_rows() > 0 => Ok(Some(
+                arrow::compute::concat_batches(m.schema_ref(), [&m, &u])?,
+            )),
+            (Some(m), _) if m.num_rows() > 0 => Ok(Some(m)),
+            (_, Some(u)) if u.num_rows() > 0 => Ok(Some(u)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Assemble outer-join rows with null build columns for the given local probe indices.
+    fn build_unmatched_probe_batch(
+        &self,
+        local_probe_indices: &[u32],
+    ) -> Result<Option<RecordBatch>> {
+        if local_probe_indices.is_empty() {
+            return Ok(None);
+        }
+        let n = local_probe_indices.len();
+        let build_indices = UInt64Array::from(vec![None; n]);
+        let probe_indices = UInt32Array::from(local_probe_indices.to_vec());
+        let build_empty_batch = RecordBatch::new_empty(self.spatial_index.schema());
+        let batch = build_batch_from_indices(
+            &self.schema,
+            &build_empty_batch,
+            &self.probe_evaluated_batch.batch,
+            &build_indices,
+            &probe_indices,
+            &self.column_indices,
+            self.build_side,
+            self.join_type,
+        )?;
+        Ok(if batch.num_rows() > 0 {
+            Some(batch)
+        } else {
+            None
+        })
     }
 
     fn drain_produced_indices(&self, progress: &mut ProbeProgress) {
@@ -2070,6 +2288,7 @@ mod tests {
     ) -> Vec<u32> {
         let build_batch_positions = vec![(0, 0); probe_indices.len()];
         let mut progress = ProbeProgress {
+            yield_timer: YieldTimer::new(yield_interval(&SpatialJoinOptions::default())),
             current_probe_idx: 0,
             last_produced_probe_idx: -1,
             build_batch_positions,

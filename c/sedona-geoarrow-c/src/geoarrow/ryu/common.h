@@ -33,7 +33,6 @@ static inline uint32_t decimalLength9(const uint32_t v) {
   // Function precondition: v is not a 10-digit number.
   // (f2s: 9 digits are sufficient for round-tripping.)
   // (d2fixed: We print 9-digit blocks.)
-  assert(v >= 0);
   assert(v < 1000000000);
   if (v >= 100000000) {
     return 9;
@@ -104,8 +103,8 @@ static inline int copy_special_str(char* const result, const bool sign,
     if (sign) {
       result[0] = '-';
     }
-    memcpy(result + sign, "Infinity", 8);
-    return sign + 8;
+    memcpy(result + sign, "inf", 3);
+    return sign + 3;
   }
   memcpy(result, "0", 1);
   return 1;

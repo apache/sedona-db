@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-cmake_minimum_required(VERSION 3.30.4)
+cmake_minimum_required(VERSION 4.0)
 
 option(GPUSPATIAL_BUILD_TESTS "Build tests" OFF)
 option(GPUSPATIAL_PROFILING "Enable profiling" OFF)
@@ -38,7 +38,10 @@ message(STATUS "Building for compute capabilities: ${CMAKE_CUDA_ARCHITECTURES}")
 # =============================================================================
 # Project-wide Settings
 # =============================================================================
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_STANDARD 20)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
 option(BUILD_SHARED_LIBS "Build shared libraries" OFF)
 
@@ -59,9 +62,6 @@ include(FetchContent)
 
 rapids_cpm_init()
 if(GPUSPATIAL_BUILD_TESTS)
-  set(NANOARROW_IPC ON)
-  set(NANOARROW_IPC_WITH_ZSTD ON)
-
   # These wil be installed with vcpkg.json under "test" folder
   find_package(GTest CONFIG REQUIRED)
   find_package(GEOS CONFIG REQUIRED)
@@ -137,6 +137,12 @@ add_library(gpuspatial
             src/rt/rt_engine.cpp
             src/memory_manager.cc
             src/relate_engine.cu
+            src/relate/relate_bvh.cu
+            src/relate/relate_rt.cu
+            src/relate/relate_point.cu
+            src/relate/relate_linestring.cu
+            src/relate/relate_polygon.cu
+            src/relate/relate_geometry_collection.cu
             src/rt_spatial_index.cu
             src/rt_spatial_refiner.cu
             ${PTX_FILES})

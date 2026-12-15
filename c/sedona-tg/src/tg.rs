@@ -399,6 +399,140 @@ mod test {
         test_predicate::<Touches>("POLYGON ((0 0, 5 0, 0 5, 0 0))", "POINT (1 1)", false);
     }
 
+    /// Evaluates the predicate on another thread so that a predicate that never
+    /// returns fails the test instead of hanging the test run.
+    fn test_predicate_finishes<Op: BinaryPredicate + 'static>(
+        lhs: &'static str,
+        rhs: &'static str,
+        expected: bool,
+    ) {
+        const PREDICATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let lhs_geom = Geom::parse_wkt(lhs, Default::default()).unwrap();
+            let rhs_geom = Geom::parse_wkt(rhs, Default::default()).unwrap();
+            sender
+                .send(Op::evaluate(&lhs_geom, &rhs_geom).unwrap())
+                .unwrap();
+        });
+        let result = receiver
+            .recv_timeout(PREDICATE_TIMEOUT)
+            .unwrap_or_else(|_| panic!("{lhs} {:?} {rhs} did not finish", Op::default()));
+        assert_eq!(result, expected, "{lhs} {:?} {rhs}", Op::default());
+    }
+
+    #[test]
+    fn line_covers_line() {
+        // b follows a for one segment, then turns back inside a's bounds
+        test_predicate_finishes::<Covers>(
+            "LINESTRING (0 0, 1 0, 1 1)",
+            "LINESTRING (0 0, 1 0, 0.5 0.5)",
+            false,
+        );
+        test_predicate_finishes::<Equals>(
+            "LINESTRING (0 0, 1 0, 0.5 0.5)",
+            "LINESTRING (0 0, 1 0, 1 1)",
+            false,
+        );
+        test_predicate_finishes::<Covers>(
+            "LINESTRING (0 0, 2 0, 2 2, 0 0)",
+            "LINESTRING (0 0, 2 0, 1 1)",
+            false,
+        );
+
+        // b continues past the end of a
+        test_predicate::<Covers>(
+            "LINESTRING (0 0, 1 0, 1 1)",
+            "LINESTRING (0 0, 1 0, 1 1, 0 1, 0 0)",
+            false,
+        );
+        test_predicate::<Equals>(
+            "LINESTRING (0 0, 1 0, 1 1)",
+            "LINESTRING (0 0, 1 0, 1 1, 0 1, 0 0)",
+            false,
+        );
+        test_predicate::<Covers>(
+            "LINESTRING (0 0, 2 0, 2 2, 0 0)",
+            "LINESTRING (0 0, 1 0, 1 1)",
+            false,
+        );
+
+        // a bends at a vertex that is off b by less than double precision
+        let bent = "LINESTRING (0 0, 100000000 99999999, 200000001 199999999)";
+        let straight = "LINESTRING (0 0, 200000001 199999999)";
+        test_predicate::<Covers>(bent, straight, false);
+        test_predicate::<Equals>(bent, straight, false);
+
+        // b ends just off a segment of a, after a vertex of a that is on b
+        let a = "LINESTRING (-200000001 -199999999, 100000000 99999999, 200000000 199999999)";
+        test_predicate::<Covers>(
+            a,
+            "LINESTRING (200000000 199999999, 99999999 99999998)",
+            false,
+        );
+        test_predicate::<Covers>(
+            a,
+            "LINESTRING (99999999 99999998, 200000000 199999999)",
+            false,
+        );
+
+        // a and b are single segments that are nearly, but not exactly, collinear
+        for (lhs, rhs) in [
+            (
+                "LINESTRING (0 0, 300000004 300000002)",
+                "LINESTRING (0 0, 300000001 299999999)",
+            ),
+            (
+                "LINESTRING (0 0, 0 0, 300000004 300000002)",
+                "LINESTRING (0 0, 0 0, 300000001 299999999)",
+            ),
+        ] {
+            test_predicate::<Covers>(lhs, rhs, false);
+            test_predicate::<Covers>(rhs, lhs, false);
+        }
+
+        // b's vertices fall inside segments of a, forward and reversed, and
+        // b leaves a by a little at one end; a with and without every vertex
+        // repeated
+        for a in [
+            "LINESTRING (0 0, 1 0, 2 0, 3 0, 4 0, 5 0, 6 0, 7 0, 8 0)",
+            "LINESTRING (0 0, 0 0, 1 0, 1 0, 2 0, 2 0, 3 0, 3 0, 4 0, 4 0, 5 0, 5 0, 6 0, 6 0, 7 0, 7 0, 8 0, 8 0)",
+        ] {
+            for (b, expected) in [
+                ("LINESTRING (0.5 0, 2.5 0, 4.5 0, 6.5 0)", true),
+                ("LINESTRING (6.5 0, 4.5 0, 2.5 0, 0.5 0)", true),
+                ("LINESTRING (0.5 0, 2.5 0, 4.5 0, 6.5 0.000001)", false),
+                ("LINESTRING (6.5 0.000001, 4.5 0, 2.5 0, 0.5 0)", false),
+            ] {
+                test_predicate::<Covers>(a, b, expected);
+            }
+        }
+
+        // b retraces a, is a reversed a, spans several segments of a, starts
+        // a closed a at another vertex, or follows a self-crossing a
+        test_predicate::<Covers>(
+            "LINESTRING (0 0, 1 0)",
+            "LINESTRING (0 0, 1 0, 0.5 0)",
+            true,
+        );
+        test_predicate::<Equals>(
+            "LINESTRING (0 0, 1 0, 1 1)",
+            "LINESTRING (1 1, 1 0, 0 0)",
+            true,
+        );
+        test_predicate::<Covers>("LINESTRING (0 0, 1 0, 2 0)", "LINESTRING (0 0, 2 0)", true);
+        test_predicate::<Equals>(
+            "LINESTRING (0 0, 1 0, 1 1, 0 1, 0 0)",
+            "LINESTRING (1 0, 1 1, 0 1, 0 0, 1 0)",
+            true,
+        );
+        test_predicate::<Covers>(
+            "LINESTRING (0 0, 2 0, 1 -1, 1 1)",
+            "LINESTRING (0 0, 1 0, 1 1)",
+            true,
+        );
+    }
+
     #[test]
     fn intersects() {
         let wkt1 = "POLYGON(\
@@ -497,5 +631,147 @@ mod test {
             CoveredBy::evaluate(&line, &collection),
             Err(TgError::UnsupportedContainmentPredicate)
         ));
+    }
+
+    #[test]
+    fn overlapping_lines_do_not_touch() {
+        test_predicate::<Touches>("LINESTRING (0 0, 1 0)", "LINESTRING (0 0, 2 0)", false);
+        test_predicate::<Touches>("LINESTRING (0 0, 2 0)", "LINESTRING (0 0, 1 0)", false);
+        test_predicate::<Touches>("LINESTRING (0 0, 1 0)", "LINESTRING (2 0, 0 0)", false);
+        test_predicate::<Touches>("LINESTRING (0 0, 1 1)", "LINESTRING (1 1, 0.5 0.5)", false);
+        test_predicate::<Touches>("LINESTRING (0 0, 2 0)", "LINESTRING (0 0, 1 0, 2 0)", false);
+        test_predicate::<Touches>(
+            "MULTILINESTRING ((0 0, 1 0))",
+            "LINESTRING (0 0, 2 0)",
+            false,
+        );
+        test_predicate::<Touches>("LINESTRING (0 0, 1 0)", "LINESTRING (0 0, 0 0, 2 0)", false);
+        test_predicate::<Touches>(
+            "LINESTRING (1 0, 2 0)",
+            "LINESTRING (0 0, 2 0, 2 2, 0 0)",
+            false,
+        );
+
+        // Both endpoints are integer multiples of (969693, 759176).
+        let shorter = "LINESTRING (0 0, 623512599 488150168)";
+        let longer = "LINESTRING (0 0, 888238788 695405216)";
+        test_predicate::<Touches>(shorter, longer, false);
+        test_predicate::<Touches>(longer, shorter, false);
+
+        // Lines that only share an endpoint
+        test_predicate::<Touches>("LINESTRING (0 0, 1 0)", "LINESTRING (1 0, 2 0)", true);
+        test_predicate::<Touches>("LINESTRING (0 0, 0 1)", "LINESTRING (0 0, 0 0, 1 1)", true);
+
+        // Lines that are nearly collinear but only share an endpoint
+        let longer = "LINESTRING (0 0, 200000001 199999999)";
+        test_predicate::<Touches>("LINESTRING (0 0, 100000000 99999999)", longer, true);
+        test_predicate::<Touches>("LINESTRING (100000000 99999999, 0 0)", longer, true);
+    }
+
+    // WKB builders for multi geometries with empty members, which WKT can't
+    // express for every type (e.g. an empty point inside a MULTIPOINT)
+    fn wkb_header(type_id: u32) -> Vec<u8> {
+        let mut out = vec![1u8];
+        out.extend(type_id.to_le_bytes());
+        out
+    }
+
+    fn wkb_point(x: f64, y: f64) -> Vec<u8> {
+        let mut out = wkb_header(1);
+        out.extend(x.to_le_bytes());
+        out.extend(y.to_le_bytes());
+        out
+    }
+
+    fn wkb_line(type_id: u32, coords: &[(f64, f64)]) -> Vec<u8> {
+        let mut out = wkb_header(type_id);
+        out.extend((coords.len() as u32).to_le_bytes());
+        for (x, y) in coords {
+            out.extend(x.to_le_bytes());
+            out.extend(y.to_le_bytes());
+        }
+        out
+    }
+
+    fn wkb_polygon(ring: &[(f64, f64)]) -> Vec<u8> {
+        let mut out = wkb_header(3);
+        if ring.is_empty() {
+            out.extend(0u32.to_le_bytes());
+            return out;
+        }
+        out.extend(1u32.to_le_bytes());
+        out.extend(wkb_line(2, ring)[5..].iter());
+        out
+    }
+
+    fn wkb_collection(type_id: u32, children: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = wkb_header(type_id);
+        out.extend((children.len() as u32).to_le_bytes());
+        for child in children {
+            out.extend(child);
+        }
+        out
+    }
+
+    fn test_predicate_wkb<Op: BinaryPredicate>(lhs: &[u8], rhs: &[u8], expected: bool) {
+        let lhs_geom = Geom::parse_wkb(lhs, Default::default()).unwrap();
+        let rhs_geom = Geom::parse_wkb(rhs, Default::default()).unwrap();
+        assert_eq!(
+            Op::evaluate(&lhs_geom, &rhs_geom).unwrap(),
+            expected,
+            "{lhs_geom} {:?} {rhs_geom}",
+            Op::default()
+        );
+    }
+
+    #[test]
+    fn empty_collection_members() {
+        let square = [
+            (-1.0, -1.0),
+            (2.0, -1.0),
+            (2.0, 2.0),
+            (-1.0, 2.0),
+            (-1.0, -1.0),
+        ];
+        let polygon = wkb_polygon(&square);
+        let segment = [(0.0, 0.0), (1.0, 0.0)];
+        let line = wkb_line(2, &segment);
+        let empty_point = wkb_point(f64::NAN, f64::NAN);
+        let empty_line = wkb_line(2, &[]);
+        let empty_polygon = wkb_polygon(&[]);
+
+        // An empty LineString or Polygon member used to crash the containment predicates
+        let lines = wkb_collection(5, &[line.clone(), empty_line.clone()]);
+        test_predicate_wkb::<Contains>(&polygon, &lines, true);
+        test_predicate_wkb::<Covers>(&polygon, &lines, true);
+        test_predicate_wkb::<Within>(&lines, &polygon, true);
+        test_predicate_wkb::<CoveredBy>(&lines, &polygon, true);
+        test_predicate_wkb::<Equals>(&line, &lines, true);
+
+        let triangle = wkb_polygon(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)]);
+        let polygons = wkb_collection(6, &[triangle, empty_polygon.clone()]);
+        test_predicate_wkb::<Contains>(&polygon, &polygons, true);
+        test_predicate_wkb::<Within>(&polygons, &polygon, true);
+
+        let only_empty = wkb_collection(5, std::slice::from_ref(&empty_line));
+        test_predicate_wkb::<Contains>(&polygon, &only_empty, false);
+        test_predicate_wkb::<Intersects>(&polygon, &only_empty, false);
+
+        // An empty point member used to be read as POINT (0 0)
+        let points = wkb_collection(4, &[wkb_point(0.5, 0.5), empty_point.clone()]);
+        test_predicate_wkb::<Intersects>(&line, &points, false);
+        test_predicate_wkb::<Disjoint>(&line, &points, true);
+        test_predicate_wkb::<Touches>(&line, &points, false);
+        test_predicate_wkb::<Contains>(&wkb_point(0.5, 0.5), &points, true);
+        let only_empty_points = wkb_collection(4, std::slice::from_ref(&empty_point));
+        test_predicate_wkb::<Intersects>(&line, &only_empty_points, false);
+        test_predicate_wkb::<Contains>(&polygon, &only_empty_points, false);
+
+        // An empty member of a GeometryCollection
+        let collection = wkb_collection(7, &[wkb_point(0.5, 0.5), empty_line]);
+        test_predicate_wkb::<Contains>(&wkb_point(0.5, 0.5), &collection, true);
+        test_predicate_wkb::<Equals>(&wkb_point(0.5, 0.5), &collection, true);
+        let collection = wkb_collection(7, &[line.clone(), empty_polygon]);
+        test_predicate_wkb::<Contains>(&line, &collection, true);
     }
 }

@@ -154,6 +154,7 @@ def test_schema(con):
     assert repr(df.schema.field(0).type) == "SedonaType int64<Int64>"
     assert df.schema.field(0).type.edge_type is None
     assert df.schema.field(0).type.crs is None
+    assert df.schema.field(0).type.extension_name is None
 
     # Geometry field accessor
     assert df.schema.field(1).name == "geom"
@@ -161,6 +162,7 @@ def test_schema(con):
     assert repr(df.schema.field(1).type) == "SedonaType geometry<Wkb>"
     assert df.schema.field(1).type.edge_type == gat.EdgeType.PLANAR
     assert df.schema.field(1).type.crs is None
+    assert df.schema.field(1).type.extension_name == "geoarrow.wkb"
 
     # Arrow export
     assert pa.schema(df.schema) == pa.schema(
@@ -177,6 +179,31 @@ def test_schema(con):
 
     with pytest.raises(TypeError):
         df.schema.field({})
+
+
+def test_type_extension_name():
+    assert sedonadb._lib.raster_type().extension_name == "sedona.raster"
+    field = pa.field(
+        "custom",
+        pa.int64(),
+        metadata={b"ARROW:extension:name": b"custom.extension"},
+    )
+    assert sedonadb._lib.PySedonaType(field).extension_name == "custom.extension"
+
+
+@pytest.mark.parametrize(
+    "type",
+    [pa.int64(), ga.wkb().with_crs(ga.OGC_CRS84), sedonadb._lib.raster_type()],
+)
+def test_type_from_schema_capsule(type):
+    actual = sedonadb._lib.PySedonaType(type.__arrow_c_schema__())
+    assert actual == sedonadb._lib.PySedonaType(type)
+
+
+def test_type_rejects_array_capsule():
+    _, array = pa.array([1]).__arrow_c_array__()
+    with pytest.raises(sedonadb._lib.SedonaError):
+        sedonadb._lib.PySedonaType(array)
 
 
 def test_columns(con):
@@ -265,6 +292,84 @@ def test_execute(con):
 def test_count(con):
     df = con.sql("SELECT * FROM (VALUES ('one'), ('two'), ('three')) AS t(val)")
     assert df.count() == 3
+
+
+def test_item(con):
+    value = con.sql("SELECT 1 + 1 AS value").item()
+    assert value == 2 and type(value) is int
+    assert con.sql("SELECT 'one' AS value").item() == "one"
+    assert con.sql("SELECT CAST(NULL AS BIGINT) AS value").item() is None
+
+    # An aggregate, and a filter that leaves one row
+    df = con.sql("SELECT * FROM (VALUES (1), (2), (3)) AS t(x)")
+    assert con.sql("SELECT sum(x) FROM (VALUES (1), (2), (3)) AS t(x)").item() == 6
+    assert df.filter(df["x"] == 2).item() == 2
+
+
+def test_item_spatial(con):
+    import shapely
+    from sedonadb.expr import ScalarGeometry
+    from sedonadb.raster import Raster
+
+    # Geometry and geography values keep their CRS and edge type, so they can be
+    # passed back to a query
+    point_query = "SELECT ST_SetSRID(ST_Point(0, 1), 3857) AS geom"
+    point = con.sql(point_query).item()
+    assert isinstance(point, ScalarGeometry)
+    assert point.to_shapely().equals(shapely.Point(0, 1))
+    assert point == con.sql(point_query).item()
+    assert con.sql("SELECT ST_SRID($1)", params=(point,)).item() == 3857
+    query = "SELECT ST_Intersects($1, ST_SetSRID(ST_Point(0, 1), 3857))"
+    assert con.sql(query, params=(point,)).item() is True
+    geog = con.sql("SELECT ST_GeogFromWKT('POINT (0 1)') AS geog").item()
+    assert isinstance(geog, ScalarGeometry)
+    assert geog.to_shapely().equals(shapely.Point(0, 1))
+    schema = con.sql("SELECT $1 AS geog", params=(geog,)).schema
+    assert repr(schema.field("geog").type).endswith(
+        "geography<Wkb(ogc:crs84, Spherical)>"
+    )
+    assert (
+        con.sql("SELECT ST_GeomFromWKT(CAST(NULL AS VARCHAR)) AS geom").item() is None
+    )
+    # but not a column that is only named like one
+    assert con.sql("SELECT X'0102' AS geometry").item() == b"\x01\x02"
+
+    # Rasters come back as the Python raster object
+    raster = con.sql("SELECT RS_Example() AS rast").item()
+    assert isinstance(raster, Raster)
+    assert (
+        con.sql("SELECT RS_FromGDALRaster(CAST(NULL AS BYTEA)) AS rast").item() is None
+    )
+
+
+def test_item_nested(con):
+    import shapely
+
+    # The geometries inside a list keep their CRS too
+    point_type = ga.wkb().with_crs("EPSG:3857")
+    points = point_type.wrap_array(pa.array([shapely.Point(0, 1).wkb, None]))
+    lists = pa.ListArray.from_arrays(pa.array([0, 2], pa.int32()), points)
+    items = con.create_data_frame(pa.table({"points": lists})).item()
+    assert len(items) == 2 and items[1] is None
+    assert con.sql("SELECT ST_SRID($1)", params=(items[0],)).item() == 3857
+
+    # The engine's own lists and structs hold geometries as binary
+    wkb = shapely.Point(0, 1).wkb
+    assert con.sql("SELECT make_array(ST_Point(0, 1)) AS v").item() == [wkb]
+    assert con.sql("SELECT named_struct('g', ST_Point(0, 1)) AS v").item() == {"g": wkb}
+
+
+@pytest.mark.parametrize(
+    "query, message",
+    [
+        ("SELECT 1 AS a, 2 AS b", "exactly one column, got 2"),
+        ("SELECT * FROM (VALUES (1), (2), (3)) AS t(x)", "exactly one row, got more"),
+        ("SELECT * FROM (VALUES (1)) AS t(x) WHERE x > 1", "exactly one row, got none"),
+    ],
+)
+def test_item_needs_one_value(con, query, message):
+    with pytest.raises(ValueError, match=message):
+        con.sql(query).item()
 
 
 def test_params(con):
@@ -441,6 +546,38 @@ def test_dataframe_to_pandas(con):
     pd.testing.assert_frame_equal(
         df_without_geo.to_pandas(), pd.DataFrame({"one": [1]})
     )
+
+
+def test_dataframe_to_parquet_file_url(con, tmp_path):
+    # A URL is passed through as given (a Path would collapse its `//`).
+    target = tmp_path / "with space.parquet"
+    con.sql("SELECT 1 AS a").to_parquet(target.as_uri())
+    assert target.is_file()
+    assert pd.read_parquet(target)["a"].tolist() == [1]
+
+
+def test_dataframe_to_parquet_object_store_options(con):
+    # Options for a remote path's object store go to the store, not the Parquet
+    # writer: an invalid one is rejected by the store's configuration, without
+    # any network access.
+    with pytest.raises(
+        sedonadb._lib.SedonaError,
+        match='Config value "skip_sig" not found on AwsOptions',
+    ):
+        con.sql("SELECT 1 AS a").to_parquet(
+            "s3://bucket/out.parquet", options={"aws.skip_sig": "true"}
+        )
+
+
+def test_dataframe_to_parquet_remote_url_reaches_the_store(con):
+    # A bucket that does not exist: the write gets as far as S3, rather than
+    # finding no object store for the URL.
+    with pytest.raises(sedonadb._lib.SedonaError) as err:
+        con.sql("SELECT 1 AS a").to_parquet(
+            "s3://sedona-nonexistent-write-test-bucket/out.parquet",
+            options={"aws.skip_signature": True, "aws.region": "us-west-2"},
+        )
+    assert "No suitable object store" not in str(err.value)
 
 
 def test_dataframe_to_parquet(con):

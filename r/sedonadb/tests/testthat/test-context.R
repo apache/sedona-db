@@ -64,15 +64,22 @@ test_that("unrecognized options result in a warning", {
 
 test_that("sd_read_parquet() works", {
   path <- system.file("files/natural-earth_cities_geo.parquet", package = "sedonadb")
+  path_copy <- file.path(withr::local_tempdir(), "cities-copy.parquet")
+  expect_true(file.copy(path, path_copy))
   expect_identical(sd_count(sd_read_parquet(path)), 243)
 
-  expect_identical(sd_count(sd_read_parquet(c(path, path))), 243 * 2)
+  expect_identical(sd_count(sd_read_parquet(c(path, path_copy))), 243 * 2)
 })
 
 test_that("sd_read() resolves registered formats and options", {
   parquet <- system.file("files/natural-earth_cities_geo.parquet", package = "sedonadb")
+  parquet_copy <- file.path(withr::local_tempdir(), "cities-copy.parquet")
+  expect_true(file.copy(parquet, parquet_copy))
   expect_identical(sd_count(sd_read(parquet)), 243)
-  expect_identical(sd_count(sd_read(c(parquet, parquet), format = "parquet")), 486)
+  expect_identical(
+    sd_count(sd_read(c(parquet, parquet_copy), format = "parquet")),
+    486
+  )
 
   csv <- tempfile(fileext = ".csv")
   writeLines(c("x;y", "1;a", "2;b"), csv)
@@ -114,6 +121,45 @@ test_that("sd_read() resolves registered formats and options", {
   ) |>
     sd_collect()
   expect_false("group" %in% names(unpartitioned_out))
+})
+
+test_that("sd_read() reads GeoTIFF metadata and native tiles", {
+  path <- testthat::test_path(
+    "../../../../submodules/sedona-testing/data/raster/landsat8.tif"
+  )
+  skip_if_not(file.exists(path), "sedona-testing raster fixtures are unavailable")
+
+  tryCatch(
+    {
+      raster <- sd_read(path)
+      expect_identical(colnames(raster), "raster")
+      expect_identical(sd_count(raster), 1)
+
+      tiled <- sd_read(path, format = "tif", options = list(tile = TRUE))
+      expect_identical(colnames(tiled), "raster")
+      expect_identical(sd_count(tiled), 4)
+    },
+    error = function(cnd) {
+      format_unregistered <- grepl(
+        "No format registered for extension 'tif'",
+        conditionMessage(cnd),
+        fixed = TRUE
+      )
+      if (format_unregistered) {
+        skip("sedonadb was built without GDAL support")
+      }
+
+      gdal_unavailable <- grepl(
+        "GDAL is not configured|Failed to load GDAL library",
+        conditionMessage(cnd)
+      )
+      if (gdal_unavailable) {
+        skip("GDAL is not available in this test environment")
+      }
+
+      stop(cnd)
+    }
+  )
 })
 
 test_that("sd_read_parquet() forwards reader options", {
@@ -201,6 +247,18 @@ test_that("configure_proj() errors for invalid inputs", {
   )
 })
 
+test_that("configure_gdal() errors for invalid inputs", {
+  expect_error(
+    sd_configure_gdal("not a preset"),
+    "Unknown preset"
+  )
+
+  expect_error(
+    sd_configure_gdal(shared_library = "file that does not exist"),
+    "Failed to load GDAL"
+  )
+})
+
 test_that(".fns can have its contents listed", {
   expect_contains(names(.fns), "st_intersects")
   expect_contains(.DollarNames(.fns, "st_int"), "st_intersects")
@@ -214,6 +272,6 @@ test_that("sd_sql() applies params to query", {
 
   expect_identical(
     df |> sd_collect(),
-    data.frame(geom = "POINT(2 3)")
+    data.frame(geom = "POINT (2 3)")
   )
 })
