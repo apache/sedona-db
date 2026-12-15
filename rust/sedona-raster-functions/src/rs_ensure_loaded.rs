@@ -388,6 +388,8 @@ enum BandBytes {
 /// `await` (keeping the future straightforwardly `Send`) and borrowed by
 /// the [`RasterLoadRequest`] slice for the duration of the loader call.
 struct LoadRequestPlan {
+    /// The band's cache key, kept for storing the result.
+    key: ChunkKey,
     uri: String,
     dim_names: Vec<String>,
     source_shape: Vec<i64>,
@@ -434,8 +436,8 @@ fn source_order_dim_names(visible: &[&str], view: &ViewEntries) -> Vec<String> {
 /// Three passes:
 ///
 /// 1. **Plan.** Walk every raster/band. An OutDb band is first looked up
-///    in `cache` by `(outdb_uri, data_type)`; a hit needs no loader. A
-///    miss is assigned to a loader group — one group per distinct
+///    in `cache` by a digest of `(outdb_uri, outdb_format, data_type)`; a
+///    hit needs no loader. A miss is assigned to a loader group — one group per distinct
 ///    `outdb_format` (a batch can mix `None` → GDAL, `"zarr"`, and
 ///    extension loaders), each format resolved through `lookup` once per
 ///    call — unless an identical request (same key, source shape and
@@ -524,10 +526,7 @@ where
             // `outdb_format` may be unset (None) — e.g. RS_FromPath emits
             // null and relies on the catch-all GDAL loader. The registry
             // resolves None against each loader's `supports_format`.
-            let key = ChunkKey {
-                uri: uri.to_string(),
-                data_type: band.data_type(),
-            };
+            let key = ChunkKey::new(uri, band.outdb_format(), band.data_type());
             let dim_names = source_order_dim_names(&band.dim_names(), band.view());
             if let Some(chunk) = cache.get(&key) {
                 // A stale entry whose layout no longer matches the band's
@@ -570,6 +569,7 @@ where
             planned.entry(key).or_insert((group, pos));
             bands.push(BandBytes::OutDb { group, pos });
             requests.push(LoadRequestPlan {
+                key,
                 uri: uri.to_string(),
                 dim_names,
                 // Raw source extent plus the band's view: a loader may honour
@@ -789,7 +789,7 @@ fn expected_bytes(shape: &[i64], data_type: BandDataType) -> Option<usize> {
 /// result whose layout differs from its request (a loader that resolved
 /// the view) is not the full source and is left alone; so is one whose
 /// byte count is wrong, which pass 3 then reports. All of a load's
-/// results go in as one batch so the cache scans its idle bytes once.
+/// results go in as one batch, so the cache takes its lock once per load.
 fn cache_results(
     cache: &dyn RasterChunkCache,
     requests: &[LoadRequestPlan],
@@ -806,10 +806,7 @@ fn cache_results(
         let bytes = std::mem::replace(&mut result.bytes, Buffer::from_vec(Vec::<u8>::new()));
         positions.push(pos);
         entries.push((
-            ChunkKey {
-                uri: plan.uri.clone(),
-                data_type: plan.data_type,
-            },
+            plan.key,
             CachedChunk {
                 bytes,
                 source_shape: result.source_shape.clone(),
@@ -826,7 +823,7 @@ fn cache_results(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sedona_raster::chunk_cache::{ChunkCacheStats, InMemoryChunkCache};
+    use sedona_raster::chunk_cache::{ChunkCacheStats, ENTRY_OVERHEAD, InMemoryChunkCache};
     use sedona_raster::view_entries::ViewEntry;
     use std::sync::Mutex;
 
@@ -2025,10 +2022,11 @@ mod tests {
         let stats = cache.stats();
         assert_eq!((stats.inserts, stats.hits, stats.misses), (1, 1, 1));
         // Both outputs still hold the block, so it is shared, not idle.
-        assert_eq!((stats.shared_bytes, stats.idle_bytes), (32, 0));
+        let weight = 32 + ENTRY_OVERHEAD;
+        assert_eq!((stats.shared_bytes, stats.idle_bytes), (weight, 0));
         drop(first);
         drop(second);
-        assert_eq!(cache.stats().idle_bytes, 32);
+        assert_eq!(cache.stats().idle_bytes, weight);
     }
 
     #[tokio::test]
