@@ -357,32 +357,48 @@ impl RasterLoaderConfig {
         self.io_budget.0.clone()
     }
 
-    /// Insert this config into a session's `extensions` and attach it to
-    /// the session's [`SedonaOptions`] runtime as its [`RasterResources`],
-    /// so `SET sedona.raster.io_concurrency` and
-    /// `SET sedona.raster.cache_max_bytes` resize the budget and cache.
-    /// Insert [`SedonaOptions`] first. A config inserted any other way keeps
-    /// the sizes it was built with.
+    /// Insert this config into a session's `extensions` and attach its budget
+    /// and cache to the session's [`SedonaOptions`] runtime as its
+    /// [`RasterResources`]. Both are sized from the session's current
+    /// `sedona.raster.io_concurrency` and `sedona.raster.cache_max_bytes`
+    /// here, and `SET` resizes them from then on. Insert [`SedonaOptions`]
+    /// first. A config inserted any other way keeps the sizes it was built
+    /// with.
     pub fn install(self, extensions: &mut Extensions) {
         if let Some(options) = extensions.get_mut::<SedonaOptions>() {
-            options.runtime = options
-                .runtime
-                .with_raster_resources(Arc::new(self.clone()));
+            let resources = SessionRasterResources {
+                cache: self.cache(),
+                io_budget: self.io_budget(),
+            };
+            resources.set_io_concurrency(options.raster.io_concurrency);
+            resources.set_cache_max_bytes(options.raster.cache_max_bytes);
+            options.runtime = options.runtime.with_raster_resources(Arc::new(resources));
         }
         extensions.insert(self);
     }
 }
 
-/// `SET sedona.raster.io_concurrency` and `SET sedona.raster.cache_max_bytes`
-/// resize the session's budget and cache through this impl, which the
-/// session attaches to its `SedonaRuntime`.
-impl RasterResources for RasterLoaderConfig {
+/// The budget and cache that `SET sedona.raster.io_concurrency` and
+/// `SET sedona.raster.cache_max_bytes` resize, attached to the session's
+/// `SedonaRuntime` by [`RasterLoaderConfig::install`].
+///
+/// It holds the two handles and never the loader registry: a loader that
+/// keeps a `SedonaRuntime` would otherwise reach itself through the
+/// runtime, and the cycle would keep it and its cache alive after the
+/// session is dropped.
+#[derive(Debug)]
+struct SessionRasterResources {
+    cache: Arc<dyn RasterChunkCache>,
+    io_budget: RasterIoBudget,
+}
+
+impl RasterResources for SessionRasterResources {
     fn set_io_concurrency(&self, limit: usize) {
-        self.io_budget().set_limit(limit);
+        self.io_budget.set_limit(limit);
     }
 
     fn set_cache_max_bytes(&self, max_bytes: usize) {
-        self.cache().set_max_bytes(max_bytes);
+        self.cache.set_max_bytes(max_bytes);
     }
 }
 
@@ -785,5 +801,79 @@ mod tests {
                 .any(|e| e.key == "sedona.raster_loader.io_budget"
                     && e.value.as_deref() == Some("RasterIoBudget { limit: 1, in_use: 0 }"))
         );
+    }
+
+    #[test]
+    fn install_applies_the_limits_set_before_it() {
+        let budget = RasterIoBudget::default();
+        let cache: Arc<dyn RasterChunkCache> = Arc::new(InMemoryChunkCache::new(1024));
+        cache.insert(
+            crate::chunk_cache::ChunkKey::new("mock://a", None, BandDataType::UInt8),
+            crate::chunk_cache::CachedChunk {
+                bytes: Buffer::from_vec(vec![0u8; 32]),
+                source_shape: vec![32],
+                dim_names: vec!["x".to_string()],
+            },
+        );
+        assert_eq!(cache.stats().entries, 1);
+
+        let mut config = ConfigOptions::new();
+        config.extensions.insert(SedonaOptions::default());
+        config.set("sedona.raster.io_concurrency", "2").unwrap();
+        config.set("sedona.raster.cache_max_bytes", "0").unwrap();
+        RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
+            .with_cache(Arc::clone(&cache))
+            .with_io_budget(budget.clone())
+            .install(&mut config.extensions);
+
+        assert_eq!(budget.limit(), 2);
+        assert_eq!(cache.max_bytes(), 0);
+        assert_eq!(cache.stats().entries, 0);
+    }
+
+    #[test]
+    fn a_loader_holding_the_runtime_does_not_outlive_the_session() {
+        /// A loader that keeps the session's runtime, as one doing CRS
+        /// lookups would.
+        #[derive(Debug)]
+        struct RuntimeLoader(#[allow(dead_code)] sedona_common::option::SedonaRuntime);
+
+        #[async_trait::async_trait]
+        impl AsyncRasterLoader for RuntimeLoader {
+            fn name(&self) -> &str {
+                "runtime"
+            }
+
+            fn supports_format(&self, _format: Option<&str>) -> bool {
+                false
+            }
+
+            async fn load(
+                &self,
+                _req: &[&RasterLoadRequest],
+            ) -> Result<Vec<RasterLoadResult>, ArrowError> {
+                unreachable!()
+            }
+        }
+
+        let registry = Arc::new(RwLock::new(RasterLoaderRegistry::new()));
+        let mut config = ConfigOptions::new();
+        config.extensions.insert(SedonaOptions::default());
+        RasterLoaderConfig::from_handle(Arc::clone(&registry))
+            .with_cache(Arc::new(InMemoryChunkCache::new(1024)))
+            .install(&mut config.extensions);
+        let runtime = config
+            .extensions
+            .get::<SedonaOptions>()
+            .unwrap()
+            .runtime
+            .clone();
+        let loader = Arc::new(RuntimeLoader(runtime));
+        let weak = Arc::downgrade(&loader);
+        registry.write().unwrap().register(loader);
+
+        drop(registry);
+        drop(config);
+        assert!(weak.upgrade().is_none());
     }
 }

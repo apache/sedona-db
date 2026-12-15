@@ -429,20 +429,15 @@ impl SedonaContext {
         //
         // The same extension carries the session's I/O budget, which the GDAL
         // loader registered below also draws on, so `RS_FromPath`'s header
-        // opens and the loader's pixel reads are capped together. Its limit
-        // starts at `sedona.raster.io_concurrency`.
+        // opens and the loader's pixel reads are capped together.
         //
-        // The runtime holds the extension too, as the session's
-        // `RasterResources`: `SET sedona.raster.io_concurrency` and
-        // `SET sedona.raster.cache_max_bytes` resize the budget and the cache
-        // through it as they happen. Each query reads its options from the
-        // snapshot taken when it was planned, and none of them resizes
-        // anything, so a query planned before a `SET` cannot undo it.
-        let options = extensions
-            .get::<SedonaOptions>()
-            .expect("SedonaOptions was installed above");
-        out.raster_io_budget
-            .set_limit(options.raster.io_concurrency);
+        // `install` sizes the budget and the cache from
+        // `sedona.raster.io_concurrency` and `sedona.raster.cache_max_bytes`
+        // and hands both to the runtime as the session's `RasterResources`:
+        // `SET` resizes them through it as it happens. Each query reads its
+        // options from the snapshot taken when it was planned, and none of
+        // them resizes anything, so a query planned before a `SET` cannot
+        // undo it.
         RasterLoaderConfig::from_handle(Arc::clone(&out.raster_loader_registry))
             .with_cache(Arc::clone(&out.raster_chunk_cache))
             .with_io_budget(out.raster_io_budget.clone())
