@@ -17,7 +17,7 @@
 
 //! Import and export the single async catalog interface through the Sedona C ABI.
 use crate::{
-    execution_plan::{ExportedExecutionPlan, ImportedSedonaCExec},
+    execution_plan::{use_async_execution, ExportedExecutionPlan, ImportedSedonaCExec},
     extension::{
         SedonaCCatalogProviderList, SedonaCError, SedonaCExecutionPlan, SedonaCTableProvider,
     },
@@ -445,7 +445,9 @@ impl SedonaCatalogList for ImportedCatalogProviderList {
             options,
         })?;
         let mut input = input.map(|plan| {
-            ExportedExecutionPlan::new(plan, session.task_ctx(), self.runtime.clone()).into()
+            ExportedExecutionPlan::new(plan, session.task_ctx(), self.runtime.clone())
+                .with_async_execution(use_async_execution(session.config_options()))
+                .into()
         });
         self.call(move |raw| {
             let mut out = SedonaCExecutionPlan::default();
@@ -793,6 +795,66 @@ mod tests {
             .iter()
             .any(|call| call.contains("CreateOrIgnore") && call.contains("temporary: true")));
         assert!(calls.last().unwrap().contains("cascade: true, purge: true"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ctas_honors_sync_session_for_input_and_writer() -> Result<()> {
+        use crate::extension::SedonaCExecutionPlanArgs;
+        use datafusion::prelude::SessionConfig;
+        use sedona_common::SedonaOptions;
+
+        unsafe extern "C" fn unexpected_async(
+            _: *const SedonaCExecutionPlan,
+            _: *mut SedonaCExecutionPlanArgs,
+            _: *mut std::ffi::c_void,
+            err: *mut SedonaCError,
+        ) -> c_int {
+            set_ffi_error!(err, "unexpected execute_async during synchronous CTAS");
+            libc::EINVAL
+        }
+
+        unsafe extern "C" fn check_create(
+            raw: *const SedonaCCatalogProviderList,
+            args: *const c_char,
+            input: *mut SedonaCExecutionPlan,
+            out: *mut SedonaCExecutionPlan,
+            err: *mut SedonaCError,
+        ) -> c_int {
+            // The foreign writer prefers async whenever the input offers it.
+            if !input.is_null() && (*input).execute_async.is_some() {
+                (*input).execute_async = Some(unexpected_async);
+            }
+            let code = create_object(raw, args, input, out, err);
+            if code == ERRNO_OK {
+                (*out).execute_async = Some(unexpected_async);
+            }
+            code
+        }
+
+        let mut catalog = raw(Arc::new(TestCatalog::default()));
+        catalog.create_object = Some(check_create);
+        let imported = ImportedCatalogProviderList::try_new(catalog, runtime())?;
+        let config = SessionConfig::new().with_option_extension(SedonaOptions::default());
+        let host = SessionContext::new_with_config(config);
+        host.sql("SET sedona.ffi.use_async TO false")
+            .await?
+            .collect()
+            .await?;
+        let input = Arc::new(PlaceholderRowExec::new(Arc::new(Schema::empty())));
+        let writer = imported
+            .create_object(
+                &host.state(),
+                &["table"],
+                &CreateObjectOptions::default(),
+                Some(input),
+            )
+            .await?;
+        let batches = datafusion_physical_plan::collect(writer, host.task_ctx()).await?;
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            1
+        );
         Ok(())
     }
 

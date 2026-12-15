@@ -151,9 +151,9 @@ config_namespace! {
 config_namespace! {
     /// Configuration options for Sedona's FFI interfaces.
     pub struct FfiOptions {
-        /// Use the experimental Arrow async-device stream interface when
-        /// importing a table provider or execution plan across FFI.
-        pub use_async: bool, default = false
+        /// Use the Arrow async-device stream interface when importing a table
+        /// provider or execution plan across FFI.
+        pub use_async: bool, default = true
     }
 }
 
@@ -829,6 +829,9 @@ mod tests {
     #[test]
     fn test_ffi_use_async_option() {
         let mut options = SedonaOptions::default();
+        assert!(options.ffi.use_async);
+
+        <SedonaOptions as ConfigField>::set(&mut options, "ffi.use_async", "false").unwrap();
         assert!(!options.ffi.use_async);
 
         <SedonaOptions as ConfigField>::set(&mut options, "ffi.use_async", "true").unwrap();
