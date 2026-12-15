@@ -667,4 +667,111 @@ mod test {
         test_predicate::<Touches>("LINESTRING (0 0, 100000000 99999999)", longer, true);
         test_predicate::<Touches>("LINESTRING (100000000 99999999, 0 0)", longer, true);
     }
+
+    // WKB builders for multi geometries with empty members, which WKT can't
+    // express for every type (e.g. an empty point inside a MULTIPOINT)
+    fn wkb_header(type_id: u32) -> Vec<u8> {
+        let mut out = vec![1u8];
+        out.extend(type_id.to_le_bytes());
+        out
+    }
+
+    fn wkb_point(x: f64, y: f64) -> Vec<u8> {
+        let mut out = wkb_header(1);
+        out.extend(x.to_le_bytes());
+        out.extend(y.to_le_bytes());
+        out
+    }
+
+    fn wkb_line(type_id: u32, coords: &[(f64, f64)]) -> Vec<u8> {
+        let mut out = wkb_header(type_id);
+        out.extend((coords.len() as u32).to_le_bytes());
+        for (x, y) in coords {
+            out.extend(x.to_le_bytes());
+            out.extend(y.to_le_bytes());
+        }
+        out
+    }
+
+    fn wkb_polygon(ring: &[(f64, f64)]) -> Vec<u8> {
+        let mut out = wkb_header(3);
+        if ring.is_empty() {
+            out.extend(0u32.to_le_bytes());
+            return out;
+        }
+        out.extend(1u32.to_le_bytes());
+        out.extend(wkb_line(2, ring)[5..].iter());
+        out
+    }
+
+    fn wkb_collection(type_id: u32, children: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = wkb_header(type_id);
+        out.extend((children.len() as u32).to_le_bytes());
+        for child in children {
+            out.extend(child);
+        }
+        out
+    }
+
+    fn test_predicate_wkb<Op: BinaryPredicate>(lhs: &[u8], rhs: &[u8], expected: bool) {
+        let lhs_geom = Geom::parse_wkb(lhs, Default::default()).unwrap();
+        let rhs_geom = Geom::parse_wkb(rhs, Default::default()).unwrap();
+        assert_eq!(
+            Op::evaluate(&lhs_geom, &rhs_geom).unwrap(),
+            expected,
+            "{lhs_geom} {:?} {rhs_geom}",
+            Op::default()
+        );
+    }
+
+    #[test]
+    fn empty_collection_members() {
+        let square = [
+            (-1.0, -1.0),
+            (2.0, -1.0),
+            (2.0, 2.0),
+            (-1.0, 2.0),
+            (-1.0, -1.0),
+        ];
+        let polygon = wkb_polygon(&square);
+        let segment = [(0.0, 0.0), (1.0, 0.0)];
+        let line = wkb_line(2, &segment);
+        let empty_point = wkb_point(f64::NAN, f64::NAN);
+        let empty_line = wkb_line(2, &[]);
+        let empty_polygon = wkb_polygon(&[]);
+
+        // An empty LineString or Polygon member used to crash the containment predicates
+        let lines = wkb_collection(5, &[line.clone(), empty_line.clone()]);
+        test_predicate_wkb::<Contains>(&polygon, &lines, true);
+        test_predicate_wkb::<Covers>(&polygon, &lines, true);
+        test_predicate_wkb::<Within>(&lines, &polygon, true);
+        test_predicate_wkb::<CoveredBy>(&lines, &polygon, true);
+        test_predicate_wkb::<Equals>(&line, &lines, true);
+
+        let triangle = wkb_polygon(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)]);
+        let polygons = wkb_collection(6, &[triangle, empty_polygon.clone()]);
+        test_predicate_wkb::<Contains>(&polygon, &polygons, true);
+        test_predicate_wkb::<Within>(&polygons, &polygon, true);
+
+        let only_empty = wkb_collection(5, std::slice::from_ref(&empty_line));
+        test_predicate_wkb::<Contains>(&polygon, &only_empty, false);
+        test_predicate_wkb::<Intersects>(&polygon, &only_empty, false);
+
+        // An empty point member used to be read as POINT (0 0)
+        let points = wkb_collection(4, &[wkb_point(0.5, 0.5), empty_point.clone()]);
+        test_predicate_wkb::<Intersects>(&line, &points, false);
+        test_predicate_wkb::<Disjoint>(&line, &points, true);
+        test_predicate_wkb::<Touches>(&line, &points, false);
+        test_predicate_wkb::<Contains>(&wkb_point(0.5, 0.5), &points, true);
+        let only_empty_points = wkb_collection(4, std::slice::from_ref(&empty_point));
+        test_predicate_wkb::<Intersects>(&line, &only_empty_points, false);
+        test_predicate_wkb::<Contains>(&polygon, &only_empty_points, false);
+
+        // An empty member of a GeometryCollection
+        let collection = wkb_collection(7, &[wkb_point(0.5, 0.5), empty_line]);
+        test_predicate_wkb::<Contains>(&wkb_point(0.5, 0.5), &collection, true);
+        test_predicate_wkb::<Equals>(&wkb_point(0.5, 0.5), &collection, true);
+        let collection = wkb_collection(7, &[line.clone(), empty_polygon]);
+        test_predicate_wkb::<Contains>(&line, &collection, true);
+    }
 }
