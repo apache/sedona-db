@@ -227,7 +227,7 @@ impl RasterSourceKeyExpr {
 }
 
 /// Hash of what a band reads: its chunk's location and, from its codecs, a
-/// `chunk` configuration naming a chunk inside the object (unparseable
+/// `chunk` configuration naming a chunk inside the object (unparsable
 /// codecs are left for the loader to reject; they key on the location).
 fn source_hash(chunk: BandChunk, codecs: Option<&str>) -> u64 {
     let mut hasher = DefaultHasher::new();
