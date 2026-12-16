@@ -774,4 +774,162 @@ mod test {
         let collection = wkb_collection(7, &[line.clone(), empty_polygon]);
         test_predicate_wkb::<Contains>(&line, &collection, true);
     }
+
+    #[test]
+    fn robust_orientation_underflow_and_overflow() {
+        // Underflow in determinant products: different slopes meeting only at (0, 0)
+        let l1 = wkb_line(2, &[(0.0, 0.0), (2e-200, 2e-200)]);
+        let l2 = wkb_line(2, &[(0.0, 0.0), (1e-200, 5e-201)]);
+        test_predicate_wkb::<Touches>(&l1, &l2, true);
+        test_predicate_wkb::<Touches>(&l2, &l1, true);
+        test_predicate_wkb::<Covers>(&l1, &l2, false);
+        test_predicate_wkb::<Covers>(&l2, &l1, false);
+        test_predicate_wkb::<Intersects>(&l1, &l2, true);
+
+        // Subnormal coordinates (2^-1074 scale)
+        let eps = f64::from_bits(1); // 2^-1074
+        let sub_a = wkb_line(2, &[(0.0, 0.0), (2.0 * eps, eps)]);
+        let sub_b = wkb_line(2, &[(0.0, 0.0), (eps, 2.0 * eps)]);
+        test_predicate_wkb::<Touches>(&sub_a, &sub_b, true);
+        test_predicate_wkb::<Covers>(&sub_a, &sub_b, false);
+
+        let sub_long = wkb_line(2, &[(eps, eps), (3.0 * eps, 3.0 * eps)]);
+        let sub_short = wkb_line(2, &[(eps, eps), (2.0 * eps, 2.0 * eps)]);
+        test_predicate_wkb::<Touches>(&sub_long, &sub_short, false);
+        test_predicate_wkb::<Covers>(&sub_long, &sub_short, true);
+        test_predicate_wkb::<Covers>(&sub_short, &sub_long, false);
+
+        // Overflow in absolute-coordinate products while differences stay finite:
+        // u = 2^520, h = 2^468; (u, u), (u+h, u+h), (u+2h, u+2h) are exactly collinear
+        let u = 2.0_f64.powi(520);
+        let h = 2.0_f64.powi(468);
+        let big_long = wkb_line(2, &[(u, u), (u + 2.0 * h, u + 2.0 * h)]);
+        let big_short = wkb_line(2, &[(u, u), (u + h, u + h)]);
+        test_predicate_wkb::<Touches>(&big_long, &big_short, false);
+        test_predicate_wkb::<Touches>(&big_short, &big_long, false);
+        test_predicate_wkb::<Covers>(&big_long, &big_short, true);
+        test_predicate_wkb::<Covers>(&big_short, &big_long, false);
+
+        // Large-magnitude overflow in determinant products (~1e200, ~1e300, f64::MAX)
+        let huge_a = wkb_line(2, &[(0.0, 0.0), (1e200, 1e200)]);
+        let huge_b = wkb_line(2, &[(0.0, 0.0), (2e200, 1e200)]);
+        test_predicate_wkb::<Touches>(&huge_a, &huge_b, true);
+        test_predicate_wkb::<Covers>(&huge_a, &huge_b, false);
+
+        let max_line = wkb_line(2, &[(-f64::MAX, -f64::MAX), (f64::MAX, f64::MAX)]);
+        let half_line = wkb_line(2, &[(0.0, 0.0), (f64::MAX, f64::MAX)]);
+        test_predicate_wkb::<Touches>(&max_line, &half_line, false);
+        test_predicate_wkb::<Covers>(&max_line, &half_line, true);
+
+        // Extreme mixed scale (1e300 combined with 1e-300 and a 1-ULP perturbation)
+        let mix_a = wkb_line(2, &[(0.0, 0.0), (1e300, 1e300)]);
+        let mix_col = wkb_line(2, &[(0.0, 0.0), (1e-300, 1e-300)]);
+        let mix_off = wkb_line(2, &[(0.0, 0.0), (1e-300, (1e-300_f64).next_up())]);
+        test_predicate_wkb::<Touches>(&mix_a, &mix_col, false);
+        test_predicate_wkb::<Covers>(&mix_a, &mix_col, true);
+        test_predicate_wkb::<Touches>(&mix_a, &mix_off, true);
+        test_predicate_wkb::<Covers>(&mix_a, &mix_off, false);
+    }
+
+    #[test]
+    fn robust_orientation_unified_predicates() {
+        // Exact collinearity with integer multiples (previously failed in collinear())
+        let seg_line = "LINESTRING (0 0, 888238788 695405216)";
+        let mid_pt = "POINT (623512599 488150168)";
+        test_predicate::<Covers>(seg_line, mid_pt, true);
+        test_predicate::<Intersects>(seg_line, mid_pt, true);
+
+        // Nearly collinear point strictly off the segment (det = -1 / +1)
+        let diag = "LINESTRING (0 0, 200000001 199999999)";
+        let off_right = "POINT (100000000 99999999)";
+        let off_left = "POINT (100000001 100000000)";
+        test_predicate::<Covers>(diag, off_right, false);
+        test_predicate::<Intersects>(diag, off_right, false);
+        test_predicate::<Covers>(diag, off_left, false);
+        test_predicate::<Intersects>(diag, off_left, false);
+
+        // Raycast / point-in-polygon near a diagonal edge:
+        // off_right is strictly outside the triangle, off_left is strictly inside
+        let tri = "POLYGON ((0 0, 200000001 199999999, 0 200000000, 0 0))";
+        test_predicate::<Contains>(tri, off_right, false);
+        test_predicate::<Covers>(tri, off_right, false);
+        test_predicate::<Intersects>(tri, off_right, false);
+        test_predicate::<Contains>(tri, off_left, true);
+        test_predicate::<Covers>(tri, off_left, true);
+        test_predicate::<Intersects>(tri, off_left, true);
+
+        // Clockwise polygon starting with collinear vertices stays valid/convex
+        let cw_collinear = "POLYGON ((0 0, 0 1, 0 2, 2 2, 2 0, 0 0))";
+        test_predicate::<Contains>(cw_collinear, "POINT (1 1)", true);
+        test_predicate::<Contains>(cw_collinear, "POINT (-1 1)", false);
+        test_predicate::<Covers>(cw_collinear, "POINT (0 1.5)", true);
+
+        // Segment intersection at underflow (1e-200) and overflow (1e200) scales
+        for scale in [1e-200_f64, 1e200_f64] {
+            let s1 = wkb_line(2, &[(0.0, 0.0), (scale, scale)]);
+            let s2 = wkb_line(2, &[(0.0, scale), (scale, 0.0)]);
+            test_predicate_wkb::<Intersects>(&s1, &s2, true);
+            test_predicate_wkb::<Touches>(&s1, &s2, false);
+
+            // T-junction touching at midpoint
+            let stem = wkb_line(2, &[(0.5 * scale, 0.5 * scale), (scale, 0.0)]);
+            test_predicate_wkb::<Intersects>(&s1, &stem, true);
+            test_predicate_wkb::<Touches>(&s1, &stem, true);
+        }
+
+        // Direct segment C API checks for antisymmetry and 1-ULP sensitivity
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        struct TgPoint {
+            x: f64,
+            y: f64,
+        }
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        struct TgSegment {
+            a: TgPoint,
+            b: TgPoint,
+        }
+        unsafe extern "C" {
+            fn tg_segment_covers_point(seg: TgSegment, p: TgPoint) -> bool;
+            fn tg_segment_intersects_segment(a: TgSegment, b: TgSegment) -> bool;
+        }
+
+        // Exact collinear vs 1-ULP perturbation across scales
+        for exp in [-1050, -500, 0, 50, 520, 900] {
+            let s = 2.0_f64.powi(exp);
+            let a = TgPoint { x: 0.0, y: 0.0 };
+            let b = TgPoint {
+                x: 2.0 * s,
+                y: 2.0 * s,
+            };
+            let mid = TgPoint { x: s, y: s };
+            let mid_up = TgPoint {
+                x: s,
+                y: s.next_up(),
+            };
+            let mid_down = TgPoint {
+                x: s,
+                y: s.next_down(),
+            };
+            let seg_ab = TgSegment { a, b };
+            let seg_ba = TgSegment { a: b, b: a };
+            unsafe {
+                assert!(tg_segment_covers_point(seg_ab, mid));
+                assert!(tg_segment_covers_point(seg_ba, mid));
+                assert!(!tg_segment_covers_point(seg_ab, mid_up));
+                assert!(!tg_segment_covers_point(seg_ba, mid_up));
+                assert!(!tg_segment_covers_point(seg_ab, mid_down));
+                assert!(!tg_segment_covers_point(seg_ba, mid_down));
+
+                let cross = TgSegment {
+                    a: TgPoint { x: 0.0, y: 2.0 * s },
+                    b: TgPoint { x: 2.0 * s, y: 0.0 },
+                };
+                assert!(tg_segment_intersects_segment(seg_ab, cross));
+                assert!(tg_segment_intersects_segment(cross, seg_ab));
+                assert!(tg_segment_intersects_segment(seg_ba, cross));
+            }
+        }
+    }
 }

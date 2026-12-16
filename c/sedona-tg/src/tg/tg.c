@@ -842,50 +842,167 @@ static bool feq(double x, double y) {
     return !((x < y) | (x > y));
 }
 
-static bool eq_zero(double x) {
-    return feq(x, 0);
+// Multiplies two unsigned 53-bit integers into an exact 106-bit (hi, lo) pair.
+static inline void mul_u53(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo)
+{
+    uint64_t a_lo = a & 0xffffffffULL;
+    uint64_t a_hi = a >> 32;
+    uint64_t b_lo = b & 0xffffffffULL;
+    uint64_t b_hi = b >> 32;
+    uint64_t ll = a_lo * b_lo;
+    uint64_t lh = a_lo * b_hi;
+    uint64_t hl = a_hi * b_lo;
+    uint64_t hh = a_hi * b_hi;
+    uint64_t mid = (ll >> 32) + (lh & 0xffffffffULL) + (hl & 0xffffffffULL);
+    *lo = (ll & 0xffffffffULL) | (mid << 32);
+    *hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32);
 }
 
-static bool collinear(
-    double x1, double y1, // point 1
-    double x2, double y2, // point 2
-    double x3, double y3  // point 3
-) {
-    bool x1x2 = feq(x1, x2);
-    bool x1x3 = feq(x1, x3);
-    bool x2x3 = feq(x2, x3);
-    bool y1y2 = feq(y1, y2);
-    bool y1y3 = feq(y1, y3);
-    bool y2y3 = feq(y2, y3);
-    if (x1x2) {
-        return x1x3;
+struct orient_term {
+    uint64_t lo;
+    uint64_t hi;
+    int bit;
+    bool neg;
+};
+
+static inline void orient_acc_add(uint64_t *acc, int w, int s,
+    uint64_t hi, uint64_t lo)
+{
+    uint64_t v0 = lo << s;
+    uint64_t v1 = (hi << s) | (s ? (lo >> (64 - s)) : 0);
+    uint64_t v2 = s ? (hi >> (64 - s)) : 0;
+
+    acc[w] += v0;
+    uint64_t c0 = acc[w] < v0;
+
+    uint64_t t1 = acc[w + 1] + v1;
+    uint64_t c1 = t1 < v1;
+    t1 += c0;
+    c1 += t1 < c0;
+    acc[w + 1] = t1;
+
+    uint64_t t2 = acc[w + 2] + v2;
+    uint64_t c2 = t2 < v2;
+    t2 += c1;
+    c2 += t2 < c1;
+    acc[w + 2] = t2;
+
+    for (int k = w + 3; c2; k++) {
+        acc[k] += c2;
+        c2 = acc[k] < c2;
     }
-    if (y1y2) {
-        return y1y3;
+}
+
+// Exact integer fallback for orient(). Expands det(a, b, c) into 6 products of
+// IEEE-754 doubles, decomposes each factor into exact (sign, 53-bit integer,
+// base-2 exponent), and accumulates the 106-bit products into positive and
+// negative fixed-point limb arrays. Handles the full finite binary64 exponent
+// range (subnormals through DBL_MAX) without overflow, underflow, or rounding.
+static int orient_exact_fallback(struct tg_point a, struct tg_point b,
+    struct tg_point c)
+{
+    if (!isfinite(a.x) || !isfinite(a.y) ||
+        !isfinite(b.x) || !isfinite(b.y) ||
+        !isfinite(c.x) || !isfinite(c.y))
+    {
+        return 0;
     }
-    if ((x1x2 & y1y2) | (x1x3 & y1y3) | (x2x3 & y2y3)) {
-        return true;
+    double pairs[6][2] = {
+        { b.x, c.y }, { -b.y, c.x },
+        { c.x, a.y }, { -c.y, a.x },
+        { a.x, b.y }, { -a.y, b.x },
+    };
+    struct orient_term terms[6];
+    int nterms = 0;
+    int min_w = 67;
+    int max_w = 0;
+    for (int i = 0; i < 6; i++) {
+        double x = pairs[i][0];
+        double y = pairs[i][1];
+        if (x == 0.0 || y == 0.0) {
+            continue;
+        }
+        bool neg = (x < 0.0) != (y < 0.0);
+        int ex, ey;
+        double fx = frexp(fabs(x), &ex);
+        double fy = frexp(fabs(y), &ey);
+        uint64_t mx = (uint64_t)ldexp(fx, 53);
+        uint64_t my = (uint64_t)ldexp(fy, 53);
+        // frexp returns ex in [-1073, 1024] for finite binary64 doubles, so
+        // (ex - 53) + (ey - 53) + 2252 = ex + ey + 2146 lies in [0, 4194].
+        int bit = ex + ey + 2146;
+        int w = bit / 64;
+        if (w < min_w) min_w = w;
+        if (w > max_w) max_w = w;
+        terms[nterms].neg = neg;
+        terms[nterms].bit = bit;
+        mul_u53(mx, my, &terms[nterms].hi, &terms[nterms].lo);
+        nterms++;
     }
-    double cx1 = x3 - x1;
-    double cy1 = y3 - y1;
-    double cx2 = x2 - x1;
-    double cy2 = y2 - y1;
-    double s1 = cx1 * cy2;
-    double s2 = cy1 * cx2;
-    // Check if precision was lost.
-    double s3 = (s1 / cy2) - cx1;
-    double s4 = (s2 / cx2) - cy1;
-    if (s3 < 0) {
-        s1 = nexttoward(s1, -INFINITY);
-    } else if (s3 > 0) {
-        s1 = nexttoward(s1, +INFINITY);
+    if (nterms == 0) {
+        return 0;
     }
-    if (s4 < 0) {
-        s2 = nexttoward(s2, -INFINITY);
-    } else if (s4 > 0) {
-        s2 = nexttoward(s2, +INFINITY);
+    int hi_w = max_w + 3;
+    if (hi_w > 67) {
+        hi_w = 67;
     }
-    return eq_zero(s1 - s2);
+    uint64_t pos[68];
+    uint64_t neg_acc[68];
+    size_t nbytes = (size_t)(hi_w - min_w + 1) * sizeof(uint64_t);
+    memset(&pos[min_w], 0, nbytes);
+    memset(&neg_acc[min_w], 0, nbytes);
+    for (int i = 0; i < nterms; i++) {
+        int w = terms[i].bit / 64;
+        int s = terms[i].bit % 64;
+        orient_acc_add(terms[i].neg ? neg_acc : pos, w, s,
+            terms[i].hi, terms[i].lo);
+    }
+    for (int i = hi_w; i >= min_w; i--) {
+        if (pos[i] != neg_acc[i]) {
+            return pos[i] > neg_acc[i] ? 1 : -1;
+        }
+    }
+    return 0;
+}
+
+// Returns the exact sign of the cross product (b-a) x (c-a): 1 when c is left
+// of the line through a and b (CCW), -1 when it is right (CW), and 0 when a,
+// b, and c are collinear (or any coordinate is non-finite).
+static int orient(struct tg_point a, struct tg_point b, struct tg_point c) {
+    double detleft = (a.x - c.x) * (b.y - c.y);
+    double detright = (a.y - c.y) * (b.x - c.x);
+    if (isfinite(detleft) && isfinite(detright)) {
+        if (detleft > 0.0) {
+            if (detright < 0.0 ||
+                (detright == 0.0 && (a.y == c.y || b.x == c.x)))
+            {
+                return 1;
+            }
+        } else if (detleft < 0.0) {
+            if (detright > 0.0 ||
+                (detright == 0.0 && (a.y == c.y || b.x == c.x)))
+            {
+                return -1;
+            }
+        } else if (a.x == c.x || b.y == c.y) {
+            if (detright > 0.0) {
+                return -1;
+            }
+            if (detright < 0.0) {
+                return 1;
+            }
+            if (a.y == c.y || b.x == c.x) {
+                return 0;
+            }
+        }
+        double det = detleft - detright;
+        double detsum = fabs(detleft) + fabs(detright);
+        double errbound = (3.0 + 16.0 * 0x1p-53) * 0x1p-53 * detsum;
+        if (detsum >= 0x1p-968 && isfinite(detsum) && fabs(det) > errbound) {
+            return det > 0.0 ? 1 : -1;
+        }
+    }
+    return orient_exact_fallback(a, b, c);
 }
 
 static double length(double x1, double y1, double x2, double y2) {
@@ -1195,59 +1312,7 @@ static bool point_on_segment(struct tg_point p, struct tg_segment s) {
     if (!tg_rect_covers_point(tg_segment_rect(s), p)) {
         return false;
     }
-    return collinear(s.a.x, s.a.y, s.b.x, s.b.y, p.x, p.y);
-}
-
-// Returns the exact sign of the cross product (b-a) x (c-a): 1 when c is left
-// of the line through a and b, -1 when it is right, and 0 when it is on it.
-// Shewchuk's error bound decides most cases in plain arithmetic. Otherwise the
-// cross product is expanded into products of the input coordinates, each
-// product is split exactly into two doubles with fma, and the parts are summed
-// with Shewchuk's grow-expansion, so nearly collinear points are not rounded
-// onto the line.
-static int orient_exact(struct tg_point a, struct tg_point b,
-    struct tg_point c)
-{
-    double detleft = (a.x - c.x) * (b.y - c.y);
-    double detright = (a.y - c.y) * (b.x - c.x);
-    double det = detleft - detright;
-    double detsum = fabs(detleft) + fabs(detright);
-    if ((detleft > 0) != (detright > 0) || detleft == 0 || detright == 0 ||
-        fabs(det) > (3.0 + 16.0 * 0x1p-53) * 0x1p-53 * detsum)
-    {
-        return (det > 0) - (det < 0);
-    }
-    double factors[6][2] = {
-        { b.x, c.y }, { -b.x, a.y }, { -a.x, c.y },
-        { -b.y, c.x }, { b.y, a.x }, { a.y, c.x },
-    };
-    double sum[12];
-    int n = 0;
-    for (int i = 0; i < 12; i++) {
-        double x = factors[i/2][0];
-        double y = factors[i/2][1];
-        double p = x * y;
-        double q = i%2 == 0 ? p : fma(x, y, -p);
-        for (int j = 0; j < n; j++) {
-            double s = q + sum[j];
-            double sv = s - q;
-            sum[j] = (q - (s - sv)) + (sum[j] - sv);
-            q = s;
-        }
-        sum[n++] = q;
-    }
-    for (int i = n-1; i >= 0; i--) {
-        if (sum[i] != 0) {
-            return sum[i] > 0 ? 1 : -1;
-        }
-    }
-    return 0;
-}
-
-// Like point_on_segment, but p must be exactly on the segment.
-static bool point_on_segment_exact(struct tg_point p, struct tg_segment s) {
-    return tg_rect_covers_point(tg_segment_rect(s), p) &&
-        orient_exact(s.a, s.b, p) == 0;
+    return orient(s.a, s.b, p) == 0;
 }
 
 static enum tg_raycast_result raycast(struct tg_segment seg,
@@ -1291,7 +1356,8 @@ static enum tg_raycast_result raycast(struct tg_segment seg,
             return TG_ON;
         }
     }
-    if (collinear(a.x, a.y, b.x, b.y, p.x, p.y)) {
+    int o = orient(a, b, p);
+    if (o == 0) {
         if (p.x < r.min.x) {
             if (r.min.y == r.max.y) {
                 return TG_OUT;
@@ -1301,8 +1367,10 @@ static enum tg_raycast_result raycast(struct tg_segment seg,
         }
         return TG_ON;
     }
+    bool bumped = false;
     if (p.y == a.y || p.y == b.y) {
         p.y = nexttoward(p.y, INFINITY);
+        bumped = true;
     }
     if (p.y < a.y || p.y > b.y) {
         return TG_OUT;
@@ -1322,10 +1390,10 @@ static enum tg_raycast_result raycast(struct tg_segment seg,
             return TG_IN;
         }
     }
-    if ((p.y-a.y)/(p.x-a.x) >= (b.y-a.y)/(b.x-a.x)) {
-        return TG_IN;
+    if (bumped) {
+        o = orient(a, b, p);
     }
-    return TG_OUT;
+    return o >= 0 ? TG_IN : TG_OUT;
 }
 
 /// Performs the raycast operation of a point on segment
@@ -1450,50 +1518,31 @@ bool tg_segment_intersects_segment(struct tg_segment seg_a,
     struct tg_point b = seg_a.b;
     struct tg_point c = seg_b.a;
     struct tg_point d = seg_b.b;
-    if (!tg_rect_intersects_rect(tg_segment_rect(seg_a),
-        tg_segment_rect(seg_b)))
-    {
+    struct tg_rect ra = tg_segment_rect(seg_a);
+    struct tg_rect rb = tg_segment_rect(seg_b);
+    if (!tg_rect_intersects_rect(ra, rb)) {
         return false;
     }
-
-    if (pteq(seg_a.a, seg_b.a) || pteq(seg_a.a, seg_b.b) ||
-        pteq(seg_a.b, seg_b.a) || pteq(seg_a.b, seg_b.b))
-    {
+    if (pteq(a, c) || pteq(a, d) || pteq(b, c) || pteq(b, d)) {
         return true;
     }
-
-    double cmpx = c.x-a.x;
-    double cmpy = c.y-a.y;
-    double rx = b.x-a.x;
-    double ry = b.y-a.y;
-    double cmpxr = cmpx*ry - cmpy*rx;
-    if (eq_zero(cmpxr)) {
-        // collinear, and so intersect if they have any overlap
-        if (!(((c.x-a.x <= 0) != (c.x-b.x <= 0))) ||
-              ((c.y-a.y <= 0) != (c.y-b.y <= 0)))
-        {
-            return tg_segment_covers_point(seg_a, seg_b.a) ||
-                   tg_segment_covers_point(seg_a, seg_b.b) ||
-                   tg_segment_covers_point(seg_b, seg_a.a) ||
-                   tg_segment_covers_point(seg_b, seg_a.b);
-        }
+    int o1 = orient(a, b, c);
+    int o2 = orient(a, b, d);
+    if (o1 == o2 && o1 != 0) {
+        return false;
+    }
+    int o3 = orient(c, d, a);
+    int o4 = orient(c, d, b);
+    if (o3 == o4 && o3 != 0) {
+        return false;
+    }
+    if (o1 != o2 && o3 != o4) {
         return true;
     }
-    double sx = d.x-c.x;
-    double sy = d.y-c.y;
-    double rxs = rx*sy - ry*sx;
-    if (eq_zero(rxs)) {
-        // Segments are parallel.
-        return false;
-    }
-    double cmpxs = cmpx*sy - cmpy*sx;
-    double rxsr = 1 / rxs;
-    double t = cmpxs * rxsr;
-    double u = cmpxr * rxsr;
-    if (!((t >= 0) && (t <= 1) && (u >= 0) && (u <= 1))) {
-        return false;
-    }
-    return true;
+    return (o1 == 0 && tg_rect_covers_point(ra, c)) ||
+           (o2 == 0 && tg_rect_covers_point(ra, d)) ||
+           (o3 == 0 && tg_rect_covers_point(rb, a)) ||
+           (o4 == 0 && tg_rect_covers_point(rb, b));
 }
 
 /// Tests whether a segment fully contains a rectangle.
@@ -2035,17 +2084,11 @@ static struct tg_rect process_points(const struct tg_point *points,
     }
 
     #define step_calc_concave(label) { \
-        double z_cross_product = (b.x-a.x)*(c.y-b.y) - (b.y-a.y)*(c.x-b.x); \
-        if (dir == 0) { \
-            dir = z_cross_product < 0 ? -1 : 1; \
-        } else if (z_cross_product < 0) { \
-            if (dir == 1) { \
-                concave = true; \
-                i++; \
-                goto label; \
-            } \
-        } else if (z_cross_product > 0) { \
-            if (dir == -1) { \
+        int turn = orient(a, b, c); \
+        if (turn != 0) { \
+            if (dir == 0) { \
+                dir = turn; \
+            } else if (turn != dir) { \
                 concave = true; \
                 i++; \
                 goto label; \
@@ -3104,19 +3147,13 @@ static bool ring_vertex_is_convex_tangent(const struct tg_ring *ring,
     struct tg_point prev = ring->points[(index+nsegs-1)%nsegs];
     struct tg_point vertex = ring->points[index];
     struct tg_point next = ring->points[(index+1)%nsegs];
-    double in_x = vertex.x-prev.x;
-    double in_y = vertex.y-prev.y;
-    double out_x = next.x-vertex.x;
-    double out_y = next.y-vertex.y;
-    double turn = in_x*out_y-in_y*out_x;
+    int turn = orient(prev, vertex, next);
     bool convex = ring->clockwise ? turn < 0 : turn > 0;
     if (!convex) {
         return false;
     }
-    double seg_x = seg.b.x-seg.a.x;
-    double seg_y = seg.b.y-seg.a.y;
-    double prev_side = seg_x*(prev.y-vertex.y)-seg_y*(prev.x-vertex.x);
-    double next_side = seg_x*(next.y-vertex.y)-seg_y*(next.x-vertex.x);
+    int prev_side = orient(seg.a, seg.b, prev);
+    int next_side = orient(seg.a, seg.b, next);
     return (prev_side <= 0 && next_side <= 0) ||
            (prev_side >= 0 && next_side >= 0);
 }
@@ -3137,10 +3174,8 @@ static bool intersegiter(struct tg_segment seg, int index, void *udata) {
     struct tg_point c = seg.a;
     struct tg_point d = seg.b;
 
-    // bool acol = collinear(c.x, c.y, d.x, d.y, a.x, a.y);
-    // bool bcol = collinear(c.x, c.y, d.x, d.y, b.x, b.y);
-    bool ccol = collinear(a.x, a.y, b.x, b.y, c.x, c.y);
-    bool dcol = collinear(a.x, a.y, b.x, b.y, d.x, d.y);
+    bool ccol = orient(a, b, c) == 0;
+    bool dcol = orient(a, b, d) == 0;
 
     if (ccol && dcol) {
         // lines are parallel.
@@ -3578,15 +3613,6 @@ bool tg_line_intersects_rect(const struct tg_line *line, struct tg_rect rect) {
     return tg_rect_intersects_line(rect, line);
 }
 
-// Like tg_segment_covers_segment, but both points of b must be exactly on a.
-// Line covers line uses it throughout: a segment that only nearly contains a
-// part of the other line would otherwise cover it.
-static bool segment_covers_segment_exact(struct tg_segment a,
-    struct tg_segment b)
-{
-    return point_on_segment_exact(b.a, a) && point_on_segment_exact(b.b, a);
-}
-
 struct line_covers_segment_iter_ctx {
     struct tg_segment rest; // the part of the segment not yet known covered
     struct tg_point next;   // the furthest point along rest that is covered
@@ -3599,21 +3625,19 @@ static bool line_covers_segment_iter(struct tg_segment seg, int index,
     void *udata)
 {
     struct line_covers_segment_iter_ctx *ctx = udata;
-    if (segment_covers_segment_exact(seg, ctx->rest)) {
+    if (tg_segment_covers_segment(seg, ctx->rest)) {
         ctx->covers = true;
         ctx->index = index;
         return false;
     }
-    if (!point_on_segment_exact(ctx->rest.a, seg)) {
+    if (!tg_segment_covers_point(seg, ctx->rest.a)) {
         return true;
     }
     // The segment starts the rest but ends before rest.b. Keep the endpoint
-    // that reaches the furthest along rest. Both points must be exactly on
-    // the segments: once the walk moves through a vertex that is only nearly
-    // on them, the following segments can cover the rest by construction.
+    // that reaches the furthest along rest.
     struct tg_point pts[2] = { seg.a, seg.b };
     for (int i = 0; i < 2; i++) {
-        if (point_on_segment_exact(pts[i], ctx->rest) &&
+        if (tg_segment_covers_point(ctx->rest, pts[i]) &&
             tg_segment_covers_point((struct tg_segment){ ctx->rest.a, pts[i] },
                 ctx->next))
         {
@@ -3687,17 +3711,17 @@ bool tg_line_covers_line(const struct tg_line *a, const struct tg_line *b) {
         struct tg_segment bseg = tg_line_segment_at(b, i);
         // Fast path for b following a, forward or reversed, one segment at a
         // time.
-        if (segment_covers_segment_exact(tg_line_segment_at(a, j), bseg)) {
+        if (tg_segment_covers_segment(tg_line_segment_at(a, j), bseg)) {
             continue;
         }
         if (j+1 < ansegs &&
-            segment_covers_segment_exact(tg_line_segment_at(a, j+1), bseg))
+            tg_segment_covers_segment(tg_line_segment_at(a, j+1), bseg))
         {
             j++;
             continue;
         }
         if (j > 0 &&
-            segment_covers_segment_exact(tg_line_segment_at(a, j-1), bseg))
+            tg_segment_covers_segment(tg_line_segment_at(a, j-1), bseg))
         {
             j--;
             continue;
@@ -3733,13 +3757,11 @@ static bool segment_touches0(struct tg_segment seg,
     if (!tg_segment_covers_point(seg, a)) {
         return false;
     }
-    if (orient_exact(seg.a, seg.b, b) != 0) {
+    if (orient(seg.a, seg.b, b) != 0) {
         return true;
     }
-    // A zero-length segment {a, b} has no direction to overlap with. The
-    // overlap must be exact, or nearly collinear lines that only share a
-    // point would stop touching.
-    bool overlaps = !pteq(a, b) && point_on_segment_exact(b, seg);
+    // A zero-length segment {a, b} has no direction to overlap with.
+    bool overlaps = !pteq(a, b) && tg_segment_covers_point(seg, b);
     struct tg_rect ab = tg_segment_rect((struct tg_segment){ a, b });
     if (pteq(seg.a, a)) {
         return !tg_rect_covers_point(ab, seg.b) && !overlaps;
