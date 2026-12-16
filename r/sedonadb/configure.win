@@ -268,8 +268,8 @@ if [ "${NEEDS_GDAL}" = true ] || [ "${NEEDS_PROJ}" = true ]; then
 
   # Otherwise proj-sys silently builds a newer PROJ from source, which may
   # reject the proj.db copied from this vcpkg installation at package load.
-  if [ "${NEEDS_PROJ}" = true ] && ! spatial_pkg_config --atleast-version=9.9.0 proj; then
-    echo "The Windows R build requires vcpkg PROJ >= 9.9.0 for proj-sys 0.28." >&2
+  if [ "${NEEDS_PROJ}" = true ] && ! spatial_pkg_config --atleast-version=9.6.0 proj; then
+    echo "The Windows R build requires vcpkg PROJ >= 9.6.0 for proj-sys 0.26." >&2
     echo "Update VCPKG_ROOT or SEDONADB_VCPKG_REF to a compatible revision." >&2
     exit 1
   fi
