@@ -32,6 +32,7 @@
 <url><loc>/reference/sd_summarise.html</loc></url>
 <url><loc>/reference/sd_to_view.html</loc></url>
 <url><loc>/reference/sd_transmute.html</loc></url>
+<url><loc>/reference/sd_unnest_longer.html</loc></url>
 <url><loc>/reference/sd_with_params.html</loc></url>
 <url><loc>/reference/sd_write_parquet.html</loc></url>
 <url><loc>/reference/sedonadb-package.html</loc></url>
