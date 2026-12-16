@@ -22,7 +22,9 @@
 
 set -eu
 
-VCPKG_REF="${SEDONADB_VCPKG_REF:-580d480f750618f8affeb77abbb956e6eeaee0ce}"
+# Includes PROJ 9.9.0, required by proj-sys 0.28. Keep the native library
+# and the proj.db bundled by configure.win from the same installation.
+VCPKG_REF="${SEDONADB_VCPKG_REF:-dd0e93d1cafc89c1c8ac74b397f7534b36163d72}"
 VCPKG_DIR="${1:-$(pwd)/tools/vcpkg}"
 
 case "$(uname -s)" in

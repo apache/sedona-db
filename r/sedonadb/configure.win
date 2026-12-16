@@ -154,6 +154,8 @@ S2_CMAKE_TOOLCHAIN_FILE=""
 S2_CMAKE_PREFIX_PATH=""
 S2_OPENSSL_ROOT_DIR=""
 SPATIAL_VCPKG_PREFIX=""
+SPATIAL_PKG_CONFIG=""
+SPATIAL_PKG_CONFIG_PATH=""
 GDAL_VERSION=""
 
 NEEDS_S2=false
@@ -248,8 +250,29 @@ if [ "${NEEDS_GDAL}" = true ] || [ "${NEEDS_PROJ}" = true ]; then
   fi
 
   SPATIAL_VCPKG_PREFIX="${VCPKG_ROOT}/installed/${SPATIAL_VCPKG_TARGET_TRIPLET}"
-  SPATIAL_PKG_CONFIG_PREFIX="$(cygpath -u "${SPATIAL_VCPKG_PREFIX}")"
-  SPATIAL_PKG_CONFIG_LIBDIR="${SPATIAL_PKG_CONFIG_PREFIX}/lib/pkgconfig:${SPATIAL_PKG_CONFIG_PREFIX}/share/pkgconfig"
+  # Rtools' pkg-config wrapper overwrites PKG_CONFIG_PATH and
+  # PKG_CONFIG_LIBDIR. Use its underlying native executable so both Cargo
+  # and the final R DLL link use the vcpkg libraries whose data we bundle.
+  SPATIAL_PKG_CONFIG="$(dirname "$(command -v pkg-config)")/pkgconf.exe"
+  if [ ! -x "${SPATIAL_PKG_CONFIG}" ]; then
+    echo "Cannot find Rtools pkgconf.exe at ${SPATIAL_PKG_CONFIG}" >&2
+    exit 1
+  fi
+  SPATIAL_PKG_CONFIG="$(cygpath -m "${SPATIAL_PKG_CONFIG}")"
+  # Native Windows pkgconf expects semicolon-separated Windows paths.
+  SPATIAL_PKG_CONFIG_PATH="${SPATIAL_VCPKG_PREFIX}/lib/pkgconfig;${SPATIAL_VCPKG_PREFIX}/share/pkgconfig"
+  spatial_pkg_config() {
+    PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="${SPATIAL_PKG_CONFIG_PATH}" PKG_CONFIG_SYSROOT_DIR= \
+      "${SPATIAL_PKG_CONFIG}" "$@"
+  }
+
+  # Otherwise proj-sys silently builds a newer PROJ from source, which may
+  # reject the proj.db copied from this vcpkg installation at package load.
+  if [ "${NEEDS_PROJ}" = true ] && ! spatial_pkg_config --atleast-version=9.9.0 proj; then
+    echo "The Windows R build requires vcpkg PROJ >= 9.9.0 for proj-sys 0.28." >&2
+    echo "Update VCPKG_ROOT or SEDONADB_VCPKG_REF to a compatible revision." >&2
+    exit 1
+  fi
   if [ "${NEEDS_GDAL}" = true ]; then
     GDAL_VERSION="$(awk '
       /#define GDAL_VERSION_MAJOR/ { major=$3 }
@@ -257,7 +280,7 @@ if [ "${NEEDS_GDAL}" = true ] || [ "${NEEDS_PROJ}" = true ]; then
       /#define GDAL_VERSION_REV/ { patch=$3 }
       END { print major "." minor "." patch }
     ' "${SPATIAL_VCPKG_PREFIX}/include/gdal_version.h")"
-    SPATIAL_LIBS_RAW="$(PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="${SPATIAL_PKG_CONFIG_LIBDIR}" PKG_CONFIG_SYSROOT_DIR= pkg-config --static --libs gdal)" || exit 1
+    SPATIAL_LIBS_RAW="$(spatial_pkg_config --static --libs gdal)" || exit 1
 
     # gdal-sys bundles libgdal.a into libsedonadbr.a, but a Rust staticlib
     # does not propagate GDAL's transitive native link requirements to R.
@@ -269,7 +292,7 @@ if [ "${NEEDS_GDAL}" = true ] || [ "${NEEDS_PROJ}" = true ]; then
       fi
     done
   else
-    SPATIAL_LIBS="$(PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="${SPATIAL_PKG_CONFIG_LIBDIR}" PKG_CONFIG_SYSROOT_DIR= pkg-config --static --libs proj)" || exit 1
+    SPATIAL_LIBS="$(spatial_pkg_config --static --libs proj)" || exit 1
   fi
 
   # Rescan the static dependency closure because GDAL and PROJ contain cycles.
@@ -289,6 +312,8 @@ sed \
   -e "s|@CMAKE_PREFIX_PATH@|${S2_CMAKE_PREFIX_PATH}|" \
   -e "s|@OPENSSL_ROOT_DIR@|${S2_OPENSSL_ROOT_DIR}|" \
   -e "s|@SPATIAL_VCPKG_PREFIX@|${SPATIAL_VCPKG_PREFIX}|" \
+  -e "s|@SPATIAL_PKG_CONFIG@|${SPATIAL_PKG_CONFIG}|" \
+  -e "s|@SPATIAL_PKG_CONFIG_PATH@|${SPATIAL_PKG_CONFIG_PATH}|" \
   -e "s|@GDAL_VERSION@|${GDAL_VERSION}|" \
   -e "s|@PKG_LIBS@|${PKG_LIBS}|" \
   src/Makevars.win.in > src/Makevars.win
