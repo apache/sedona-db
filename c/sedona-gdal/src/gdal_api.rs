@@ -19,6 +19,7 @@ use std::ffi::CStr;
 use std::path::PathBuf;
 
 use libloading::Library;
+use std::sync::Arc;
 
 use crate::dyn_load;
 use crate::errors::{GdalError, GdalInitLibraryError};
@@ -108,7 +109,7 @@ pub struct GdalApi {
     /// The dynamically loaded GDAL library, when applicable. Kept alive for the
     /// lifetime of the function pointers in `inner`. Statically linked API
     /// tables do not need a library handle.
-    _lib: Option<Library>,
+    _lib: Option<Arc<Library>>,
     name: String,
 }
 
@@ -124,6 +125,7 @@ impl GdalApi {
 
     pub fn try_from_current_process() -> Result<Self, GdalInitLibraryError> {
         let (lib, inner) = dyn_load::load_gdal_from_current_process()?;
+        let lib = Arc::new(lib);
         Ok(Self {
             inner,
             _lib: Some(lib),

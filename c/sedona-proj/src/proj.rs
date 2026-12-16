@@ -460,7 +460,7 @@ struct ProjApi {
     name: String,
     /// Keep the dynamically loaded library alive for the lifetime of the function pointers.
     /// `None` when using `proj-sys` (statically linked), `Some` when loaded from a shared library.
-    _lib: Option<Library>,
+    _lib: Option<Arc<Library>>,
 }
 
 impl Debug for ProjApi {
