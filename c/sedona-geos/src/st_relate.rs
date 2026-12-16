@@ -184,7 +184,11 @@ mod tests {
 
         // actual values from GEOS
         let expected: ArrayRef = arrow_array!(Utf8, [Some("0F2FF1FF2"), Some("0FFFFF212"), None]);
-        assert_array_equal(&tester.invoke_array_array(lhs, rhs).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(lhs, rhs).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 
     #[rstest]
@@ -245,6 +249,7 @@ mod tests {
         assert_array_equal(
             &tester.invoke_arrays(vec![lhs, rhs, patterns]).unwrap(),
             &expected,
+            &tester.return_type().unwrap(),
         );
     }
 }

@@ -616,7 +616,7 @@ mod test {
             let result = tester
                 .aggregate_groups(&batches, group_indices.clone(), None, emit_sizes)
                 .unwrap();
-            assert_array_equal(&result, &expected);
+            assert_array_equal(&result, &expected, &WKB_GEOMETRY);
         }
 
         // Keep only the two rows of group 1
@@ -633,7 +633,7 @@ mod test {
         let result = tester
             .aggregate_groups(&batches, group_indices, Some(&filter), vec![])
             .unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
     #[test]
@@ -683,13 +683,21 @@ mod test {
         let state = converter.convert_to_state(&values, Some(&filter)).unwrap();
         let mut merged = CollectionGroupsAccumulator::new(sedona_type.clone());
         merged.merge_batch(&state, &group_indices, 2).unwrap();
-        assert_array_equal(&merged.evaluate(EmitTo::All).unwrap(), &expected);
+        assert_array_equal(
+            &merged.evaluate(EmitTo::All).unwrap(),
+            &expected,
+            &WKB_GEOMETRY,
+        );
 
         let mut updated = CollectionGroupsAccumulator::new(sedona_type);
         updated
             .update_batch(&values, &group_indices, Some(&filter), 2)
             .unwrap();
-        assert_array_equal(&updated.evaluate(EmitTo::All).unwrap(), &expected);
+        assert_array_equal(
+            &updated.evaluate(EmitTo::All).unwrap(),
+            &expected,
+            &WKB_GEOMETRY,
+        );
     }
 
     /// Rows the filter leaves out are not parsed, as they are not when DataFusion
@@ -714,13 +722,21 @@ mod test {
         updated
             .update_batch(&values, &group_indices, Some(&filter), 1)
             .unwrap();
-        assert_array_equal(&updated.evaluate(EmitTo::All).unwrap(), &expected);
+        assert_array_equal(
+            &updated.evaluate(EmitTo::All).unwrap(),
+            &expected,
+            &WKB_GEOMETRY,
+        );
 
         let converter = CollectionGroupsAccumulator::new(sedona_type.clone());
         let state = converter.convert_to_state(&values, Some(&filter)).unwrap();
         let mut merged = CollectionGroupsAccumulator::new(sedona_type);
         merged.merge_batch(&state, &group_indices, 1).unwrap();
-        assert_array_equal(&merged.evaluate(EmitTo::All).unwrap(), &expected);
+        assert_array_equal(
+            &merged.evaluate(EmitTo::All).unwrap(),
+            &expected,
+            &WKB_GEOMETRY,
+        );
     }
 
     /// The groups accumulator's state is that of CollectionAccumulator
@@ -751,6 +767,7 @@ mod test {
         assert_array_equal(
             &groups.evaluate(EmitTo::All).unwrap(),
             &create_array(&[Some("MULTIPOINT (0 1, 2 3)")], &WKB_GEOMETRY),
+            &WKB_GEOMETRY,
         );
     }
 

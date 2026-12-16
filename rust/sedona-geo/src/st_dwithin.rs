@@ -175,6 +175,7 @@ mod tests {
         assert_array_equal(
             &tester.invoke_arrays(vec![arg1, arg2, distance]).unwrap(),
             &expected,
+            &tester.return_type().unwrap(),
         );
 
         let result = tester

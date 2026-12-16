@@ -162,6 +162,7 @@ mod tests {
                 .invoke_array_array_scalar(Arc::clone(&arg1), Arc::clone(&arg2), distance)
                 .unwrap(),
             &expected,
+            &tester.return_type().unwrap(),
         );
 
         let distance = arrow_array!(Int32, [Some(1), Some(1), Some(1), Some(1), Some(1)]);
@@ -172,6 +173,7 @@ mod tests {
         assert_array_equal(
             &tester.invoke_arrays(vec![arg1, arg2, distance]).unwrap(),
             &expected,
+            &tester.return_type().unwrap(),
         );
     }
 }

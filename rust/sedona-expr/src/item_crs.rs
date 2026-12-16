@@ -703,7 +703,7 @@ mod test {
         datatypes::{SedonaType, WKB_GEOMETRY, WKB_GEOMETRY_ITEM_CRS},
     };
     use sedona_testing::{
-        compare::{assert_array_equal, assert_array_equal_with_type},
+        compare::assert_array_equal,
         create::{create_array, create_array_item_crs, create_scalar_item_crs},
         testers::ScalarUdfTester,
     };
@@ -760,7 +760,7 @@ mod test {
             )
             .unwrap();
             assert!(matches!(item, ColumnarValue::Array(_)));
-            assert_array_equal_with_type(
+            assert_array_equal(
                 &item.into_array(sliced.len()).unwrap(),
                 &expected.slice(start, sliced.len()),
                 &item_type,
@@ -768,6 +768,7 @@ mod test {
             assert_array_equal(
                 &crs.unwrap().into_array(sliced.len()).unwrap(),
                 sliced.column(1),
+                crs_type.as_ref().unwrap(),
             );
         }
 

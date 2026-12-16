@@ -451,7 +451,7 @@ mod tests {
         let expected_geom_values: Vec<Option<&str>> =
             expected.iter().map(|(_, geom)| *geom).collect();
         let expected_geom_array = create_array(&expected_geom_values, sedona_type);
-        assert_array_equal(dumped.column(1), &expected_geom_array);
+        assert_array_equal(dumped.column(1), &expected_geom_array, sedona_type);
     }
 
     fn assert_dump_row_null(result: &ArrayRef, row: usize) {

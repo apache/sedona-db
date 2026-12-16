@@ -342,6 +342,7 @@ mod tests {
         assert_array_equal(
             &tester.invoke_arrays(vec![lines, fractions]).unwrap(),
             &expected,
+            &WKB_GEOMETRY,
         );
     }
 
@@ -376,6 +377,7 @@ mod tests {
                 .invoke_scalar_array("LINESTRING Z (0 0 10, 1 0 11, 1 2 14)", fractions)
                 .unwrap(),
             &expected,
+            &WKB_GEOMETRY,
         );
     }
 

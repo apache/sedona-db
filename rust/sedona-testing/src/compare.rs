@@ -16,7 +16,7 @@
 // under the License.
 use std::iter::zip;
 
-use arrow_array::{ArrayRef, StructArray};
+use arrow_array::{Array, ArrayRef, StructArray};
 use arrow_schema::DataType;
 use datafusion_common::{
     cast::{as_binary_array, as_binary_view_array, as_large_binary_array, as_struct_array},
@@ -30,20 +30,19 @@ use sedona_schema::datatypes::{SedonaType, RASTER, WKB_GEOMETRY};
 use crate::create::create_scalar;
 use crate::rasters::assert_raster_arrays_equal;
 
-/// Assert two [`ColumnarValue`]s are equal
+/// Assert two [`ColumnarValue`]s have the same shape and Arrow values.
 ///
-/// Panics if the values' Scalar/Array status is different or if the content
-/// is not equal. This can be used in place of `assert_eq!()` to generate reasonable
-/// failure messages for geometry values where the default failure message would
-/// otherwise be uninformative.
-///
-/// This is intended to be used with `create_array_value()` functions
-/// for geometry types. It can be used with `create_array!()` and Arrow types as well;
-/// however, `assert_eq!()` is usually sufficient for those cases.
+/// Binary storage alone cannot distinguish WKB from arbitrary bytes. For
+/// geometry arrays, use [`assert_array_equal`] with the expected [`SedonaType`]
+/// to display differences as WKT.
 pub fn assert_value_equal(actual: &ColumnarValue, expected: &ColumnarValue) {
     match (actual, expected) {
         (ColumnarValue::Array(actual_array), ColumnarValue::Array(expected_array)) => {
-            assert_array_equal(actual_array, expected_array);
+            assert_array_equal(
+                actual_array,
+                expected_array,
+                &SedonaType::Arrow(expected_array.data_type().clone()),
+            );
         }
         (ColumnarValue::Scalar(actual_scalar), ColumnarValue::Scalar(expected_scalar)) => {
             assert_scalar_equal(actual_scalar, expected_scalar);
@@ -57,28 +56,12 @@ pub fn assert_value_equal(actual: &ColumnarValue, expected: &ColumnarValue) {
     }
 }
 
-/// Assert two arrays are equal using their Arrow storage types.
-///
-/// Use [`assert_array_equal_with_type`] to display WKB differences as geometry.
-pub fn assert_array_equal(actual: &ArrayRef, expected: &ArrayRef) {
-    let (sedona_type, _) = assert_type_equal(
-        actual.data_type(),
-        expected.data_type(),
-        "actual Array",
-        "expected Array",
-    );
-    assert_array_values_equal(actual, expected, &sedona_type);
-}
-
 /// Assert two arrays have the storage type of `sedona_type` and equal values.
 ///
 /// Arrow binary storage alone cannot distinguish geometry from arbitrary bytes.
-/// Providing a WKB type reports the first differing row and its values as WKT.
-pub fn assert_array_equal_with_type(
-    actual: &ArrayRef,
-    expected: &ArrayRef,
-    sedona_type: &SedonaType,
-) {
+/// For WKB and item-level CRS arrays, report the first differing row and
+/// both geometries as WKT. Compare WKB bytes exactly, including the encoding.
+pub fn assert_array_equal(actual: &ArrayRef, expected: &ArrayRef, sedona_type: &SedonaType) {
     for (label, array) in [("actual", actual), ("expected", expected)] {
         assert_eq!(
             array.data_type(),
@@ -86,10 +69,7 @@ pub fn assert_array_equal_with_type(
             "{label} Array has incorrect storage type for {sedona_type}"
         );
     }
-    assert_array_values_equal(actual, expected, sedona_type);
-}
 
-fn assert_array_values_equal(actual: &ArrayRef, expected: &ArrayRef, sedona_type: &SedonaType) {
     if actual.len() != expected.len() {
         panic!(
             "Lengths not equal: actual Array has length {}, expected Array has length {}",
@@ -111,8 +91,27 @@ fn assert_array_values_equal(actual: &ArrayRef, expected: &ArrayRef, sedona_type
             as_binary_view_array(actual).expect("actual Array must use BinaryView storage"),
             as_binary_view_array(expected).expect("expected Array must use BinaryView storage"),
         ),
+        SedonaType::Arrow(DataType::Struct(fields)) if sedona_type.is_item_crs() => {
+            let item_type = SedonaType::from_storage_field(&fields[0]).expect("invalid item type");
+            let actual = as_struct_array(actual).expect("actual item CRS array must be a struct");
+            let expected =
+                as_struct_array(expected).expect("expected item CRS array must be a struct");
+            // A null struct masks both children, even if they contain values.
+            for i in 0..actual.len() {
+                assert_eq!(
+                    actual.is_null(i),
+                    expected.is_null(i),
+                    "item CRS validity at row {i}"
+                );
+            }
+            let (_, actual) = actual.flatten();
+            let (_, expected) = expected.flatten();
+            assert_array_equal(&actual[0], &expected[0], &item_type);
+            assert_eq!(&actual[1], &expected[1], "CRS values differ");
+        }
         _ if actual.data_type() == RASTER.storage_type() => {
-            // Null raster rows may differ physically even when logically equal.
+            // Casting from Null and calling append_null on a builder can produce
+            // physically different raster rows that are logically equal.
             assert_raster_structs_equal(
                 as_struct_array(actual).expect("actual raster Array must use Struct storage"),
                 as_struct_array(expected).expect("expected raster Array must use Struct storage"),
@@ -354,6 +353,12 @@ fn assert_wkb_value_equal(
                 if !is_equals {
                     let (actual_wkt, expected_wkt) =
                         (format_wkb(actual_wkb), format_wkb(expected_wkb));
+                    if actual_wkt == expected_wkt {
+                        panic!(
+                            "{actual_label} != {expected_label}: same WKT, different WKB for {actual_wkt}\n\
+                             {actual_label}: {actual_wkb:?}\n{expected_label}: {expected_wkb:?}"
+                        );
+                    }
                     panic!("{actual_label} != {expected_label}\n{actual_label}:\n  {actual_wkt}\n{expected_label}:\n  {expected_wkt}")
                 }
             }
@@ -408,7 +413,9 @@ mod tests {
     use arrow_array::create_array;
     use sedona_schema::datatypes::{WKB_GEOMETRY, WKB_LARGE_GEOMETRY, WKB_VIEW_GEOMETRY};
 
-    use crate::create::{create_array, create_array_value, create_scalar, create_scalar_value};
+    use crate::create::{
+        create_array, create_array_item_crs, create_array_value, create_scalar, create_scalar_value,
+    };
 
     use super::*;
 
@@ -453,7 +460,7 @@ mod tests {
         let panic = std::panic::catch_unwind(|| {
             let actual = create_array(&[None, Some("POINT (1 2)")], &WKB_GEOMETRY);
             let expected = create_array(&[None, Some("POINT (3 4)")], &WKB_GEOMETRY);
-            assert_array_equal_with_type(&actual, &expected, &WKB_GEOMETRY);
+            assert_array_equal(&actual, &expected, &WKB_GEOMETRY);
         })
         .expect_err("different points should fail the comparison");
         let message = panic
@@ -468,11 +475,55 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "same WKT, different WKB")]
+    fn arrays_report_encoding_differences() {
+        // POINT (1 2) with big-endian coordinates and type code.
+        let big_endian = [
+            0, 0, 0, 0, 1, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_wkb_sequences_equal([Some(POINT.as_slice())], [Some(big_endian.as_slice())]);
+    }
+
+    #[test]
+    #[should_panic(expected = "POINT(3 4)")]
+    fn item_crs_reports_geometry() {
+        let item_type = WKB_VIEW_GEOMETRY;
+        let actual = create_array_item_crs(&[Some("POINT (1 2)")], [None], &item_type);
+        let expected = create_array_item_crs(&[Some("POINT (3 4)")], [None], &item_type);
+        assert_array_equal(
+            &actual,
+            &expected,
+            &SedonaType::new_item_crs(&item_type).unwrap(),
+        );
+    }
+
+    #[test]
+    fn item_crs_ignores_values_under_null_structs() {
+        let item_crs = SedonaType::new_item_crs(&WKB_LARGE_GEOMETRY).unwrap();
+        let actual = create_array_item_crs(&[None], [Some("EPSG:4326")], &WKB_LARGE_GEOMETRY);
+        let expected = arrow_array::new_null_array(item_crs.storage_type(), 1);
+        assert_array_equal(&actual, &expected, &item_crs);
+    }
+
+    #[test]
+    #[should_panic(expected = "CRS values")]
+    fn item_crs_checks_crs() {
+        let points = [Some("POINT (1 2)")];
+        let actual = create_array_item_crs(&points, [Some("EPSG:4326")], &WKB_GEOMETRY);
+        let expected = create_array_item_crs(&points, [None], &WKB_GEOMETRY);
+        assert_array_equal(
+            &actual,
+            &expected,
+            &SedonaType::new_item_crs(&WKB_GEOMETRY).unwrap(),
+        );
+    }
+
+    #[test]
     #[should_panic(expected = "actual Array has incorrect storage type")]
     fn arrays_check_actual_storage_type() {
         let actual = create_array(&[None], &WKB_VIEW_GEOMETRY);
         let expected = create_array(&[None], &WKB_GEOMETRY);
-        assert_array_equal_with_type(&actual, &expected, &WKB_GEOMETRY);
+        assert_array_equal(&actual, &expected, &WKB_GEOMETRY);
     }
 
     #[test]
@@ -480,17 +531,17 @@ mod tests {
     fn arrays_check_expected_storage_type() {
         let actual = create_array(&[None], &WKB_GEOMETRY);
         let expected = create_array(&[None], &WKB_VIEW_GEOMETRY);
-        assert_array_equal_with_type(&actual, &expected, &WKB_GEOMETRY);
+        assert_array_equal(&actual, &expected, &WKB_GEOMETRY);
     }
 
     #[test]
     fn arrays_equal() {
         let arrow: ArrayRef = create_array!(Utf8, [Some("foofy"), None, Some("foofy2")]);
         let wkbs = [Some("POINT (0 1)"), None, Some("POINT (1 2)")];
-        assert_array_equal(&arrow, &arrow);
+        assert_array_equal(&arrow, &arrow, &SedonaType::Arrow(DataType::Utf8));
 
         for sedona_type in [WKB_GEOMETRY, WKB_LARGE_GEOMETRY, WKB_VIEW_GEOMETRY] {
-            assert_array_equal_with_type(
+            assert_array_equal(
                 &create_array(&wkbs, &sedona_type),
                 &create_array(&wkbs, &sedona_type),
                 &sedona_type,
@@ -506,6 +557,7 @@ mod tests {
         assert_array_equal(
             &create_array(&[None], &WKB_GEOMETRY),
             &create_array(&[], &WKB_GEOMETRY),
+            &WKB_GEOMETRY,
         );
     }
 
@@ -524,7 +576,7 @@ mod tests {
     fn arrays_arrow_not_equal() {
         let lhs: ArrayRef = create_array!(Utf8, [Some("foofy"), None]);
         let rhs: ArrayRef = create_array!(Utf8, [None, Some("foofy")]);
-        assert_array_equal(&lhs, &rhs);
+        assert_array_equal(&lhs, &rhs, &SedonaType::Arrow(DataType::Utf8));
     }
 
     #[test]

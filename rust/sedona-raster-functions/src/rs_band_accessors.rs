@@ -367,7 +367,7 @@ mod tests {
         let expected: Arc<dyn arrow_array::Array> =
             Arc::new(Float64Array::from(vec![Some(0.0), None, Some(0.0)]));
         let result = tester.invoke_array(Arc::new(rasters)).unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     #[test]
@@ -382,7 +382,7 @@ mod tests {
         let result = tester
             .invoke_arrays(vec![Arc::new(rasters), Arc::new(band_indices)])
             .unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     #[test]
@@ -428,7 +428,7 @@ mod tests {
                 .invoke_raster_array_scalar(vec![Some(multi_band_spec())], band)
                 .unwrap();
             let expected: Arc<dyn Array> = Arc::new(Float64Array::from(vec![expected]));
-            assert_array_equal(&result, &expected);
+            assert_array_equal(&result, &expected, &tester.return_type().unwrap());
         }
     }
 

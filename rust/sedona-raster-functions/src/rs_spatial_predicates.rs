@@ -508,7 +508,7 @@ mod tests {
             .invoke_arrays(vec![Arc::new(rasters), geoms])
             .unwrap();
 
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     #[rstest]
@@ -537,7 +537,7 @@ mod tests {
             .invoke_arrays(vec![Arc::new(rasters), geoms])
             .unwrap();
 
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     #[test]
@@ -556,7 +556,7 @@ mod tests {
         let result = tester
             .invoke_arrays(vec![Arc::new(rasters), geoms])
             .unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     #[rstest]
@@ -583,7 +583,7 @@ mod tests {
             .invoke_arrays(vec![Arc::new(rasters), geoms])
             .unwrap();
 
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     #[rstest]
@@ -613,7 +613,7 @@ mod tests {
             .invoke_arrays(vec![Arc::new(rasters), geoms])
             .unwrap();
 
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     #[rstest]
@@ -640,7 +640,7 @@ mod tests {
             .invoke_arrays(vec![geoms, Arc::new(rasters)])
             .unwrap();
 
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     #[rstest]
@@ -658,7 +658,7 @@ mod tests {
             .invoke_arrays(vec![Arc::new(rasters1), Arc::new(rasters2)])
             .unwrap();
 
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     #[rstest]
@@ -677,7 +677,7 @@ mod tests {
             .invoke_arrays(vec![Arc::new(rasters), geoms])
             .unwrap();
 
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     /// When neither the raster nor the geometry has a CRS, the comparison
@@ -695,7 +695,7 @@ mod tests {
         let result = tester
             .invoke_arrays(vec![Arc::new(rasters), geoms])
             .unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     /// When one side has a CRS but the other does not, an error must be returned.

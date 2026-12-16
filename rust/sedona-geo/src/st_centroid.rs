@@ -147,6 +147,7 @@ mod tests {
                 &[Some("POINT (1 2)"), None, Some("POINT (1 1)")],
                 &WKB_GEOMETRY,
             ),
+            &WKB_GEOMETRY,
         );
     }
 

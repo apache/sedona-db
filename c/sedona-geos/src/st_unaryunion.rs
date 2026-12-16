@@ -131,7 +131,11 @@ mod tests {
             ],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&tester.invoke_wkb_array(input_wkt).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_wkb_array(input_wkt).unwrap(),
+            &expected,
+            &WKB_GEOMETRY,
+        );
     }
 
     #[rstest]

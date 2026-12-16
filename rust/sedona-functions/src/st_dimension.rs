@@ -169,6 +169,10 @@ mod tests {
                 Some(1)
             ]
         );
-        assert_array_equal(&tester.invoke_wkb_array(input_wkt).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_wkb_array(input_wkt).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 }

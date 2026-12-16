@@ -370,6 +370,7 @@ mod tests {
                 &[Some("POINT (1 2)"), None, Some("POINT (3 4)")],
                 &WKB_GEOMETRY,
             ),
+            &WKB_GEOMETRY,
         );
     }
 
@@ -447,7 +448,11 @@ mod tests {
             [Some("OGC:CRS84"), Some("EPSG:3857"), None, None, None],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&tester.invoke_array(array_in).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array(array_in).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 
     #[test]

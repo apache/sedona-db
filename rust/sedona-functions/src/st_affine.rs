@@ -203,7 +203,7 @@ mod tests {
         let result_identity = tester_2d
             .invoke_arrays(prepare_args(points.clone(), m_identity))
             .unwrap();
-        assert_array_equal(&result_identity, &expected_identity);
+        assert_array_equal(&result_identity, &expected_identity, &WKB_GEOMETRY);
 
         // scale transformation
 
@@ -228,7 +228,7 @@ mod tests {
         let result_scale = tester_2d
             .invoke_arrays(prepare_args(points.clone(), m_scale))
             .unwrap();
-        assert_array_equal(&result_scale, &expected_scale);
+        assert_array_equal(&result_scale, &expected_scale, &WKB_GEOMETRY);
 
         // general transformation: x' = a x + b y + xOff, y' = d x + e y + yOff,
         // as in PostGIS (each off-diagonal term on its own row)
@@ -254,7 +254,7 @@ mod tests {
         let result_general = tester_2d
             .invoke_arrays(prepare_args(points.clone(), m_general))
             .unwrap();
-        assert_array_equal(&result_general, &expected_general);
+        assert_array_equal(&result_general, &expected_general, &WKB_GEOMETRY);
 
         // 2D matrix with 3D input (z/m preserved)
         let points_3d = create_array(
@@ -282,7 +282,7 @@ mod tests {
         let result_scale_3d = tester_2d
             .invoke_arrays(prepare_args(points_3d, m_scale))
             .unwrap();
-        assert_array_equal(&result_scale_3d, &expected_scale_3d);
+        assert_array_equal(&result_scale_3d, &expected_scale_3d, &WKB_GEOMETRY);
     }
 
     #[rstest]
@@ -343,7 +343,7 @@ mod tests {
         let result_identity = tester_3d
             .invoke_arrays(prepare_args(points.clone(), m_identity))
             .unwrap();
-        assert_array_equal(&result_identity, &expected_identity);
+        assert_array_equal(&result_identity, &expected_identity, &WKB_GEOMETRY);
 
         // scale transformation
         #[rustfmt::skip]
@@ -368,7 +368,7 @@ mod tests {
         let result_scale = tester_3d
             .invoke_arrays(prepare_args(points.clone(), m_scale))
             .unwrap();
-        assert_array_equal(&result_scale, &expected_scale);
+        assert_array_equal(&result_scale, &expected_scale, &WKB_GEOMETRY);
 
         // general transformation: x' = a x + b y + c z + xOff,
         // y' = d x + e y + f z + yOff, z' = g x + h y + i z + zOff, as in PostGIS
@@ -394,7 +394,7 @@ mod tests {
         let result_general = tester_3d
             .invoke_arrays(prepare_args(points, m_general))
             .unwrap();
-        assert_array_equal(&result_general, &expected_general);
+        assert_array_equal(&result_general, &expected_general, &WKB_GEOMETRY);
 
         // 3D matrix with 2D input (z translation ignored, m preserved)
         let points_2d = create_array(
@@ -430,7 +430,7 @@ mod tests {
         let result_translate = tester_3d
             .invoke_arrays(prepare_args(points_2d, m_translate))
             .unwrap();
-        assert_array_equal(&result_translate, &expected_translate);
+        assert_array_equal(&result_translate, &expected_translate, &WKB_GEOMETRY);
     }
 
     fn prepare_args(wkt: Arc<dyn Array>, mat: &[Option<f64>]) -> Vec<Arc<dyn Array>> {

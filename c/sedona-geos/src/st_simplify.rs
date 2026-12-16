@@ -221,6 +221,7 @@ mod tests {
                 .invoke_wkb_array_scalar(input_wkt_t_scalar, 1.5)
                 .unwrap(),
             &expected_t_scalar,
+            &WKB_GEOMETRY,
         );
 
         let input_wkt_array = vec![
@@ -255,6 +256,7 @@ mod tests {
                 ])
                 .unwrap(),
             &expected_array,
+            &WKB_GEOMETRY,
         );
     }
 

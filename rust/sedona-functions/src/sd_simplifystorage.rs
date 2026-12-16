@@ -549,7 +549,7 @@ mod tests {
         );
 
         let result = tester.invoke_array(initial_array).unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &simplified_type);
 
         // assert_array_equal() may compare geometries rather than bytes, so also check
         // that the bytes are identical to the ISO WKB
@@ -681,7 +681,7 @@ mod tests {
             &[Some("POINT (1 2)"), None, Some("POINT ZM (1 2 3 4)")],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&out, &expected);
+        assert_array_equal(&out, &expected, &WKB_GEOMETRY);
     }
 
     #[test]

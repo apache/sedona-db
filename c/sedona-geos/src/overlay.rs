@@ -172,7 +172,11 @@ mod tests {
             ],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&tester.invoke_array_array(arg1, arg2).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(arg1, arg2).unwrap(),
+            &expected,
+            &WKB_GEOMETRY,
+        );
     }
 
     #[rstest]
@@ -211,7 +215,11 @@ mod tests {
             ],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&tester.invoke_array_array(arg1, arg2).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(arg1, arg2).unwrap(),
+            &expected,
+            &WKB_GEOMETRY,
+        );
     }
 
     #[rstest]
@@ -250,7 +258,11 @@ mod tests {
             ],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&tester.invoke_array_array(arg1, arg2).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(arg1, arg2).unwrap(),
+            &expected,
+            &WKB_GEOMETRY,
+        );
     }
 
     #[rstest]
@@ -292,6 +304,10 @@ mod tests {
             ],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&tester.invoke_array_array(arg1, arg2).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(arg1, arg2).unwrap(),
+            &expected,
+            &WKB_GEOMETRY,
+        );
     }
 }

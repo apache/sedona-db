@@ -171,6 +171,7 @@ mod tests {
         assert_array_equal(
             &tester.invoke_wkb_array_scalar(input_wkt_t2, 2.0).unwrap(),
             &expected_t2,
+            &WKB_GEOMETRY,
         );
 
         // Array processing with tolerance 20.0
@@ -191,6 +192,7 @@ mod tests {
         assert_array_equal(
             &tester.invoke_wkb_array_scalar(input_wkt_t20, 20.0).unwrap(),
             &expected_t20,
+            &WKB_GEOMETRY,
         );
 
         // Test array tolerance input - same geometry with different tolerance values
@@ -227,6 +229,7 @@ mod tests {
                 ])
                 .unwrap(),
             &expected_array,
+            &WKB_GEOMETRY,
         );
     }
 

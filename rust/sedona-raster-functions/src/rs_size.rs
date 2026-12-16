@@ -138,6 +138,6 @@ mod tests {
 
         // Check scalars
         let result = tester.invoke_array(Arc::new(rasters)).unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 }

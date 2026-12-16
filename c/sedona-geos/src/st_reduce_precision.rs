@@ -171,6 +171,7 @@ mod tests {
         assert_array_equal(
             &tester.invoke_wkb_array_scalar(input_wkt, 1.0).unwrap(),
             &expected,
+            &WKB_GEOMETRY,
         );
     }
 

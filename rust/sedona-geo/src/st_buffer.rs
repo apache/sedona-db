@@ -177,7 +177,7 @@ mod tests {
             .invoke_wkb_array_scalar(input_wkt, input_dist)
             .unwrap();
         let envelope_result = envelope_tester.invoke_array(buffer_result).unwrap();
-        assert_array_equal(&envelope_result, &expected_envelope);
+        assert_array_equal(&envelope_result, &expected_envelope, &WKB_GEOMETRY);
     }
 
     #[rstest]
@@ -210,7 +210,7 @@ mod tests {
             .invoke_array_array(create_array(&input_wkt, &sedona_type), input_dist)
             .unwrap();
         let envelope_result = envelope_tester.invoke_array(buffer_result).unwrap();
-        assert_array_equal(&envelope_result, &expected_envelope);
+        assert_array_equal(&envelope_result, &expected_envelope, &WKB_GEOMETRY);
     }
 
     #[test]
@@ -249,7 +249,7 @@ mod tests {
             ],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&buffer_result, &expected);
+        assert_array_equal(&buffer_result, &expected, &WKB_GEOMETRY);
     }
 
     #[test]

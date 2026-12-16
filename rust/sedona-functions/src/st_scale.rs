@@ -174,7 +174,7 @@ mod tests {
         let result_identity_2d = tester_2d
             .invoke_arrays(prepare_args(points_2d.clone(), &[Some(1.0), Some(1.0)]))
             .unwrap();
-        assert_array_equal(&result_identity_2d, &expected_identity_2d);
+        assert_array_equal(&result_identity_2d, &expected_identity_2d, &WKB_GEOMETRY);
 
         let expected_scale_2d = create_array(
             &[
@@ -190,7 +190,7 @@ mod tests {
         let result_scale_2d = tester_2d
             .invoke_arrays(prepare_args(points_2d, &[Some(10.0), Some(20.0)]))
             .unwrap();
-        assert_array_equal(&result_scale_2d, &expected_scale_2d);
+        assert_array_equal(&result_scale_2d, &expected_scale_2d, &WKB_GEOMETRY);
 
         let points_3d = create_array(
             &[
@@ -217,7 +217,11 @@ mod tests {
         let result_scale_2d_on_3d = tester_2d
             .invoke_arrays(prepare_args(points_3d.clone(), &[Some(2.0), Some(3.0)]))
             .unwrap();
-        assert_array_equal(&result_scale_2d_on_3d, &expected_scale_2d_on_3d);
+        assert_array_equal(
+            &result_scale_2d_on_3d,
+            &expected_scale_2d_on_3d,
+            &WKB_GEOMETRY,
+        );
 
         let tester_3d = ScalarUdfTester::new(
             st_scale_udf().into(),
@@ -247,7 +251,7 @@ mod tests {
                 &[Some(1.0), Some(1.0), Some(1.0)],
             ))
             .unwrap();
-        assert_array_equal(&result_identity_3d, &expected_identity_3d);
+        assert_array_equal(&result_identity_3d, &expected_identity_3d, &WKB_GEOMETRY);
 
         let expected_scale_3d = create_array(
             &[
@@ -263,7 +267,7 @@ mod tests {
         let result_scale_3d = tester_3d
             .invoke_arrays(prepare_args(points_3d, &[Some(2.0), Some(3.0), Some(4.0)]))
             .unwrap();
-        assert_array_equal(&result_scale_3d, &expected_scale_3d);
+        assert_array_equal(&result_scale_3d, &expected_scale_3d, &WKB_GEOMETRY);
 
         let points_2d_for_3d = create_array(
             &[
@@ -293,7 +297,11 @@ mod tests {
                 &[Some(2.0), Some(3.0), Some(4.0)],
             ))
             .unwrap();
-        assert_array_equal(&result_scale_3d_on_2d, &expected_scale_3d_on_2d);
+        assert_array_equal(
+            &result_scale_3d_on_2d,
+            &expected_scale_3d_on_2d,
+            &WKB_GEOMETRY,
+        );
     }
 
     fn prepare_args(wkt: Arc<dyn Array>, mat: &[Option<f64>]) -> Vec<Arc<dyn Array>> {

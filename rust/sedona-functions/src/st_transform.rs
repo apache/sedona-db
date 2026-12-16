@@ -498,7 +498,7 @@ mod tests {
         let wkb = create_array(&[None, Some("POINT (79.3871 43.6426)")], &geometry_input);
         let via_wkt = tester.invoke_array_scalar(wkb.clone(), wkt).unwrap();
         let via_code = tester.invoke_array_scalar(wkb, "EPSG:3857").unwrap();
-        assert_array_equal(&via_wkt, &via_code);
+        assert_array_equal(&via_wkt, &via_code, &WKB_GEOMETRY);
     }
 
     #[test]
@@ -529,7 +529,7 @@ mod tests {
         );
         let wkb = create_array(&[None, Some("POINT (79.3871 43.6426)")], &geometry_input);
         let result = tester.invoke_array_scalar(wkb, NAD83ZONE6PROJ).unwrap();
-        assert_array_equal(&result, &expected_array);
+        assert_array_equal(&result, &expected_array, &expected_return_type);
 
         // Invoke with array to argument (returns item CRS)
         let expected_array = create_array_item_crs(
@@ -540,7 +540,7 @@ mod tests {
         let wkb = create_array(&[None, Some("POINT (79.3871 43.6426)")], &geometry_input);
         let crs = create_array!(Utf8, [None, Some(NAD83ZONE6PROJ)]) as ArrayRef;
         let result = tester.invoke_array_array(wkb, crs).unwrap();
-        assert_array_equal(&result, &expected_array);
+        assert_array_equal(&result, &expected_array, &return_type);
     }
 
     #[test]
@@ -608,7 +608,7 @@ mod tests {
         );
         let wkb = create_array(&[None, Some("POINT (79.3871 43.6426)")], &geometry_input);
         let result = tester.invoke_array_scalar(wkb, 2230).unwrap();
-        assert_array_equal(&result, &expected_array);
+        assert_array_equal(&result, &expected_array, &expected_return_type);
 
         // Invoke with array to argument (returns item CRS)
         let expected_array = create_array_item_crs(
@@ -619,7 +619,7 @@ mod tests {
         let wkb = create_array(&[None, Some("POINT (79.3871 43.6426)")], &geometry_input);
         let crs = create_array!(Int32, [None, Some(2230)]) as ArrayRef;
         let result = tester.invoke_array_array(wkb, crs).unwrap();
-        assert_array_equal(&result, &expected_array);
+        assert_array_equal(&result, &expected_array, &return_type);
     }
 
     #[test]
@@ -689,7 +689,7 @@ mod tests {
         let result = tester
             .invoke_array_scalar(array_in, NAD83ZONE6PROJ)
             .unwrap();
-        assert_array_equal(&result, &expected_array);
+        assert_array_equal(&result, &expected_array, &expected_return_type);
 
         // Invoke with array to argument (returns item CRS)
         let expected_array = create_array_item_crs(
@@ -704,7 +704,7 @@ mod tests {
         );
         let crs = create_array!(Utf8, [None, Some(NAD83ZONE6PROJ)]) as ArrayRef;
         let result = tester.invoke_array_array(array_in, crs).unwrap();
-        assert_array_equal(&result, &expected_array);
+        assert_array_equal(&result, &expected_array, &return_type);
     }
 
     #[test]
@@ -791,7 +791,7 @@ mod tests {
         let result = tester
             .invoke_array_array_scalar(array_in, crs_from, NAD83ZONE6PROJ)
             .unwrap();
-        assert_array_equal(&result, &expected_array);
+        assert_array_equal(&result, &expected_array, &expected_return_type);
 
         // Invoke with array to argument (returns item CRS)
         let expected_array = create_array_item_crs(
@@ -805,7 +805,7 @@ mod tests {
         let result = tester
             .invoke_arrays(vec![array_in, crs_from, crs_to])
             .unwrap();
-        assert_array_equal(&result, &expected_array);
+        assert_array_equal(&result, &expected_array, &return_type);
     }
 
     #[rstest]
@@ -883,7 +883,7 @@ mod tests {
         let result = tester
             .invoke_array_scalar(array_in, ScalarValue::Null)
             .unwrap();
-        assert_array_equal(&result, &expected_array);
+        assert_array_equal(&result, &expected_array, &WKB_GEOMETRY);
 
         // This currently has a side effect of working even though there is not
         // valid transform from lnglat() to an unset CRS (because no transformations
@@ -952,7 +952,7 @@ mod tests {
             &WKB_GEOMETRY,
         );
         let result = tester.invoke_array_scalar(array_in.clone(), 0).unwrap();
-        assert_array_equal(&result, &array_in);
+        assert_array_equal(&result, &array_in, &WKB_GEOMETRY);
 
         // This should fail, because there is no valid transform between lnglat()
         // and an unset CRS.

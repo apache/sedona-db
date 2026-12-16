@@ -188,6 +188,7 @@ mod tests {
         assert_array_equal(
             &tester.invoke_arrays(vec![input_wkt, integers]).unwrap(),
             &expected,
+            &sedona_type,
         );
     }
 
@@ -221,6 +222,7 @@ mod tests {
         assert_array_equal(
             &tester.invoke_arrays(vec![input_wkt, integers]).unwrap(),
             &expected,
+            &sedona_type,
         );
     }
 
@@ -267,6 +269,7 @@ mod tests {
         assert_array_equal(
             &tester.invoke_arrays(vec![input_wkt, integers]).unwrap(),
             &expected,
+            &sedona_type,
         );
     }
 
@@ -300,6 +303,7 @@ mod tests {
         assert_array_equal(
             &tester.invoke_arrays(vec![input_wkt, integers]).unwrap(),
             &expected,
+            &sedona_type,
         );
     }
 
@@ -335,6 +339,7 @@ mod tests {
         assert_array_equal(
             &tester.invoke_arrays(vec![input_wkt, integers]).unwrap(),
             &expected,
+            &sedona_type,
         );
     }
 
@@ -370,6 +375,7 @@ mod tests {
         assert_array_equal(
             &tester.invoke_arrays(vec![input_wkt, integers]).unwrap(),
             &expected,
+            &sedona_type,
         );
     }
 
@@ -407,6 +413,7 @@ mod tests {
         assert_array_equal(
             &tester.invoke_arrays(vec![input_wkt, integers]).unwrap(),
             &expected,
+            &sedona_type,
         );
     }
 
