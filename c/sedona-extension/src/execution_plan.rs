@@ -160,8 +160,35 @@ impl ExportedExecutionPlan {
                     Ok("null".to_string())
                 }
             }
+            "fetch" => {
+                let fetch = self
+                    .plan
+                    .fetch()
+                    .map(|limit| {
+                        u64::try_from(limit).map_err(|_| {
+                            sedona_internal_datafusion_err!(
+                                "Fetch limit {} exceeds u64::MAX",
+                                limit
+                            )
+                        })
+                    })
+                    .transpose()?;
+                serde_json::to_string(&fetch).map_err(|e| {
+                    sedona_internal_datafusion_err!("Failed to serialize fetch: {}", e)
+                })
+            }
             _ => exec_err!("Unknown property: {}", property),
         }
+    }
+
+    fn with_fetch(&self, limit: Option<usize>) -> Option<Self> {
+        let plan = self.plan.with_fetch(limit)?;
+        Some(Self {
+            plan,
+            task_context: self.task_context.clone(),
+            runtime: self.runtime.clone(),
+            use_async: self.use_async,
+        })
     }
 
     fn execute(&self, partition: usize) -> Result<SendableRecordBatchStream> {
@@ -191,15 +218,31 @@ impl From<ExportedExecutionPlan> for SedonaCExecutionPlan {
     }
 }
 
+fn is_known_plan_property(property: &str) -> bool {
+    matches!(
+        property,
+        "plan_properties"
+            | "debug_string"
+            | "display_default"
+            | "display_verbose"
+            | "display_tree_render"
+            | "name"
+            | "cardinality_effect"
+            | "maintains_input_order"
+            | "metrics"
+            | "fetch"
+    )
+}
+
 unsafe extern "C" fn c_exec_plan_with_property(
     self_: *const SedonaCExecutionPlan,
     property: *const std::ffi::c_char,
-    _args: *mut SedonaCExecutionPlanArgs,
+    args: *mut SedonaCExecutionPlanArgs,
     out: *mut SedonaCExecutionPlan,
     err: *mut SedonaCError,
 ) -> c_int {
     let property_name = cstr_from_ptr_or_empty(property);
-    if property_name.as_ref() != "clone" {
+    if !matches!(property_name.as_ref(), "clone" | "fetch") {
         set_ffi_error!(err, "Unknown property: {}", property_name);
         return libc::ENOTSUP;
     }
@@ -210,8 +253,52 @@ unsafe extern "C" fn c_exec_plan_with_property(
     debug_assert!(!self_ref.private_data.is_null(), "private_data is null");
     let plan = &*(self_ref.private_data as *const ExportedExecutionPlan);
 
-    std::ptr::write(out, plan.clone().into());
-    ERRNO_OK
+    match property_name.as_ref() {
+        "clone" => {
+            std::ptr::write(out, plan.clone().into());
+            ERRNO_OK
+        }
+        "fetch" => {
+            if args.is_null() {
+                set_ffi_error!(err, "fetch property requires JSON arguments");
+                return libc::EINVAL;
+            }
+            let args_ref = &*args;
+            if args_ref.args.is_null() || args_ref.args_len == 0 {
+                set_ffi_error!(err, "fetch property requires non-empty JSON arguments");
+                return libc::EINVAL;
+            }
+            let args_slice = std::slice::from_raw_parts(args_ref.args, args_ref.args_len);
+            let fetch_args: FetchArgs = match serde_json::from_slice(args_slice) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    set_ffi_error!(err, "Failed to parse fetch args: {}", e);
+                    return libc::EINVAL;
+                }
+            };
+            let limit = match fetch_args.fetch {
+                Some(value) => match usize::try_from(value) {
+                    Ok(limit) => Some(limit),
+                    Err(_) => {
+                        set_ffi_error!(err, "Fetch limit {} exceeds usize::MAX", value);
+                        return libc::EINVAL;
+                    }
+                },
+                None => None,
+            };
+            match plan.with_fetch(limit) {
+                Some(updated) => {
+                    std::ptr::write(out, updated.into());
+                    ERRNO_OK
+                }
+                None => {
+                    set_ffi_error!(err, "ExecutionPlan does not support fetch");
+                    libc::ENOTSUP
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
 }
 
 unsafe extern "C" fn c_exec_plan_get_schema(
@@ -245,18 +332,7 @@ unsafe extern "C" fn c_exec_plan_get_property_schema(
     err: *mut SedonaCError,
 ) -> c_int {
     let property_name = cstr_from_ptr_or_empty(property);
-    if !matches!(
-        property_name.as_ref(),
-        "plan_properties"
-            | "debug_string"
-            | "display_default"
-            | "display_verbose"
-            | "display_tree_render"
-            | "name"
-            | "cardinality_effect"
-            | "maintains_input_order"
-            | "metrics"
-    ) {
+    if !is_known_plan_property(property_name.as_ref()) {
         set_ffi_error!(err, "Unknown property: {}", property_name);
         return libc::ENOTSUP;
     }
@@ -284,18 +360,7 @@ unsafe extern "C" fn c_exec_plan_get_property(
     err: *mut SedonaCError,
 ) -> c_int {
     let property_name = cstr_from_ptr_or_empty(property);
-    if !matches!(
-        property_name.as_ref(),
-        "plan_properties"
-            | "debug_string"
-            | "display_default"
-            | "display_verbose"
-            | "display_tree_render"
-            | "name"
-            | "cardinality_effect"
-            | "maintains_input_order"
-            | "metrics"
-    ) {
+    if !is_known_plan_property(property_name.as_ref()) {
         set_ffi_error!(err, "Unknown property: {}", property_name);
         return libc::ENOTSUP;
     }
@@ -443,6 +508,9 @@ pub struct ImportedSedonaCExec {
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     name: String,
+    /// `None` if the foreign plan does not expose the `"fetch"` property;
+    /// otherwise `Some(current_fetch)`.
+    fetch_state: Option<Option<usize>>,
     /// Stored as Arc so it can be cloned for each partition execution.
     cancel_checker: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Interval for periodic cancellation checking during stream consumption.
@@ -494,11 +562,28 @@ impl ImportedSedonaCExec {
         let inner_name = get_plan_string_property(&inner, "name").unwrap_or_default();
         let name = format!("ImportedSedonaCExec<{}>", inner_name);
 
+        // Probe the optional "fetch" property; older providers without it return
+        // ENOTSUP (or EINVAL) and fall back safely to None.
+        let mut fetch_state = get_plan_property::<Option<u64>, ()>(&inner, "fetch", None)
+            .ok()
+            .and_then(|opt| opt.map(usize::try_from).transpose().ok());
+
+        // DataFusion's LimitPushdown assumes any plan returning `fetch().is_some()`
+        // can also tighten its fetch via `with_fetch` (otherwise it marks the limit
+        // satisfied and drops an enclosing tighter GlobalLimitExec). Only expose a
+        // non-None fetch when the foreign plan supports the complete operation.
+        if let Some(Some(limit)) = fetch_state {
+            if !supports_with_fetch_roundtrip(&inner, limit) {
+                fetch_state = None;
+            }
+        }
+
         Ok(Self {
             inner,
             schema,
             properties: Arc::new(properties),
             name,
+            fetch_state,
             cancel_checker: None,
             check_interval: None,
             use_async: true,
@@ -629,9 +714,66 @@ impl ExecutionPlan for ImportedSedonaCExec {
     }
 
     fn supports_limit_pushdown(&self) -> bool {
-        // A limit cannot be pushed through this opaque leaf until with_fetch is
-        // wired across the execution plan ABI.
+        // ImportedSedonaCExec is an opaque leaf with zero visible children.
+        // Returning `true` would cause DataFusion's LimitPushdown to remove an
+        // enclosing LimitExec and push into zero children instead of calling
+        // `with_fetch`. Leaf limit pushdown is handled via `with_fetch`/`fetch`.
         false
+    }
+
+    fn fetch(&self) -> Option<usize> {
+        self.fetch_state.flatten()
+    }
+
+    fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        // Only perform fetch pushdown when the foreign plan supports both
+        // reading the fetch property and creating a fetching plan.
+        self.fetch_state?;
+        let with_property = self.inner.with_property?;
+
+        let fetch = match limit {
+            Some(n) => Some(u64::try_from(n).ok()?),
+            None => None,
+        };
+        let args = FetchArgs { fetch };
+        let args_bytes = serde_json::to_vec(&args).ok()?;
+
+        let mut ffi_args = SedonaCExecutionPlanArgs {
+            args: args_bytes.as_ptr(),
+            args_len: args_bytes.len(),
+            exec_plans: std::ptr::null(),
+            num_exec_plans: 0,
+            exprs: std::ptr::null(),
+            num_exprs: 0,
+            reserved: null_mut(),
+        };
+
+        let mut updated = SedonaCExecutionPlan::default();
+        let mut err = SedonaCError::default();
+        let code = unsafe {
+            with_property(
+                &self.inner,
+                c"fetch".as_ptr(),
+                &mut ffi_args,
+                &mut updated,
+                &mut err,
+            )
+        };
+        if code != ERRNO_OK {
+            return None;
+        }
+
+        let mut imported = Self::try_new(updated).ok()?;
+        match (limit, imported.fetch_state) {
+            (Some(requested), Some(Some(actual))) if actual <= requested => {}
+            (None, Some(None)) => {}
+            _ => return None,
+        }
+
+        imported.cancel_checker = self.cancel_checker.clone();
+        imported.check_interval = self.check_interval;
+        imported.use_async = self.use_async;
+        Some(Arc::new(imported))
     }
 
     fn execute(
@@ -727,6 +869,64 @@ pub struct ExecuteArgs {
     pub partition: usize,
 }
 
+fn deserialize_required_option_u64<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<u64>::deserialize(deserializer)
+}
+
+fn supports_with_fetch_roundtrip(inner: &SedonaCExecutionPlan, limit: usize) -> bool {
+    let Some(with_property) = inner.with_property else {
+        return false;
+    };
+    let probe_limit = limit.saturating_sub(1);
+    let Ok(probe_u64) = u64::try_from(probe_limit) else {
+        return false;
+    };
+    let Ok(args_bytes) = serde_json::to_vec(&FetchArgs {
+        fetch: Some(probe_u64),
+    }) else {
+        return false;
+    };
+    let mut ffi_args = SedonaCExecutionPlanArgs {
+        args: args_bytes.as_ptr(),
+        args_len: args_bytes.len(),
+        exec_plans: std::ptr::null(),
+        num_exec_plans: 0,
+        exprs: std::ptr::null(),
+        num_exprs: 0,
+        reserved: null_mut(),
+    };
+    let mut probed = SedonaCExecutionPlan::default();
+    let mut err = SedonaCError::default();
+    let code = unsafe {
+        with_property(
+            inner,
+            c"fetch".as_ptr(),
+            &mut ffi_args,
+            &mut probed,
+            &mut err,
+        )
+    };
+    if code != ERRNO_OK || probed.release.is_none() {
+        return false;
+    }
+    matches!(
+        get_plan_property::<Option<u64>, ()>(&probed, "fetch", None),
+        Ok(Some(actual)) if actual <= probe_u64
+    )
+}
+
+/// Arguments for setting or clearing a plan's fetch limit via `with_property("fetch")`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FetchArgs {
+    #[serde(deserialize_with = "deserialize_required_option_u64")]
+    pub fetch: Option<u64>,
+}
+
 /// Properties of an execution plan serialized across FFI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanPropertiesArgs {
@@ -795,17 +995,29 @@ impl PlanPropertiesArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::table_provider::{ExportedTableProvider, ImportedTableProvider};
     use arrow_array::{Int32Array, RecordBatch};
     use arrow_schema::{DataType, Field};
-    use datafusion::physical_optimizer::{limit_pushdown::LimitPushdown, PhysicalOptimizerRule};
+    use async_trait::async_trait;
+    use datafusion::datasource::{memory::MemorySourceConfig, source::DataSourceExec};
+    use datafusion::physical_optimizer::{
+        ensure_requirements::EnsureRequirements, limit_pushdown::LimitPushdown,
+        PhysicalOptimizerRule,
+    };
+    use datafusion::prelude::SessionContext;
+    use datafusion_catalog::{Session, TableProvider};
     use datafusion_common::assert_batches_eq;
+    use datafusion_expr::{Expr, TableType};
     use datafusion_physical_plan::{
-        limit::GlobalLimitExec,
+        coalesce_partitions::CoalescePartitionsExec,
+        limit::{GlobalLimitExec, LocalLimitExec},
         metrics::{ExecutionPlanMetricsSet, MetricBuilder},
         stream::RecordBatchStreamAdapter,
     };
     use futures::{future, pin_mut, stream, StreamExt};
+    use std::ffi::c_char;
     use std::fmt::Formatter;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A dummy ExecutionPlan with fixed, predictable values for testing FFI roundtrip.
     #[derive(Debug)]
@@ -1658,6 +1870,749 @@ ImportedSedonaCExec
                 err.to_string().contains("cancelled"),
                 "expected cancellation error, got: {err}"
             );
+        });
+    }
+
+    fn make_memory_exec(partitions: Vec<Vec<i32>>, fetch: Option<usize>) -> Arc<dyn ExecutionPlan> {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let partition_batches: Vec<Vec<RecordBatch>> = partitions
+            .into_iter()
+            .map(|ids| {
+                let batch =
+                    RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(ids))])
+                        .unwrap();
+                vec![batch]
+            })
+            .collect();
+        let source = MemorySourceConfig::try_new(&partition_batches, schema, None)
+            .unwrap()
+            .with_limit(fetch);
+        DataSourceExec::from_data_source(source)
+    }
+
+    fn collect_sorted_ids(
+        plan: Arc<dyn ExecutionPlan>,
+        task_ctx: Arc<TaskContext>,
+        runtime: &RuntimeHandle,
+    ) -> Vec<i32> {
+        let batches = runtime
+            .block_on(datafusion_physical_plan::collect(plan, task_ctx))
+            .unwrap();
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn test_fetch_property_roundtrip() {
+        let runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+        let exec = make_memory_exec(vec![vec![1, 2, 3, 4, 5]], Some(2));
+        let exported = ExportedExecutionPlan::new(exec, task_ctx, runtime);
+        let imported = ImportedSedonaCExec::try_new(exported.into()).unwrap();
+
+        assert_eq!(imported.fetch(), Some(2));
+    }
+
+    #[test]
+    fn test_with_fetch_creates_separately_owned_plan_without_mutating_original() {
+        let runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+        let exec = make_memory_exec(vec![vec![1, 2, 3, 4, 5]], None);
+        let exported = ExportedExecutionPlan::new(exec, task_ctx.clone(), runtime.clone());
+        let original = ImportedSedonaCExec::try_new(exported.into()).unwrap();
+
+        assert_eq!(original.fetch(), None);
+        let limited = original
+            .with_fetch(Some(2))
+            .expect("foreign DataSourceExec should support with_fetch");
+        assert_eq!(limited.fetch(), Some(2));
+        assert_eq!(original.fetch(), None);
+
+        // Original remains unmodified and produces all rows.
+        assert_eq!(
+            collect_sorted_ids(Arc::new(original), task_ctx.clone(), &runtime),
+            vec![1, 2, 3, 4, 5]
+        );
+        // Separately owned limited plan remains valid after original is dropped.
+        assert_eq!(
+            collect_sorted_ids(limited.clone(), task_ctx.clone(), &runtime),
+            vec![1, 2]
+        );
+
+        // Clearing fetch via with_fetch(None) restores all rows.
+        let cleared = limited
+            .with_fetch(None)
+            .expect("foreign DataSourceExec should support clearing fetch");
+        assert_eq!(cleared.fetch(), None);
+        assert_eq!(
+            collect_sorted_ids(cleared, task_ctx, &runtime),
+            vec![1, 2, 3, 4, 5]
+        );
+    }
+
+    #[test]
+    fn test_limit_pushdown_across_abi_single_and_multi_partition() {
+        let runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+
+        // Single-partition plan: GlobalLimitExec is absorbed into ImportedSedonaCExec.
+        let single_exec = make_memory_exec(vec![vec![1, 2, 3, 4, 5]], None);
+        let single_imported = Arc::new(
+            ImportedSedonaCExec::try_new(
+                ExportedExecutionPlan::new(single_exec, task_ctx.clone(), runtime.clone()).into(),
+            )
+            .unwrap(),
+        );
+        let single_limited: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(single_imported, 0, Some(2)));
+        let single_opt = LimitPushdown::new()
+            .optimize(single_limited, &ConfigOptions::new())
+            .unwrap();
+        assert_eq!(single_opt.fetch(), Some(2));
+        assert!(
+            !displayable(single_opt.as_ref())
+                .indent(false)
+                .to_string()
+                .contains("LimitExec"),
+            "single-partition limit should be absorbed into imported leaf"
+        );
+        assert_eq!(
+            collect_sorted_ids(single_opt, task_ctx.clone(), &runtime),
+            vec![1, 2]
+        );
+
+        // Multi-partition plan: EnsureRequirements + LimitPushdown pushes fetch
+        // into both CoalescePartitionsExec and ImportedSedonaCExec.
+        let multi_exec = make_memory_exec(
+            vec![vec![1, 2, 3, 4], vec![11, 12, 13, 14], vec![21, 22, 23, 24]],
+            None,
+        );
+        let multi_imported = Arc::new(
+            ImportedSedonaCExec::try_new(
+                ExportedExecutionPlan::new(multi_exec, task_ctx.clone(), runtime.clone()).into(),
+            )
+            .unwrap(),
+        );
+        let multi_limited: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(
+            Arc::new(CoalescePartitionsExec::new(multi_imported)),
+            0,
+            Some(2),
+        ));
+        let multi_opt = LimitPushdown::new()
+            .optimize(multi_limited, &ConfigOptions::new())
+            .unwrap();
+        assert_eq!(multi_opt.fetch(), Some(2));
+        assert_eq!(multi_opt.children().len(), 1);
+        assert_eq!(multi_opt.children()[0].fetch(), Some(2));
+        let rows = collect_sorted_ids(multi_opt, task_ctx, &runtime);
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn test_limit_pushdown_offset_zero_and_local_limit_multi_partition() {
+        let runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+        let config = ConfigOptions::new();
+
+        // Single-partition OFFSET + LIMIT: fetch pushed as skip + fetch, GlobalLimitExec retained.
+        let single_exec = make_memory_exec(vec![vec![1, 2, 3, 4, 5, 6]], None);
+        let single_imported = Arc::new(
+            ImportedSedonaCExec::try_new(
+                ExportedExecutionPlan::new(single_exec, task_ctx.clone(), runtime.clone()).into(),
+            )
+            .unwrap(),
+        );
+        let single_offset: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(single_imported, 2, Some(3)));
+        let single_opt = LimitPushdown::new()
+            .optimize(single_offset, &config)
+            .unwrap();
+        assert_eq!(single_opt.children().len(), 1);
+        assert_eq!(single_opt.children()[0].fetch(), Some(5));
+        assert_eq!(
+            collect_sorted_ids(single_opt, task_ctx.clone(), &runtime),
+            vec![3, 4, 5]
+        );
+
+        // Single-partition LIMIT 0.
+        let zero_exec = make_memory_exec(vec![vec![1, 2, 3]], None);
+        let zero_imported = Arc::new(
+            ImportedSedonaCExec::try_new(
+                ExportedExecutionPlan::new(zero_exec, task_ctx.clone(), runtime.clone()).into(),
+            )
+            .unwrap(),
+        );
+        let zero_limited: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(zero_imported, 0, Some(0)));
+        let zero_opt = LimitPushdown::new()
+            .optimize(zero_limited, &config)
+            .unwrap();
+        assert_eq!(zero_opt.fetch(), Some(0));
+        assert!(collect_sorted_ids(zero_opt, task_ctx.clone(), &runtime).is_empty());
+
+        // Multi-partition EnsureRequirements + LimitPushdown with OFFSET + LIMIT.
+        let multi_exec = make_memory_exec(
+            vec![vec![1, 2, 3, 4], vec![11, 12, 13, 14], vec![21, 22, 23, 24]],
+            None,
+        );
+        let multi_imported = Arc::new(
+            ImportedSedonaCExec::try_new(
+                ExportedExecutionPlan::new(multi_exec, task_ctx.clone(), runtime.clone()).into(),
+            )
+            .unwrap(),
+        );
+        let multi_offset: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(multi_imported, 2, Some(3)));
+        let multi_enforced = EnsureRequirements::new()
+            .optimize(multi_offset, &config)
+            .unwrap();
+        let multi_opt = LimitPushdown::new()
+            .optimize(multi_enforced, &config)
+            .unwrap();
+        // GlobalLimitExec(skip=2, fetch=3) -> CoalescePartitionsExec(fetch=5) -> ImportedSedonaCExec(fetch=5)
+        let coalesce = &multi_opt.children()[0];
+        assert_eq!(coalesce.fetch(), Some(5));
+        assert_eq!(coalesce.children()[0].fetch(), Some(5));
+        assert_eq!(
+            collect_sorted_ids(multi_opt, task_ctx.clone(), &runtime).len(),
+            3
+        );
+
+        // Multi-partition LocalLimitExec is absorbed directly into ImportedSedonaCExec.
+        let local_exec = make_memory_exec(
+            vec![vec![1, 2, 3, 4], vec![11, 12, 13, 14], vec![21, 22, 23, 24]],
+            None,
+        );
+        let local_imported = Arc::new(
+            ImportedSedonaCExec::try_new(
+                ExportedExecutionPlan::new(local_exec, task_ctx.clone(), runtime.clone()).into(),
+            )
+            .unwrap(),
+        );
+        let local_limited: Arc<dyn ExecutionPlan> =
+            Arc::new(LocalLimitExec::new(local_imported, 2));
+        let local_opt = LimitPushdown::new()
+            .optimize(local_limited, &config)
+            .unwrap();
+        assert_eq!(local_opt.fetch(), Some(2));
+        assert!(
+            !displayable(local_opt.as_ref())
+                .indent(false)
+                .to_string()
+                .contains("LimitExec"),
+            "LocalLimitExec should be absorbed into multi-partition imported leaf"
+        );
+        assert_eq!(
+            collect_sorted_ids(local_opt, task_ctx, &runtime),
+            vec![1, 2, 11, 12, 21, 22]
+        );
+    }
+
+    #[test]
+    fn test_with_fetch_preserves_wrapper_options_and_double_roundtrips() {
+        let runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+        let exec = make_memory_exec(vec![vec![1, 2, 3, 4, 5]], None);
+        let exported = ExportedExecutionPlan::new(exec, task_ctx.clone(), runtime.clone())
+            .with_async_execution(false);
+        let imported = ImportedSedonaCExec::try_new(exported.into())
+            .unwrap()
+            .with_async_execution(false)
+            .with_cancel_checker(|| true)
+            .with_check_interval(Duration::from_secs(60));
+
+        let limited = imported
+            .with_fetch(Some(2))
+            .expect("with_fetch should succeed");
+        let limited_imported = limited
+            .downcast_ref::<ImportedSedonaCExec>()
+            .expect("with_fetch should return ImportedSedonaCExec");
+        assert!(!limited_imported.use_async);
+        assert!(limited_imported.cancel_checker.is_some());
+        assert_eq!(
+            limited_imported.check_interval,
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(limited_imported.fetch(), Some(2));
+
+        // Double FFI roundtrip preserves fetch and with_fetch.
+        let re_exported =
+            ExportedExecutionPlan::new(limited.clone(), task_ctx.clone(), runtime.clone());
+        let re_imported = ImportedSedonaCExec::try_new(re_exported.into()).unwrap();
+        assert_eq!(re_imported.fetch(), Some(2));
+        assert!(!re_imported.supports_limit_pushdown());
+        let tightened = re_imported
+            .with_fetch(Some(1))
+            .expect("double-roundtripped plan should support with_fetch");
+        assert_eq!(tightened.fetch(), Some(1));
+        assert_eq!(collect_sorted_ids(tightened, task_ctx, &runtime), vec![1]);
+    }
+
+    #[test]
+    fn test_with_property_fetch_validation_and_unsupported_plan() {
+        let runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+
+        // Unsupported underlying plan (DummyExec) returns ENOTSUP and leaves out untouched.
+        let dummy = Arc::new(DummyExec::new());
+        let dummy_ffi: SedonaCExecutionPlan =
+            ExportedExecutionPlan::new(dummy, task_ctx.clone(), runtime.clone()).into();
+        let valid_args = br#"{"fetch":2}"#;
+        let mut ffi_args = SedonaCExecutionPlanArgs {
+            args: valid_args.as_ptr(),
+            args_len: valid_args.len(),
+            exec_plans: std::ptr::null(),
+            num_exec_plans: 0,
+            exprs: std::ptr::null(),
+            num_exprs: 0,
+            reserved: null_mut(),
+        };
+        let mut out = SedonaCExecutionPlan::default();
+        let mut err = SedonaCError::default();
+        let code = unsafe {
+            dummy_ffi.with_property.unwrap()(
+                &dummy_ffi,
+                c"fetch".as_ptr(),
+                &mut ffi_args,
+                &mut out,
+                &mut err,
+            )
+        };
+        assert_eq!(code, libc::ENOTSUP);
+        assert!(out.release.is_none());
+
+        // Supported plan rejects null/empty/malformed args with EINVAL and leaves out untouched.
+        let mem = make_memory_exec(vec![vec![1, 2, 3]], None);
+        let mem_ffi: SedonaCExecutionPlan =
+            ExportedExecutionPlan::new(mem, task_ctx, runtime).into();
+
+        // NULL args pointer
+        let mut out = SedonaCExecutionPlan::default();
+        let mut err = SedonaCError::default();
+        let code = unsafe {
+            mem_ffi.with_property.unwrap()(
+                &mem_ffi,
+                c"fetch".as_ptr(),
+                std::ptr::null_mut(),
+                &mut out,
+                &mut err,
+            )
+        };
+        assert_eq!(code, libc::EINVAL);
+        assert!(out.release.is_none());
+
+        // Empty / invalid JSON payloads
+        for bad_payload in [
+            b"".as_slice(),
+            b"{}",
+            b"not json",
+            b"{\"fetch\":-1}",
+            b"{\"fetch\":\"2\"}",
+            b"{\"fetch\":1.5}",
+            b"2",
+        ] {
+            let mut bad_args = SedonaCExecutionPlanArgs {
+                args: if bad_payload.is_empty() {
+                    std::ptr::null()
+                } else {
+                    bad_payload.as_ptr()
+                },
+                args_len: bad_payload.len(),
+                exec_plans: std::ptr::null(),
+                num_exec_plans: 0,
+                exprs: std::ptr::null(),
+                num_exprs: 0,
+                reserved: null_mut(),
+            };
+            let mut out = SedonaCExecutionPlan::default();
+            let mut err = SedonaCError::default();
+            let code = unsafe {
+                mem_ffi.with_property.unwrap()(
+                    &mem_ffi,
+                    c"fetch".as_ptr(),
+                    &mut bad_args,
+                    &mut out,
+                    &mut err,
+                )
+            };
+            assert_eq!(
+                code,
+                libc::EINVAL,
+                "expected EINVAL for payload {:?}",
+                std::str::from_utf8(bad_payload)
+            );
+            assert!(out.release.is_none());
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ForeignFetchMode {
+        LegacyEnotsup,
+        LegacyPre1511EinvalNoWithProperty,
+        WithPropertyOnlyNoGetter,
+        GetterOnlyNoWithProperty,
+        WithPropertyReturnsNullRelease,
+        WithPropertyIgnoresLimit,
+    }
+
+    struct CustomFetchForeignPlan {
+        inner: SedonaCExecutionPlan,
+        mode: ForeignFetchMode,
+        releases: Arc<AtomicUsize>,
+    }
+
+    impl CustomFetchForeignPlan {
+        fn into_ffi(self) -> SedonaCExecutionPlan {
+            let with_property = match self.mode {
+                ForeignFetchMode::LegacyPre1511EinvalNoWithProperty => None,
+                _ => Some(custom_fetch_with_property as unsafe extern "C" fn(_, _, _, _, _) -> _),
+            };
+            let boxed = Box::new(self);
+            SedonaCExecutionPlan {
+                get_schema: Some(custom_fetch_get_schema),
+                get_property_schema: Some(custom_fetch_get_property_schema),
+                get_property: Some(custom_fetch_get_property),
+                with_property,
+                execute: Some(custom_fetch_execute),
+                execute_async: None,
+                reserved: null_mut(),
+                release: Some(custom_fetch_release),
+                private_data: Box::into_raw(boxed) as *mut c_void,
+            }
+        }
+    }
+
+    unsafe extern "C" fn custom_fetch_get_schema(
+        self_: *const SedonaCExecutionPlan,
+        out: *mut FFI_ArrowSchema,
+        err: *mut SedonaCError,
+    ) -> c_int {
+        let state = &*((*self_).private_data as *const CustomFetchForeignPlan);
+        (state.inner.get_schema.unwrap())(&state.inner, out, err)
+    }
+
+    unsafe extern "C" fn custom_fetch_get_property_schema(
+        self_: *const SedonaCExecutionPlan,
+        property: *const c_char,
+        out: *mut FFI_ArrowSchema,
+        err: *mut SedonaCError,
+    ) -> c_int {
+        let state = &*((*self_).private_data as *const CustomFetchForeignPlan);
+        let prop = cstr_from_ptr_or_empty(property);
+        if prop.as_ref() == "fetch" {
+            match state.mode {
+                ForeignFetchMode::LegacyEnotsup | ForeignFetchMode::WithPropertyOnlyNoGetter => {
+                    set_ffi_error!(err, "Unknown property: fetch");
+                    return libc::ENOTSUP;
+                }
+                ForeignFetchMode::LegacyPre1511EinvalNoWithProperty => {
+                    // Pre-#1511 returned Utf8 for unknown properties in get_property_schema.
+                    return crate::utils::write_utf8_property_schema(out, err);
+                }
+                _ => {}
+            }
+        }
+        (state.inner.get_property_schema.unwrap())(&state.inner, property, out, err)
+    }
+
+    unsafe extern "C" fn custom_fetch_get_property(
+        self_: *const SedonaCExecutionPlan,
+        property: *const c_char,
+        args: *mut SedonaCExecutionPlanArgs,
+        out: *mut arrow_array::ffi::FFI_ArrowArray,
+        err: *mut SedonaCError,
+    ) -> c_int {
+        let state = &*((*self_).private_data as *const CustomFetchForeignPlan);
+        let prop = cstr_from_ptr_or_empty(property);
+        if prop.as_ref() == "fetch" {
+            match state.mode {
+                ForeignFetchMode::LegacyEnotsup | ForeignFetchMode::WithPropertyOnlyNoGetter => {
+                    set_ffi_error!(err, "Unknown property: fetch");
+                    return libc::ENOTSUP;
+                }
+                ForeignFetchMode::LegacyPre1511EinvalNoWithProperty => {
+                    set_ffi_error!(err, "Unknown property: fetch");
+                    return libc::EINVAL;
+                }
+                _ => {}
+            }
+        }
+        (state.inner.get_property.unwrap())(&state.inner, property, args, out, err)
+    }
+
+    unsafe extern "C" fn custom_fetch_with_property(
+        self_: *const SedonaCExecutionPlan,
+        property: *const c_char,
+        args: *mut SedonaCExecutionPlanArgs,
+        out: *mut SedonaCExecutionPlan,
+        err: *mut SedonaCError,
+    ) -> c_int {
+        let state = &*((*self_).private_data as *const CustomFetchForeignPlan);
+        let prop = cstr_from_ptr_or_empty(property);
+        if prop.as_ref() == "fetch" {
+            match state.mode {
+                ForeignFetchMode::LegacyEnotsup | ForeignFetchMode::GetterOnlyNoWithProperty => {
+                    set_ffi_error!(err, "Unknown property: fetch");
+                    return libc::ENOTSUP;
+                }
+                ForeignFetchMode::WithPropertyReturnsNullRelease => {
+                    std::ptr::write(out, SedonaCExecutionPlan::default());
+                    return ERRNO_OK;
+                }
+                ForeignFetchMode::WithPropertyIgnoresLimit => {
+                    // Clone without applying the requested fetch limit.
+                    let mut cloned = SedonaCExecutionPlan::default();
+                    let mut empty_args = SedonaCExecutionPlanArgs::default();
+                    let code = (state.inner.with_property.unwrap())(
+                        &state.inner,
+                        c"clone".as_ptr(),
+                        &mut empty_args,
+                        &mut cloned,
+                        err,
+                    );
+                    if code == ERRNO_OK {
+                        let wrapped = CustomFetchForeignPlan {
+                            inner: cloned,
+                            mode: state.mode,
+                            releases: state.releases.clone(),
+                        }
+                        .into_ffi();
+                        std::ptr::write(out, wrapped);
+                    }
+                    return code;
+                }
+                _ => {}
+            }
+        }
+        (state.inner.with_property.unwrap())(&state.inner, property, args, out, err)
+    }
+
+    unsafe extern "C" fn custom_fetch_execute(
+        self_: *const SedonaCExecutionPlan,
+        args: *mut SedonaCExecutionPlanArgs,
+        out: *mut FFI_ArrowArrayStream,
+        err: *mut SedonaCError,
+    ) -> c_int {
+        let state = &*((*self_).private_data as *const CustomFetchForeignPlan);
+        (state.inner.execute.unwrap())(&state.inner, args, out, err)
+    }
+
+    unsafe extern "C" fn custom_fetch_release(self_: *mut SedonaCExecutionPlan) {
+        if !(*self_).private_data.is_null() {
+            let state = Box::from_raw((*self_).private_data as *mut CustomFetchForeignPlan);
+            state.releases.fetch_add(1, Ordering::SeqCst);
+            (*self_).private_data = null_mut();
+        }
+        (*self_).release = None;
+    }
+
+    #[test]
+    fn test_legacy_and_partial_foreign_providers_fall_back_safely() {
+        let runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+        let config = ConfigOptions::new();
+
+        for (mode, initial_fetch, expected_fetch) in [
+            (ForeignFetchMode::LegacyEnotsup, Some(3), None),
+            (
+                ForeignFetchMode::LegacyPre1511EinvalNoWithProperty,
+                Some(3),
+                None,
+            ),
+            (ForeignFetchMode::WithPropertyOnlyNoGetter, Some(3), None),
+            (ForeignFetchMode::GetterOnlyNoWithProperty, Some(3), None),
+            (ForeignFetchMode::WithPropertyReturnsNullRelease, None, None),
+            (ForeignFetchMode::WithPropertyIgnoresLimit, None, None),
+            (ForeignFetchMode::WithPropertyIgnoresLimit, Some(3), None),
+        ] {
+            let releases = Arc::new(AtomicUsize::new(0));
+            let exec = make_memory_exec(vec![vec![1, 2, 3, 4, 5]], initial_fetch);
+            let inner: SedonaCExecutionPlan =
+                ExportedExecutionPlan::new(exec, task_ctx.clone(), runtime.clone()).into();
+            let foreign = CustomFetchForeignPlan {
+                inner,
+                mode,
+                releases: releases.clone(),
+            }
+            .into_ffi();
+
+            let imported = ImportedSedonaCExec::try_new(foreign).unwrap();
+            assert_eq!(imported.fetch(), expected_fetch);
+            assert!(!imported.supports_limit_pushdown());
+            assert!(matches!(
+                imported.cardinality_effect(),
+                CardinalityEffect::Unknown
+            ));
+            assert!(
+                imported.with_fetch(Some(2)).is_none(),
+                "incomplete foreign provider must not advertise/apply with_fetch"
+            );
+
+            // When a misbehaving provider returned a handle that ignored the limit,
+            // rejecting it must release the returned handle immediately without leaking.
+            if matches!(mode, ForeignFetchMode::WithPropertyIgnoresLimit) {
+                assert_eq!(releases.load(Ordering::SeqCst), 1);
+            }
+
+            let limited: Arc<dyn ExecutionPlan> =
+                Arc::new(GlobalLimitExec::new(Arc::new(imported), 0, Some(2)));
+            let optimized = LimitPushdown::new().optimize(limited, &config).unwrap();
+            assert!(
+                displayable(optimized.as_ref())
+                    .indent(false)
+                    .to_string()
+                    .contains("LimitExec"),
+                "limit must stay above an incomplete/legacy foreign plan"
+            );
+            assert_eq!(
+                collect_sorted_ids(optimized, task_ctx.clone(), &runtime),
+                vec![1, 2]
+            );
+        }
+
+        // Also verify rejecting a misbehaving provider that ignores clearing fetch (`None`).
+        {
+            let releases = Arc::new(AtomicUsize::new(0));
+            let exec = make_memory_exec(vec![vec![1, 2, 3, 4, 5]], Some(5));
+            let inner: SedonaCExecutionPlan =
+                ExportedExecutionPlan::new(exec, task_ctx.clone(), runtime.clone()).into();
+            let foreign = CustomFetchForeignPlan {
+                inner,
+                mode: ForeignFetchMode::WithPropertyIgnoresLimit,
+                releases: releases.clone(),
+            }
+            .into_ffi();
+            // try_new probes tightening and disables fetch support on this misbehaving provider,
+            // releasing the probed handle without leaking.
+            let imported = ImportedSedonaCExec::try_new(foreign).unwrap();
+            assert_eq!(imported.fetch(), None);
+            assert_eq!(releases.load(Ordering::SeqCst), 1);
+            assert!(imported.with_fetch(None).is_none());
+        }
+    }
+
+    #[derive(Debug)]
+    struct MultiPartitionNoScanLimitProvider {
+        schema: SchemaRef,
+        partitions: Vec<Vec<RecordBatch>>,
+    }
+
+    #[async_trait]
+    impl TableProvider for MultiPartitionNoScanLimitProvider {
+        fn schema(&self) -> SchemaRef {
+            self.schema.clone()
+        }
+
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+
+        async fn scan(
+            &self,
+            _state: &dyn Session,
+            projection: Option<&Vec<usize>>,
+            _filters: &[Expr],
+            _limit: Option<usize>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            // Intentionally ignore `limit` during logical scan planning so that
+            // physical LimitPushdown must push fetch via ImportedSedonaCExec::with_fetch.
+            let source = MemorySourceConfig::try_new(
+                &self.partitions,
+                self.schema.clone(),
+                projection.cloned(),
+            )?;
+            Ok(DataSourceExec::from_data_source(source))
+        }
+    }
+
+    #[test]
+    fn test_sql_limit_pushdown_across_ffi_table_provider_multi_partition() {
+        let runtime = test_runtime();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let partitions: Vec<Vec<RecordBatch>> = [
+            vec![1, 2, 3, 4, 5],
+            vec![11, 12, 13, 14, 15],
+            vec![21, 22, 23, 24, 25],
+        ]
+        .into_iter()
+        .map(|ids| {
+            vec![
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(ids))])
+                    .unwrap(),
+            ]
+        })
+        .collect();
+
+        let provider = Arc::new(MultiPartitionNoScanLimitProvider { schema, partitions });
+        let producer_ctx = SessionContext::new();
+        let exported =
+            ExportedTableProvider::new(provider, Arc::new(producer_ctx.state()), runtime.clone());
+        let imported = ImportedTableProvider::try_new(exported.into(), runtime.clone()).unwrap();
+
+        let consumer_ctx = SessionContext::new();
+        consumer_ctx
+            .register_table("t", Arc::new(imported))
+            .unwrap();
+
+        runtime.block_on(async {
+            for (sql, expected_rows, expected_leaf_fetch) in [
+                ("SELECT id FROM t LIMIT 2", 2usize, Some(Some(2usize))),
+                (
+                    "SELECT id FROM t LIMIT 3 OFFSET 2",
+                    3usize,
+                    Some(Some(5usize)),
+                ),
+                // DataFusion folds LIMIT 0 into EmptyExec during logical optimization.
+                ("SELECT id FROM t LIMIT 0", 0usize, None),
+                (
+                    "SELECT id FROM (SELECT id FROM t LIMIT 5) LIMIT 2",
+                    2usize,
+                    Some(Some(2usize)),
+                ),
+            ] {
+                let df = consumer_ctx.sql(sql).await.unwrap();
+                let plan = df.create_physical_plan().await.unwrap();
+
+                // Locate the ImportedSedonaCExec leaf and verify LimitPushdown pushed fetch into it.
+                let mut stack = vec![plan.clone()];
+                let mut found_fetch = None;
+                while let Some(node) = stack.pop() {
+                    if node.is::<ImportedSedonaCExec>() {
+                        found_fetch = Some(node.fetch());
+                    }
+                    for child in node.children() {
+                        stack.push(child.clone());
+                    }
+                }
+                assert_eq!(
+                    found_fetch,
+                    expected_leaf_fetch,
+                    "unexpected pushed fetch for SQL `{sql}` in plan:\n{}",
+                    displayable(plan.as_ref()).indent(true)
+                );
+
+                let batches = datafusion_physical_plan::collect(plan, consumer_ctx.task_ctx())
+                    .await
+                    .unwrap();
+                let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                assert_eq!(
+                    total_rows, expected_rows,
+                    "unexpected row count for `{sql}`"
+                );
+            }
         });
     }
 }
