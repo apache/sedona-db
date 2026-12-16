@@ -100,6 +100,10 @@ impl datafusion_expr::ScalarUDFImpl for ColumnDefaultError {
 ///
 /// This wraps an inner TableProvider and exposes it via the SedonaCTableProvider
 /// FFI interface.
+///
+/// Each column default is snapshotted on its first lookup, including absent
+/// defaults and errors, for the lifetime of this wrapper. This keeps the schema
+/// and value callbacks consistent. Recreate the wrapper to retry a failed lookup.
 pub struct ExportedTableProvider {
     column_defaults: OnceLock<Vec<OnceLock<Result<StructArray>>>>,
     inner: Arc<dyn TableProvider>,
@@ -226,7 +230,10 @@ impl ExportedTableProvider {
 
         // The schema and value callbacks must describe the same literal.
         slot.get_or_init(|| {
-            let name = schema.field(index).name();
+            let Some(field) = schema.fields().get(index) else {
+                return exec_err!("Column default index {index} is out of bounds");
+            };
+            let name = field.name();
             match self.inner.get_column_default(name) {
                 Some(Expr::Literal(value, metadata)) => {
                     let mut field = arrow_schema::Field::new(name, value.data_type(), true);
@@ -239,9 +246,18 @@ impl ExportedTableProvider {
                         None,
                     )?)
                 }
-                Some(_) => datafusion_common::not_impl_err!(
-                    "FFI column default for '{name}' must be a literal"
-                ),
+                Some(expr) => {
+                    if let Expr::ScalarFunction(function) = expr {
+                        if let Some(error) =
+                            function.func.inner().downcast_ref::<ColumnDefaultError>()
+                        {
+                            return exec_err!("{}", error.0);
+                        }
+                    }
+                    datafusion_common::not_impl_err!(
+                        "FFI column default for '{name}' must be a literal"
+                    )
+                }
                 None => Ok(StructArray::new_empty_fields(1, None)),
             }
         })
@@ -314,9 +330,13 @@ unsafe extern "C" fn c_table_provider_get_property_schema(
     out: *mut FFI_ArrowSchema,
     err: *mut SedonaCError,
 ) -> c_int {
+    debug_assert!(!self_.is_null(), "self pointer is null");
+    debug_assert!(!out.is_null(), "out pointer is null");
+    let self_ref = &*self_;
+    debug_assert!(!self_ref.private_data.is_null(), "private_data is null");
     let property_name = cstr_from_ptr_or_empty(property);
     if let Some(index) = property_name.strip_prefix(COLUMN_DEFAULT_PREFIX) {
-        let provider = &*((*self_).private_data as *const ExportedTableProvider);
+        let provider = &*(self_ref.private_data as *const ExportedTableProvider);
         let result = provider
             .column_default(index)
             .and_then(|defaults| Ok(FFI_ArrowSchema::try_from(defaults.data_type())?));
@@ -338,7 +358,6 @@ unsafe extern "C" fn c_table_provider_get_property_schema(
         set_ffi_error!(err, "Unknown property: {}", property_name);
         return libc::ENOTSUP;
     }
-    debug_assert!(!out.is_null(), "out pointer is null");
     // All properties are returned as Utf8 strings
     use arrow_schema::{DataType, Field};
     let field = Field::new("value", DataType::Utf8, false);
@@ -361,9 +380,13 @@ unsafe extern "C" fn c_table_provider_get_property(
     out: *mut FFI_ArrowArray,
     err: *mut SedonaCError,
 ) -> c_int {
+    debug_assert!(!self_.is_null(), "self pointer is null");
+    debug_assert!(!out.is_null(), "out pointer is null");
+    let self_ref = &*self_;
+    debug_assert!(!self_ref.private_data.is_null(), "private_data is null");
+    let provider = &*(self_ref.private_data as *const ExportedTableProvider);
     let property_name = cstr_from_ptr_or_empty(property);
     if let Some(index) = property_name.strip_prefix(COLUMN_DEFAULT_PREFIX) {
-        let provider = &*((*self_).private_data as *const ExportedTableProvider);
         return match provider.column_default(index) {
             Ok(defaults) => {
                 std::ptr::write(out, FFI_ArrowArray::new(&defaults.to_data()));
@@ -382,11 +405,6 @@ unsafe extern "C" fn c_table_provider_get_property(
         set_ffi_error!(err, "Unknown property: {}", property_name);
         return libc::ENOTSUP;
     }
-    debug_assert!(!self_.is_null(), "self pointer is null");
-    debug_assert!(!out.is_null(), "out pointer is null");
-    let self_ref = &*self_;
-    debug_assert!(!self_ref.private_data.is_null(), "private_data is null");
-    let provider = &*(self_ref.private_data as *const ExportedTableProvider);
     let property_str = cstr_from_ptr_or_empty(property);
 
     // Handle property requests that require expression arguments
@@ -653,6 +671,11 @@ unsafe extern "C" fn c_table_provider_release(self_: *mut SedonaCTableProvider) 
 ///
 /// This allows table providers from across an FFI boundary to be used
 /// within DataFusion.
+///
+/// Each column default is snapshotted on its first lookup, including absent
+/// defaults and errors, for the lifetime of this wrapper. Cached expressions
+/// remain valid for callers borrowing them. Recreate the wrapper to retry a
+/// failed lookup; the producer may also need to be recreated if it cached the error.
 pub struct ImportedTableProvider {
     inner: Arc<SedonaCTableProvider>,
     schema: SchemaRef,
@@ -772,7 +795,8 @@ impl ImportedTableProvider {
         else {
             return Ok(None);
         };
-        let property = CString::new(format!("{COLUMN_DEFAULT_PREFIX}{index}")).unwrap();
+        let property = CString::new(format!("{COLUMN_DEFAULT_PREFIX}{index}"))
+            .expect("Column default prefix and decimal index contain no NUL bytes");
         let mut schema = FFI_ArrowSchema::empty();
         let mut error = SedonaCError::default();
         let code = unsafe { get_schema(provider, property.as_ptr(), &mut schema, &mut error) };
@@ -1660,6 +1684,181 @@ mod tests {
                 Ok::<(), DataFusionError>(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn test_literal_column_defaults_reexport_error() {
+        unsafe extern "C" fn failing_schema(
+            provider: *const SedonaCTableProvider,
+            property: *const std::ffi::c_char,
+            out: *mut FFI_ArrowSchema,
+            err: *mut SedonaCError,
+        ) -> c_int {
+            if cstr_from_ptr_or_empty(property) == "get_column_default:1" {
+                set_ffi_error!(err, "producer default lookup failed");
+                return libc::EIO;
+            }
+            c_table_provider_get_property_schema(provider, property, out, err)
+        }
+
+        let runtime = test_runtime();
+        let ctx = SessionContext::new();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("attempt", DataType::Int64, true),
+        ]));
+        let table = datafusion::datasource::MemTable::try_new(schema, vec![vec![]]).unwrap();
+        let exported =
+            ExportedTableProvider::new(Arc::new(table), Arc::new(ctx.state()), runtime.clone());
+        let mut raw: SedonaCTableProvider = exported.into();
+        raw.get_property_schema = Some(failing_schema);
+        let imported = ImportedTableProvider::try_new(raw, runtime.clone()).unwrap();
+        let reexported =
+            ExportedTableProvider::new(Arc::new(imported), Arc::new(ctx.state()), runtime.clone());
+        let imported = ImportedTableProvider::try_new(reexported.into(), runtime.clone()).unwrap();
+        ctx.register_table("target", Arc::new(imported)).unwrap();
+        runtime.block_on(async {
+            ctx.sql("SELECT id FROM target")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            ctx.sql("INSERT INTO target(id, attempt) VALUES (42, 7)")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let error = ctx
+                .sql("INSERT INTO target(id) VALUES (1)")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("producer default lookup failed"), "{error}");
+            assert!(!error.contains("must be a literal"), "{error}");
+        });
+    }
+
+    #[derive(Debug)]
+    struct ChangingDefaultsProvider {
+        schema: std::sync::RwLock<SchemaRef>,
+        lookups: std::sync::atomic::AtomicUsize,
+        default: Option<Expr>,
+    }
+
+    #[async_trait]
+    impl TableProvider for ChangingDefaultsProvider {
+        fn schema(&self) -> SchemaRef {
+            self.schema.read().unwrap().clone()
+        }
+
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+
+        fn get_column_default(&self, _: &str) -> Option<&Expr> {
+            // Later lookups would observe a changed default.
+            if self
+                .lookups
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                == 0
+            {
+                self.default.as_ref()
+            } else {
+                None
+            }
+        }
+
+        async fn scan(
+            &self,
+            _: &dyn Session,
+            _: Option<&Vec<usize>>,
+            _: &[Expr],
+            _: Option<usize>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            datafusion_common::not_impl_err!("scan is unused in this test")
+        }
+    }
+
+    #[test]
+    fn test_literal_column_defaults_snapshot_first_lookup() {
+        let runtime = test_runtime();
+        let ctx = SessionContext::new();
+        for default in [
+            Some(datafusion_expr::lit(7_i64)),
+            None,
+            Some(ScalarUDF::from(ColumnDefaultError("original failure".into())).call(vec![])),
+        ] {
+            let table = Arc::new(ChangingDefaultsProvider {
+                schema: std::sync::RwLock::new(Arc::new(Schema::new(vec![Field::new(
+                    "id",
+                    DataType::Int64,
+                    true,
+                )]))),
+                lookups: std::sync::atomic::AtomicUsize::new(0),
+                default,
+            });
+            let exported =
+                ExportedTableProvider::new(table.clone(), Arc::new(ctx.state()), runtime.clone());
+            // Exercise the exporter cache independently of the importer's cache.
+            let first = exported.column_default("0").map_err(|err| err.to_string());
+            assert_eq!(
+                first,
+                exported.column_default("0").map_err(|err| err.to_string())
+            );
+            let imported =
+                ImportedTableProvider::try_new(exported.into(), runtime.clone()).unwrap();
+            let first = imported.get_column_default("id");
+            assert_eq!(first, imported.get_column_default("id"));
+            assert_eq!(table.lookups.load(std::sync::atomic::Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn test_literal_column_defaults_schema_shrink() {
+        let runtime = test_runtime();
+        let ctx = SessionContext::new();
+        let table = Arc::new(ChangingDefaultsProvider {
+            schema: std::sync::RwLock::new(Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, true),
+                Field::new("removed", DataType::Int64, true),
+            ]))),
+            lookups: std::sync::atomic::AtomicUsize::new(0),
+            default: None,
+        });
+        let exported =
+            ExportedTableProvider::new(table.clone(), Arc::new(ctx.state()), runtime.clone());
+        exported.column_default("0").unwrap();
+        *table.schema.write().unwrap() =
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let raw: SedonaCTableProvider = exported.into();
+        let mut schema = FFI_ArrowSchema::empty();
+        let mut array = FFI_ArrowArray::empty();
+        let mut error = SedonaCError::default();
+        unsafe {
+            assert_eq!(
+                raw.get_property_schema.unwrap()(
+                    &raw,
+                    c"get_column_default:1".as_ptr(),
+                    &mut schema,
+                    &mut error
+                ),
+                libc::EINVAL
+            );
+            assert!(error.to_string().contains("index 1 is out of bounds"));
+            assert_eq!(
+                raw.get_property.unwrap()(
+                    &raw,
+                    c"get_column_default:1".as_ptr(),
+                    null_mut(),
+                    &mut array,
+                    &mut error
+                ),
+                libc::EINVAL
+            );
+            assert!(error.to_string().contains("index 1 is out of bounds"));
+        }
     }
 
     #[test]
