@@ -124,7 +124,8 @@ config_namespace! {
         /// query's cost, not the cache's, and are given back once the query
         /// drops them. When a memory limit is configured the session lowers
         /// the default to `min(512 MiB, limit / 8)`. Set to 0 to disable
-        /// the cache. Takes effect on the next `RS_EnsureLoaded` call.
+        /// the cache and drop what it holds. A `SET` takes effect at once,
+        /// for queries already running too.
         ///
         /// The cache assumes the bytes behind a URI do not change for the
         /// life of the session. After rewriting a store that a query already
@@ -138,8 +139,8 @@ config_namespace! {
         /// open; both draw on this one budget. On object storage each file
         /// is a chain of round trips, so files are worked on concurrently up
         /// to this limit. Each file in flight holds a thread and an open
-        /// dataset. Values below 1 are treated as 1. Takes effect on the next
-        /// `RS_FromPath` or `RS_EnsureLoaded` call; operations already in
+        /// dataset. Values below 1 are treated as 1. A `SET` takes effect at
+        /// once, for queries already running too; operations already in
         /// flight finish before a lower limit is enforced.
         ///
         /// Zarr stores are read with async object-store requests rather than
@@ -344,7 +345,25 @@ impl ExtensionOptions for SedonaOptions {
     }
 
     fn set(&mut self, key: &str, value: &str) -> Result<()> {
-        <Self as ConfigField>::set(self, key, value)
+        <Self as ConfigField>::set(self, key, value)?;
+
+        // Resize the session's shared raster resources now. Query snapshots
+        // never resize them, so a query planned before this SET cannot undo it.
+        // Match the first two key segments, as `ConfigField::set` does: a
+        // scalar option ignores the rest of the key.
+        if let Some(resources) = self.runtime.raster_resources() {
+            let mut path = key.splitn(3, '.');
+            match (path.next(), path.next()) {
+                (Some("raster"), Some("io_concurrency")) => {
+                    resources.set_io_concurrency(self.raster.io_concurrency)
+                }
+                (Some("raster"), Some("cache_max_bytes")) => {
+                    resources.set_cache_max_bytes(self.raster.cache_max_bytes)
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn entries(&self) -> Vec<ConfigEntry> {
@@ -556,6 +575,32 @@ impl ConfigField for TgIndexType {
 pub struct SedonaRuntime {
     crs_engine: Arc<dyn CrsEngine + Send + Sync>,
     bounder_factory: WkbBounder2DFactory,
+    raster_resources: Option<Arc<dyn RasterResources>>,
+}
+
+/// The session's shared raster resources, sized by
+/// `sedona.raster.io_concurrency` and `sedona.raster.cache_max_bytes`.
+///
+/// A session holds one I/O budget and one chunk cache for all of its
+/// queries, while each query reads its options from a snapshot taken when
+/// it was planned. Setting either option through [`ConfigOptions::set`]
+/// (SQL `SET`) resizes the resources through this handle as it happens.
+/// Every snapshot shares the handle and none of them resizes anything, so a
+/// query planned before a `SET` sees the new size and cannot restore the
+/// old one.
+///
+/// Every copy of the options holds the same handle, so a `set` on any copy
+/// resizes the session's resources: a config from
+/// `SessionContext::copied_config`, or a `SessionContext` built from this
+/// session's state, resizes them too while the original session's own
+/// option values stay as they were. Writing the option fields directly does
+/// not resize anything.
+pub trait RasterResources: std::fmt::Debug + Send + Sync {
+    /// Resize the I/O budget to `limit` file operations in flight.
+    fn set_io_concurrency(&self, limit: usize);
+
+    /// Resize the chunk cache to `max_bytes` of idle entries.
+    fn set_cache_max_bytes(&self, max_bytes: usize);
 }
 
 impl SedonaRuntime {
@@ -577,6 +622,19 @@ impl SedonaRuntime {
         })
     }
 
+    /// Attach the session's [RasterResources], resized by `SET`
+    pub fn with_raster_resources(&self, raster_resources: Arc<dyn RasterResources>) -> Self {
+        Self {
+            raster_resources: Some(raster_resources),
+            ..self.clone()
+        }
+    }
+
+    /// The session's [RasterResources], if the session has attached them
+    pub fn raster_resources(&self) -> Option<&Arc<dyn RasterResources>> {
+        self.raster_resources.as_ref()
+    }
+
     /// Access a global [CrsEngine] for coordinate transformations and CRS metadata operations
     pub fn crs_engine(&self) -> &Arc<dyn CrsEngine + Send + Sync> {
         &self.crs_engine
@@ -593,6 +651,7 @@ impl Default for SedonaRuntime {
         Self {
             crs_engine: Arc::new(DefaultCrsEngine {}),
             bounder_factory: WkbBounder2DFactory::default(),
+            raster_resources: None,
         }
     }
 }
@@ -836,5 +895,58 @@ mod tests {
 
         <SedonaOptions as ConfigField>::set(&mut options, "ffi.use_async", "true").unwrap();
         assert!(options.ffi.use_async);
+    }
+
+    #[test]
+    fn set_resizes_the_raster_resources_every_snapshot_shares() {
+        #[derive(Debug, Default)]
+        struct RecordingResources(std::sync::Mutex<Vec<(&'static str, usize)>>);
+
+        impl RasterResources for RecordingResources {
+            fn set_io_concurrency(&self, limit: usize) {
+                self.0.lock().unwrap().push(("io_concurrency", limit));
+            }
+
+            fn set_cache_max_bytes(&self, max_bytes: usize) {
+                self.0.lock().unwrap().push(("cache_max_bytes", max_bytes));
+            }
+        }
+
+        let resources = Arc::new(RecordingResources::default());
+        let mut opts = SedonaOptions::default();
+        opts.runtime = opts.runtime.with_raster_resources(resources.clone());
+        let mut config = ConfigOptions::new();
+        config.extensions.insert(opts);
+        let mut snapshot = config.clone();
+
+        config.set("sedona.raster.io_concurrency", "3").unwrap();
+        config.set("sedona.raster.cache_max_bytes", "0").unwrap();
+        // The option ignores trailing key segments, so the resize does too.
+        config
+            .set("sedona.raster.io_concurrency.extra", "4")
+            .unwrap();
+        // Other options and values that do not parse resize nothing.
+        config.set("sedona.ffi.use_async", "false").unwrap();
+        config
+            .set("sedona.raster.io_concurrency_x", "5")
+            .unwrap_err();
+        config
+            .set("sedona.raster.io_concurrency", "many")
+            .unwrap_err();
+        assert_eq!(
+            *resources.0.lock().unwrap(),
+            vec![
+                ("io_concurrency", 3),
+                ("cache_max_bytes", 0),
+                ("io_concurrency", 4)
+            ]
+        );
+
+        // A snapshot taken before the SET holds the same resources.
+        snapshot.set("sedona.raster.io_concurrency", "7").unwrap();
+        assert_eq!(
+            resources.0.lock().unwrap().last(),
+            Some(&("io_concurrency", 7))
+        );
     }
 }

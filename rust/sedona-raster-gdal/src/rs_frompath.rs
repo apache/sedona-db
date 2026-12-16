@@ -823,10 +823,9 @@ mod tests {
         let session = RasterIoBudget::default();
         let mut config = ConfigOptions::new();
         config.extensions.insert(SedonaOptions::default());
-        config.extensions.insert(
-            RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
-                .with_io_budget(session.clone()),
-        );
+        RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
+            .with_io_budget(session.clone())
+            .install(&mut config.extensions);
         config.set("sedona.raster.io_concurrency", "3").unwrap();
 
         let kernel = RsFromPath::default();

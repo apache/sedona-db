@@ -165,10 +165,9 @@ pub trait RasterChunkCache: Send + Sync + fmt::Debug {
     /// the cache is disabled.
     fn max_bytes(&self) -> usize;
 
-    /// Change the budget. `sedona.raster.cache_max_bytes` reaches the cache
-    /// through here before every load, so a `SET` applies live: lowering
-    /// the budget evicts down to the new value, and zero clears the cache
-    /// and disables it until raised again.
+    /// Change the budget. `SET sedona.raster.cache_max_bytes` calls this
+    /// for the session's cache: lowering the budget evicts down to the new
+    /// value, and zero clears the cache and disables it until raised again.
     fn set_max_bytes(&self, max_bytes: usize);
 
     /// Evict idle entries down to the budget. A release already evicts as
