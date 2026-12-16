@@ -575,8 +575,10 @@ async fn read_shard_ranges(
             .map_err(|e| invalid(format!("shard {shard:?} has a bad index: {e}")))?;
             let entries: Vec<u64> = index
                 .as_slice()
-                .chunks_exact(8)
-                .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| u64::from_le_bytes(*b))
                 .collect();
             let mut out = Vec::new();
             let mut local = vec![0u64; shard.len()];
