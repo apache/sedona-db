@@ -33,6 +33,7 @@ use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_plan::{
     displayable,
     execution_plan::{Boundedness, CardinalityEffect, EmissionType},
+    limit::LocalLimitExec,
     metrics::MetricsSet,
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     SendableRecordBatchStream, StatisticsArgs,
@@ -504,7 +505,7 @@ unsafe extern "C" fn c_exec_plan_release(self_: *mut SedonaCExecutionPlan) {
 /// This allows plans to be imported from across an FFI boundary and executed
 /// within DataFusion.
 pub struct ImportedSedonaCExec {
-    inner: SedonaCExecutionPlan,
+    inner: Arc<SedonaCExecutionPlan>,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     name: String,
@@ -536,10 +537,6 @@ impl ImportedSedonaCExec {
     ///
     /// This will query the plan for its schema and properties.
     pub fn try_new(inner: SedonaCExecutionPlan) -> Result<Self> {
-        Self::try_new_inner(inner, true)
-    }
-
-    fn try_new_inner(inner: SedonaCExecutionPlan, verify_with_fetch: bool) -> Result<Self> {
         // Refuse to import a structure without a valid release callback
         if inner.release.is_none() {
             return sedona_internal_err!("SedonaCExecutionPlan does not have a release callback");
@@ -568,24 +565,12 @@ impl ImportedSedonaCExec {
 
         // Probe the optional "fetch" property; older providers without it return
         // ENOTSUP (or EINVAL) and fall back safely to None.
-        let mut fetch_state = get_plan_property::<Option<u64>, ()>(&inner, "fetch", None)
+        let fetch_state = get_plan_property::<Option<u64>, ()>(&inner, "fetch", None)
             .ok()
             .and_then(|opt| opt.map(usize::try_from).transpose().ok());
 
-        // DataFusion's LimitPushdown assumes any plan returning `fetch().is_some()`
-        // can also tighten its fetch via `with_fetch` (otherwise it marks the limit
-        // satisfied and drops an enclosing tighter GlobalLimitExec). Only expose a
-        // non-None fetch when the foreign plan supports the complete operation.
-        if verify_with_fetch {
-            if let Some(Some(limit)) = fetch_state {
-                if !supports_with_fetch_roundtrip(&inner, limit) {
-                    fetch_state = None;
-                }
-            }
-        }
-
         Ok(Self {
-            inner,
+            inner: Arc::new(inner),
             schema,
             properties: Arc::new(properties),
             name,
@@ -594,6 +579,70 @@ impl ImportedSedonaCExec {
             check_interval: None,
             use_async: true,
         })
+    }
+
+    fn clone_local(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            schema: Arc::clone(&self.schema),
+            properties: Arc::clone(&self.properties),
+            name: self.name.clone(),
+            fetch_state: self.fetch_state,
+            cancel_checker: self.cancel_checker.clone(),
+            check_interval: self.check_interval,
+            use_async: self.use_async,
+        }
+    }
+
+    fn try_foreign_with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        // Only perform foreign fetch pushdown when the provider supports both
+        // reading the fetch property and creating a fetching plan.
+        self.fetch_state?;
+        let with_property = self.inner.with_property?;
+
+        let fetch = match limit {
+            Some(n) => Some(u64::try_from(n).ok()?),
+            None => None,
+        };
+        let args = FetchArgs { fetch };
+        let args_bytes = serde_json::to_vec(&args).ok()?;
+
+        let mut ffi_args = SedonaCExecutionPlanArgs {
+            args: args_bytes.as_ptr(),
+            args_len: args_bytes.len(),
+            exec_plans: std::ptr::null(),
+            num_exec_plans: 0,
+            exprs: std::ptr::null(),
+            num_exprs: 0,
+            reserved: null_mut(),
+        };
+
+        let mut updated = SedonaCExecutionPlan::default();
+        let mut err = SedonaCError::default();
+        let code = unsafe {
+            with_property(
+                self.inner.as_ref(),
+                c"fetch".as_ptr(),
+                &mut ffi_args,
+                &mut updated,
+                &mut err,
+            )
+        };
+        if code != ERRNO_OK {
+            return None;
+        }
+
+        let mut imported = Self::try_new(updated).ok()?;
+        // Require the returned plan's fetch to match the request exactly:
+        // accepting a smaller fetch would silently discard rows the query needs.
+        if imported.fetch_state != Some(limit) {
+            return None;
+        }
+
+        imported.cancel_checker = self.cancel_checker.clone();
+        imported.check_interval = self.check_interval;
+        imported.use_async = self.use_async;
+        Some(Arc::new(imported))
     }
 
     /// Clone a borrowed FFI execution plan into an independently owned wrapper.
@@ -732,55 +781,24 @@ impl ExecutionPlan for ImportedSedonaCExec {
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
-        // Only perform fetch pushdown when the foreign plan supports both
-        // reading the fetch property and creating a fetching plan.
-        self.fetch_state?;
-        let with_property = self.inner.with_property?;
-
-        let fetch = match limit {
-            Some(n) => Some(u64::try_from(n).ok()?),
-            None => None,
-        };
-        let args = FetchArgs { fetch };
-        let args_bytes = serde_json::to_vec(&args).ok()?;
-
-        let mut ffi_args = SedonaCExecutionPlanArgs {
-            args: args_bytes.as_ptr(),
-            args_len: args_bytes.len(),
-            exec_plans: std::ptr::null(),
-            num_exec_plans: 0,
-            exprs: std::ptr::null(),
-            num_exprs: 0,
-            reserved: null_mut(),
-        };
-
-        let mut updated = SedonaCExecutionPlan::default();
-        let mut err = SedonaCError::default();
-        let code = unsafe {
-            with_property(
-                &self.inner,
-                c"fetch".as_ptr(),
-                &mut ffi_args,
-                &mut updated,
-                &mut err,
-            )
-        };
-        if code != ERRNO_OK {
-            return None;
+        if limit.is_some() && self.fetch() == limit {
+            return Some(Arc::new(self.clone_local()));
+        }
+        if let Some(updated) = self.try_foreign_with_fetch(limit) {
+            return Some(updated);
         }
 
-        let mut imported = Self::try_new_inner(updated, false).ok()?;
-        imported.inner.with_property?;
-        match (limit, imported.fetch_state) {
-            (Some(requested), Some(Some(actual))) if actual <= requested => {}
-            (None, Some(None)) => {}
-            _ => return None,
+        // DataFusion's LimitPushdown marks an outer limit satisfied whenever
+        // `fetch().is_some()` (with skip == 0) and drops the outer LimitExec
+        // if `with_fetch` returns `None`. When tightening a foreign plan that
+        // already advertises a fetch limit, enforce the tighter limit locally
+        // rather than letting the outer limit disappear.
+        match (self.fetch(), limit) {
+            (Some(current), Some(requested)) if requested < current => Some(Arc::new(
+                LocalLimitExec::new(Arc::new(self.clone_local()), requested),
+            )),
+            _ => None,
         }
-
-        imported.cancel_checker = self.cancel_checker.clone();
-        imported.check_interval = self.check_interval;
-        imported.use_async = self.use_async;
-        Some(Arc::new(imported))
     }
 
     fn execute(
@@ -817,7 +835,7 @@ impl ExecutionPlan for ImportedSedonaCExec {
                 let mut err = SedonaCError::default();
                 let code = unsafe {
                     execute_async(
-                        &self.inner,
+                        self.inner.as_ref(),
                         &mut ffi_args,
                         handler.as_ptr().cast(),
                         &mut err,
@@ -845,7 +863,14 @@ impl ExecutionPlan for ImportedSedonaCExec {
         let mut ffi_stream = FFI_ArrowArrayStream::empty();
         let mut err = SedonaCError::default();
 
-        let code = unsafe { execute(&self.inner, &mut ffi_args, &mut ffi_stream, &mut err) };
+        let code = unsafe {
+            execute(
+                self.inner.as_ref(),
+                &mut ffi_args,
+                &mut ffi_stream,
+                &mut err,
+            )
+        };
 
         if code != ERRNO_OK {
             return exec_err!("Failed to execute plan: {}", err);
@@ -883,48 +908,6 @@ where
     D: serde::Deserializer<'de>,
 {
     Option::<u64>::deserialize(deserializer)
-}
-
-fn supports_with_fetch_roundtrip(inner: &SedonaCExecutionPlan, limit: usize) -> bool {
-    let Some(with_property) = inner.with_property else {
-        return false;
-    };
-    let probe_limit = limit.saturating_sub(1);
-    let Ok(probe_u64) = u64::try_from(probe_limit) else {
-        return false;
-    };
-    let Ok(args_bytes) = serde_json::to_vec(&FetchArgs {
-        fetch: Some(probe_u64),
-    }) else {
-        return false;
-    };
-    let mut ffi_args = SedonaCExecutionPlanArgs {
-        args: args_bytes.as_ptr(),
-        args_len: args_bytes.len(),
-        exec_plans: std::ptr::null(),
-        num_exec_plans: 0,
-        exprs: std::ptr::null(),
-        num_exprs: 0,
-        reserved: null_mut(),
-    };
-    let mut probed = SedonaCExecutionPlan::default();
-    let mut err = SedonaCError::default();
-    let code = unsafe {
-        with_property(
-            inner,
-            c"fetch".as_ptr(),
-            &mut ffi_args,
-            &mut probed,
-            &mut err,
-        )
-    };
-    if code != ERRNO_OK || probed.release.is_none() {
-        return false;
-    }
-    matches!(
-        get_plan_property::<Option<u64>, ()>(&probed, "fetch", None),
-        Ok(Some(actual)) if actual <= probe_u64
-    )
 }
 
 /// Arguments for setting or clearing a plan's fetch limit via `with_property("fetch")`.
@@ -1189,7 +1172,7 @@ mod tests {
     #[test]
     fn unknown_properties_return_enotsup() {
         let (imported, _, _runtime) = setup_imported_plan();
-        let raw = &imported.inner;
+        let raw = imported.inner.as_ref();
         let mut schema = FFI_ArrowSchema::empty();
         let mut array = arrow_array::ffi::FFI_ArrowArray::empty();
         let mut plan = SedonaCExecutionPlan::default();
@@ -2273,6 +2256,10 @@ ImportedSedonaCExec
         GetterOnlyNoWithProperty,
         WithPropertyReturnsNullRelease,
         WithPropertyIgnoresLimit,
+        /// Accepts only the specified fetch value and returns ENOTSUP for any other request.
+        AcceptsOnlyLimit(u64),
+        /// Applies a forced fetch value regardless of the requested limit.
+        ForcesFetch(u64),
     }
 
     struct CustomFetchForeignPlan {
@@ -2401,6 +2388,48 @@ ImportedSedonaCExec
                     }
                     return code;
                 }
+                ForeignFetchMode::AcceptsOnlyLimit(allowed) => {
+                    let args_ref = &*args;
+                    let args_slice = std::slice::from_raw_parts(args_ref.args, args_ref.args_len);
+                    let parsed: FetchArgs = serde_json::from_slice(args_slice).unwrap();
+                    if parsed.fetch != Some(allowed) {
+                        set_ffi_error!(err, "Unsupported fetch limit");
+                        return libc::ENOTSUP;
+                    }
+                }
+                ForeignFetchMode::ForcesFetch(forced) => {
+                    let forced_bytes = serde_json::to_vec(&FetchArgs {
+                        fetch: Some(forced),
+                    })
+                    .unwrap();
+                    let mut forced_args = SedonaCExecutionPlanArgs {
+                        args: forced_bytes.as_ptr(),
+                        args_len: forced_bytes.len(),
+                        exec_plans: std::ptr::null(),
+                        num_exec_plans: 0,
+                        exprs: std::ptr::null(),
+                        num_exprs: 0,
+                        reserved: null_mut(),
+                    };
+                    let mut updated = SedonaCExecutionPlan::default();
+                    let code = (state.inner.with_property.unwrap())(
+                        &state.inner,
+                        c"fetch".as_ptr(),
+                        &mut forced_args,
+                        &mut updated,
+                        err,
+                    );
+                    if code == ERRNO_OK && updated.release.is_some() {
+                        let wrapped = CustomFetchForeignPlan {
+                            inner: updated,
+                            mode: state.mode,
+                            releases: state.releases.clone(),
+                        }
+                        .into_ffi();
+                        std::ptr::write(out, wrapped);
+                    }
+                    return code;
+                }
                 _ => {}
             }
         }
@@ -2432,18 +2461,44 @@ ImportedSedonaCExec
         let task_ctx = Arc::new(TaskContext::default());
         let config = ConfigOptions::new();
 
-        for (mode, initial_fetch, expected_fetch) in [
-            (ForeignFetchMode::LegacyEnotsup, Some(3), None),
+        for (mode, initial_fetch, expected_fetch, expects_local_limit) in [
+            (ForeignFetchMode::LegacyEnotsup, Some(3), None, false),
             (
                 ForeignFetchMode::LegacyPre1511EinvalNoWithProperty,
                 Some(3),
                 None,
+                false,
             ),
-            (ForeignFetchMode::WithPropertyOnlyNoGetter, Some(3), None),
-            (ForeignFetchMode::GetterOnlyNoWithProperty, Some(3), None),
-            (ForeignFetchMode::WithPropertyReturnsNullRelease, None, None),
-            (ForeignFetchMode::WithPropertyIgnoresLimit, None, None),
-            (ForeignFetchMode::WithPropertyIgnoresLimit, Some(3), None),
+            (
+                ForeignFetchMode::WithPropertyOnlyNoGetter,
+                Some(3),
+                None,
+                false,
+            ),
+            (
+                ForeignFetchMode::GetterOnlyNoWithProperty,
+                Some(3),
+                Some(3),
+                true,
+            ),
+            (
+                ForeignFetchMode::WithPropertyReturnsNullRelease,
+                None,
+                None,
+                false,
+            ),
+            (
+                ForeignFetchMode::WithPropertyIgnoresLimit,
+                None,
+                None,
+                false,
+            ),
+            (
+                ForeignFetchMode::WithPropertyIgnoresLimit,
+                Some(3),
+                Some(3),
+                true,
+            ),
         ] {
             let releases = Arc::new(AtomicUsize::new(0));
             let exec = make_memory_exec(vec![vec![1, 2, 3, 4, 5]], initial_fetch);
@@ -2463,15 +2518,36 @@ ImportedSedonaCExec
                 imported.cardinality_effect(),
                 CardinalityEffect::Unknown
             ));
-            assert!(
-                imported.with_fetch(Some(2)).is_none(),
-                "incomplete foreign provider must not advertise/apply with_fetch"
-            );
+
+            if expects_local_limit {
+                let tightened = imported
+                    .with_fetch(Some(2))
+                    .expect("tightening an advertised fetch must fall back to a local limit");
+                assert!(
+                    tightened.is::<LocalLimitExec>(),
+                    "fallback limit must wrap with LocalLimitExec"
+                );
+                assert_eq!(tightened.fetch(), Some(2));
+                assert!(
+                    imported.with_fetch(Some(5)).is_none(),
+                    "cannot loosen an advertised foreign fetch locally"
+                );
+                assert!(
+                    imported.with_fetch(None).is_none(),
+                    "cannot clear an advertised foreign fetch locally"
+                );
+            } else {
+                assert!(
+                    imported.with_fetch(Some(2)).is_none(),
+                    "incomplete foreign provider without advertised fetch must return None"
+                );
+            }
 
             // When a misbehaving provider returned a handle that ignored the limit,
             // rejecting it must release the returned handle immediately without leaking.
             if matches!(mode, ForeignFetchMode::WithPropertyIgnoresLimit) {
-                assert_eq!(releases.load(Ordering::SeqCst), 1);
+                let expected_releases = if expects_local_limit { 3 } else { 1 };
+                assert_eq!(releases.load(Ordering::SeqCst), expected_releases);
             }
 
             let limited: Arc<dyn ExecutionPlan> =
@@ -2502,12 +2578,11 @@ ImportedSedonaCExec
                 releases: releases.clone(),
             }
             .into_ffi();
-            // try_new probes tightening and disables fetch support on this misbehaving provider,
-            // releasing the probed handle without leaking.
             let imported = ImportedSedonaCExec::try_new(foreign).unwrap();
-            assert_eq!(imported.fetch(), None);
-            assert_eq!(releases.load(Ordering::SeqCst), 1);
+            assert_eq!(imported.fetch(), Some(5));
+            assert_eq!(releases.load(Ordering::SeqCst), 0);
             assert!(imported.with_fetch(None).is_none());
+            assert_eq!(releases.load(Ordering::SeqCst), 1);
         }
     }
 
@@ -2808,8 +2883,14 @@ ImportedSedonaCExec
 
         let exported = ExportedExecutionPlan::new(foreign_limit, task_ctx.clone(), runtime.clone());
         let imported = ImportedSedonaCExec::try_new(exported.into()).unwrap();
-        assert_eq!(imported.fetch(), None);
-        assert!(imported.with_fetch(Some(2)).is_none());
+        assert_eq!(imported.fetch(), Some(5));
+        assert!(imported.with_fetch(Some(10)).is_none());
+        assert!(imported.with_fetch(None).is_none());
+        let tightened = imported
+            .with_fetch(Some(2))
+            .expect("tightening an exported GlobalLimitExec must fall back to a local limit");
+        assert!(tightened.is::<LocalLimitExec>());
+        assert_eq!(tightened.fetch(), Some(2));
 
         let outer_limited: Arc<dyn ExecutionPlan> =
             Arc::new(GlobalLimitExec::new(Arc::new(imported), 0, Some(2)));
@@ -2826,6 +2907,135 @@ ImportedSedonaCExec
         assert_eq!(
             collect_sorted_ids(optimized, task_ctx, &runtime),
             vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn test_selective_fetch_enotsup_preserves_tighter_outer_limit() {
+        let runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+        let config = ConfigOptions::new();
+
+        // Single-partition foreign plan with fetch 5 that accepts fetch 4
+        // (defeating a single `current_fetch - 1` probe) and returns ENOTSUP for fetch 2.
+        let exec = make_memory_exec(vec![vec![1, 2, 3, 4, 5]], Some(5));
+        let inner: SedonaCExecutionPlan =
+            ExportedExecutionPlan::new(exec, task_ctx.clone(), runtime.clone()).into();
+        let foreign = CustomFetchForeignPlan {
+            inner,
+            mode: ForeignFetchMode::AcceptsOnlyLimit(4),
+            releases: Arc::new(AtomicUsize::new(0)),
+        }
+        .into_ffi();
+
+        let imported = ImportedSedonaCExec::try_new(foreign).unwrap();
+        assert_eq!(imported.fetch(), Some(5));
+
+        let outer_limited: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(Arc::new(imported), 0, Some(2)));
+        let optimized = LimitPushdown::new()
+            .optimize(outer_limited, &config)
+            .unwrap();
+        assert_eq!(
+            collect_sorted_ids(optimized, task_ctx.clone(), &runtime),
+            vec![1, 2],
+            "outer LIMIT 2 must be preserved when foreign with_fetch(Some(2)) fails"
+        );
+
+        // Multi-partition variant: per-partition LocalLimitExec(2) must still be enforced.
+        let multi_exec =
+            make_memory_exec(vec![vec![1, 2, 3, 4, 5], vec![11, 12, 13, 14, 15]], Some(5));
+        let multi_inner: SedonaCExecutionPlan =
+            ExportedExecutionPlan::new(multi_exec, task_ctx.clone(), runtime.clone()).into();
+        let multi_foreign = CustomFetchForeignPlan {
+            inner: multi_inner,
+            mode: ForeignFetchMode::AcceptsOnlyLimit(4),
+            releases: Arc::new(AtomicUsize::new(0)),
+        }
+        .into_ffi();
+        let multi_imported = ImportedSedonaCExec::try_new(multi_foreign).unwrap();
+        let local_limited: Arc<dyn ExecutionPlan> =
+            Arc::new(LocalLimitExec::new(Arc::new(multi_imported), 2));
+        let multi_opt = LimitPushdown::new()
+            .optimize(local_limited, &config)
+            .unwrap();
+        assert_eq!(
+            collect_sorted_ids(multi_opt, task_ctx, &runtime),
+            vec![1, 2, 11, 12],
+            "per-partition LocalLimitExec(2) must be preserved when foreign with_fetch(Some(2)) fails"
+        );
+    }
+
+    #[test]
+    fn test_smaller_returned_fetch_is_rejected() {
+        let runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+        let config = ConfigOptions::new();
+        let releases = Arc::new(AtomicUsize::new(0));
+
+        // Unbounded five-row scan whose provider erroneously returns fetch 1 when asked for 2.
+        let exec = make_memory_exec(vec![vec![1, 2, 3, 4, 5]], None);
+        let inner: SedonaCExecutionPlan =
+            ExportedExecutionPlan::new(exec, task_ctx.clone(), runtime.clone()).into();
+        let foreign = CustomFetchForeignPlan {
+            inner,
+            mode: ForeignFetchMode::ForcesFetch(1),
+            releases: releases.clone(),
+        }
+        .into_ffi();
+
+        let imported = ImportedSedonaCExec::try_new(foreign).unwrap();
+        assert_eq!(imported.fetch(), None);
+        assert!(
+            imported.with_fetch(Some(2)).is_none(),
+            "rewrite returning fetch 1 for requested fetch 2 must be rejected"
+        );
+        assert_eq!(
+            releases.load(Ordering::SeqCst),
+            1,
+            "rejected foreign plan handle must be released immediately"
+        );
+
+        let outer_limited: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(Arc::new(imported), 0, Some(2)));
+        let optimized = LimitPushdown::new()
+            .optimize(outer_limited, &config)
+            .unwrap();
+        assert_eq!(
+            collect_sorted_ids(optimized, task_ctx.clone(), &runtime),
+            vec![1, 2],
+            "outer LIMIT 2 must return 2 rows when foreign rewrite returns fetch 1"
+        );
+
+        // Also test a foreign plan with fetch 5 whose rewrite returns fetch 1 for request 2:
+        // rejecting the smaller fetch must fall back to a local limit of 2 (not 1 and not 5).
+        let fetched_releases = Arc::new(AtomicUsize::new(0));
+        let fetched_exec = make_memory_exec(vec![vec![1, 2, 3, 4, 5]], Some(5));
+        let fetched_inner: SedonaCExecutionPlan =
+            ExportedExecutionPlan::new(fetched_exec, task_ctx.clone(), runtime.clone()).into();
+        let fetched_foreign = CustomFetchForeignPlan {
+            inner: fetched_inner,
+            mode: ForeignFetchMode::ForcesFetch(1),
+            releases: fetched_releases.clone(),
+        }
+        .into_ffi();
+        let fetched_imported = ImportedSedonaCExec::try_new(fetched_foreign).unwrap();
+        assert_eq!(fetched_imported.fetch(), Some(5));
+
+        let fetched_outer: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(Arc::new(fetched_imported), 0, Some(2)));
+        let fetched_opt = LimitPushdown::new()
+            .optimize(fetched_outer, &config)
+            .unwrap();
+        assert_eq!(
+            fetched_releases.load(Ordering::SeqCst),
+            1,
+            "rejected foreign plan handle must be released immediately"
+        );
+        assert_eq!(
+            collect_sorted_ids(fetched_opt, task_ctx, &runtime),
+            vec![1, 2],
+            "outer LIMIT 2 on fetch-5 foreign plan must fall back to local limit 2 when rewrite returns 1"
         );
     }
 }
