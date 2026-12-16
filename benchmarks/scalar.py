@@ -71,6 +71,11 @@ def scalar_input(table):
 
 def benchmark_scalar(benchmark, eng, table, projection, geo_expr=None):
     if eng == GEOPOLARS:
+        if geo_expr is None:
+            pytest.fail(
+                f"{table} is in geopolars_tables but this test passes no geo_expr"
+            )
+
         # Polars initializes its process-wide thread pool on first use.
         os.environ.setdefault("POLARS_MAX_THREADS", "1")
         geo = pytest.importorskip("geopolars")
