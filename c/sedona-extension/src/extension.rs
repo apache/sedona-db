@@ -588,7 +588,14 @@ pub struct SedonaCTableProvider {
         ) -> c_int,
     >,
 
-    /// Get a property value as an Arrow array
+    /// Get a property value as an Arrow array.
+    ///
+    /// `get_column_default:<index>` requests the default for a zero-based decimal
+    /// column index. It takes no arguments and returns one non-null Struct. An
+    /// empty struct means no default. Otherwise the sole field has the column
+    /// name and the literal's type, metadata and value (possibly null).
+    /// Nonliteral defaults return EINVAL. Older providers report ENOTSUP or a
+    /// Utf8 schema for unknown properties.
     pub get_property: Option<
         unsafe extern "C" fn(
             self_: *const SedonaCTableProvider,
