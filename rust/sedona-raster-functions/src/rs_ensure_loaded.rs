@@ -114,8 +114,9 @@ impl RsEnsureLoaded {
             // across queries the underlying storage may change, so the
             // result isn't `Immutable`. Note that the simplifier does fold
             // `Stable` calls whose arguments are constant, so a call over a
-            // constant raster is evaluated at plan time; OutDb references
-            // come from `RS_FromPath`, which is `Volatile` and never folded.
+            // constant raster is evaluated at plan time. `RS_FromPath` is
+            // `Volatile` and never folded, but an OutDb reference written as
+            // a constant `RS_FromStruct` is loaded then.
             signature: Signature::any(1, Volatility::Stable),
         }
     }
