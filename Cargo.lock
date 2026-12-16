@@ -6226,6 +6226,7 @@ dependencies = [
  "approx 0.7.0",
  "arrow-array",
  "arrow-buffer",
+ "arrow-cast",
  "arrow-data",
  "arrow-ipc",
  "arrow-schema",
