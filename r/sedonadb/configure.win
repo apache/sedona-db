@@ -282,18 +282,24 @@ if [ "${NEEDS_GDAL}" = true ] || [ "${NEEDS_PROJ}" = true ]; then
     ' "${SPATIAL_VCPKG_PREFIX}/include/gdal_version.h")"
     SPATIAL_LIBS_RAW="$(spatial_pkg_config --static --libs gdal)" || exit 1
 
-    # gdal-sys bundles libgdal.a into libsedonadbr.a, but a Rust staticlib
-    # does not propagate GDAL's transitive native link requirements to R.
-    # Keep the vcpkg dependency closure while removing the duplicate archive.
-    SPATIAL_LIBS=""
-    for SPATIAL_LIB in ${SPATIAL_LIBS_RAW}; do
-      if [ "${SPATIAL_LIB}" != "-lgdal" ]; then
-        SPATIAL_LIBS="${SPATIAL_LIBS} ${SPATIAL_LIB}"
-      fi
-    done
   else
-    SPATIAL_LIBS="$(spatial_pkg_config --static --libs proj)" || exit 1
+    SPATIAL_LIBS_RAW="$(spatial_pkg_config --static --libs proj)" || exit 1
   fi
+
+  SPATIAL_LIBS=""
+  for SPATIAL_LIB in ${SPATIAL_LIBS_RAW}; do
+    # gdal-sys bundles libgdal.a into libsedonadbr.a. Keep its transitive
+    # dependencies for the R DLL link while removing the duplicate archive.
+    if [ "${NEEDS_GDAL}" = true ] && [ "${SPATIAL_LIB}" = "-lgdal" ]; then
+      continue
+    fi
+    # PROJ's Windows pkg-config metadata includes MSVC import-library names
+    # (e.g., -lshell32.lib and -lole32.lib). MinGW needs the bare -l names.
+    case "${SPATIAL_LIB}" in
+      -l*.lib) SPATIAL_LIB="${SPATIAL_LIB%.lib}" ;;
+    esac
+    SPATIAL_LIBS="${SPATIAL_LIBS} ${SPATIAL_LIB}"
+  done
 
   # Rescan the static dependency closure because GDAL and PROJ contain cycles.
   # The package-level GEOS dependency remains separate and follows the group.
