@@ -312,6 +312,8 @@ pub enum BenchmarkArgSpec {
     Transformed(Box<BenchmarkArgSpec>, ScalarUDF),
     /// A string that will be a constant
     String(String),
+    /// A boolean that will be a constant
+    Boolean(bool),
     /// Randomly generated raster input with a specified width, height
     Raster(usize, usize),
 }
@@ -331,6 +333,7 @@ impl Debug for BenchmarkArgSpec {
             Self::Int32(arg0, arg1) => f.debug_tuple("Int32").field(arg0).field(arg1).finish(),
             Self::Transformed(inner, t) => write!(f, "{}({:?})", t.name(), inner),
             Self::String(s) => write!(f, "String({s})"),
+            Self::Boolean(value) => f.debug_tuple("Boolean").field(value).finish(),
             Self::Raster(w, h) => f.debug_tuple("Raster").field(w).field(h).finish(),
         }
     }
@@ -353,6 +356,7 @@ impl BenchmarkArgSpec {
                 tester.return_type().unwrap()
             }
             BenchmarkArgSpec::String(_) => SedonaType::Arrow(DataType::Utf8),
+            BenchmarkArgSpec::Boolean(_) => SedonaType::Arrow(DataType::Boolean),
             BenchmarkArgSpec::Raster(_, _) => RASTER,
         }
     }
@@ -479,6 +483,14 @@ impl BenchmarkArgSpec {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(string_array)
             }
+            BenchmarkArgSpec::Boolean(value) => Ok((0..num_batches)
+                .map(|_| {
+                    Arc::new(arrow_array::BooleanArray::from(vec![
+                        *value;
+                        rows_per_batch
+                    ])) as ArrayRef
+                })
+                .collect()),
             BenchmarkArgSpec::Raster(width, height) => {
                 let mut arrays = vec![];
                 for _ in 0..num_batches {
@@ -776,6 +788,29 @@ mod test {
             assert_eq!(array.data_type(), &DataType::Int32);
             assert_eq!(array.len(), ROWS_PER_BATCH);
             assert_eq!(array.null_count(), 0);
+        }
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn arg_spec_boolean(#[case] value: bool) {
+        let spec = BenchmarkArgSpec::Boolean(value);
+        assert_eq!(spec.sedona_type(), SedonaType::Arrow(DataType::Boolean));
+        assert_eq!(
+            spec.build_scalar(0).unwrap(),
+            ScalarValue::Boolean(Some(value))
+        );
+        let arrays = spec.build_arrays(0, 2, 3).unwrap();
+        assert_eq!(arrays.len(), 2);
+        for array in arrays {
+            assert_eq!(
+                array
+                    .as_any()
+                    .downcast_ref::<arrow_array::BooleanArray>()
+                    .unwrap(),
+                &arrow_array::BooleanArray::from(vec![value; 3])
+            );
         }
     }
 

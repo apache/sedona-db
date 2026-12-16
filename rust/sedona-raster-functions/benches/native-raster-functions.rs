@@ -191,6 +191,20 @@ fn criterion_benchmark(c: &mut Criterion) {
     benchmark::scalar(c, &f, "native-raster", "rs_skewx", Raster(64, 64));
     benchmark::scalar(c, &f, "native-raster", "rs_skewy", Raster(64, 64));
     benchmark::scalar(c, &f, "native-raster", "rs_srid", Raster(64, 64));
+    for exclude_nodata in [false, true] {
+        benchmark::scalar(
+            c,
+            &f,
+            "native-raster",
+            "rs_summarystats",
+            BenchmarkArgs::ArrayArrayArrayArray(
+                Raster(64, 64),
+                String("count".to_string()),
+                Int32(1, 2),
+                Boolean(exclude_nodata),
+            ),
+        );
+    }
     benchmark::scalar(c, &f, "native-raster", "rs_upperleftx", Raster(64, 64));
     benchmark::scalar(c, &f, "native-raster", "rs_upperlefty", Raster(64, 64));
     benchmark::scalar(c, &f, "native-raster", "rs_width", Raster(64, 64));
