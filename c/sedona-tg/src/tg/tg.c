@@ -3286,6 +3286,9 @@ bool tg_ring_intersects_ring(const struct tg_ring *ring,
     return false;
 }
 
+static bool line_covers_segment(const struct tg_line *line,
+    struct tg_segment seg, int *index);
+
 bool tg_ring_contains_line(const struct tg_ring *a, const struct tg_line *b,
     bool allow_on_edge, bool respect_boundaries)
 {
@@ -3315,18 +3318,26 @@ bool tg_ring_contains_line(const struct tg_ring *a, const struct tg_line *b,
     // } else
 
     if (!allow_on_edge && respect_boundaries) {
-        // outer ring is concave so let's make sure that all inner segments are
-        // fully contained inside of the outer ring.
+        // Every segment must be covered by the ring and either enter its
+        // interior or lie on its boundary; at least one segment must enter
+        // the interior.
         int nsegs = tg_line_num_segments(b);
+        bool intersects_interior = false;
+        int edge_idx = -1;
         for (int i = 0; i < nsegs; i++) {
             struct tg_segment seg = line_segment_at(b, i);
             if (!tg_ring_contains_segment(a, seg, true)) {
                 return false;
             }
-            if (!tg_ring_intersects_segment(a, seg, false)) {
+            if (tg_ring_intersects_segment(a, seg, false)) {
+                intersects_interior = true;
+            } else if (!line_covers_segment((const struct tg_line *)a, seg,
+                    &edge_idx))
+            {
                 return false;
             }
         }
+        return intersects_interior;
     } else {
         // outer ring is concave so let's make sure that all inner segments are
         // fully contained inside of the outer ring.
@@ -4179,14 +4190,44 @@ bool tg_poly_covers_line(const struct tg_poly *a, const struct tg_line *b) {
     return true;
 }
 
+static bool poly_boundary_covers_segment(const struct tg_poly *poly,
+    struct tg_segment seg)
+{
+    const struct tg_ring *ext = tg_poly_exterior(poly);
+    int nholes = tg_poly_num_holes(poly);
+    struct line_covers_segment_iter_ctx ctx = { .rest = seg };
+    for (;;) {
+        ctx.next = ctx.rest.a;
+        struct tg_rect pt_rect = { ctx.rest.a, ctx.rest.a };
+        tg_ring_search(ext, pt_rect, line_covers_segment_iter, &ctx);
+        for (int i = 0; i < nholes && !ctx.covers; i++) {
+            const struct tg_ring *hole = tg_poly_hole_at(poly, i);
+            if (tg_rect_covers_point(tg_ring_rect(hole), ctx.rest.a)) {
+                tg_ring_search(hole, pt_rect, line_covers_segment_iter, &ctx);
+            }
+        }
+        if (ctx.covers) {
+            return true;
+        }
+        if (pteq(ctx.next, ctx.rest.a)) {
+            return false;
+        }
+        ctx.rest.a = ctx.next;
+    }
+}
+
 bool tg_poly_contains_line(const struct tg_poly *a, const struct tg_line *b) {
     if (tg_poly_empty(a) || tg_line_empty(b)) {
         return false;
     }
-    if (!tg_ring_contains_line(tg_poly_exterior(a), b, false, true)) {
+    const struct tg_ring *ext = tg_poly_exterior(a);
+    if (!tg_ring_contains_line(ext, b, false, true)) {
         return false;
     }
     int nholes = tg_poly_num_holes(a);
+    if (nholes == 0) {
+        return true;
+    }
     for (int i = 0; i < nholes; i++) {
         const struct tg_ring *hole = tg_poly_hole_at(a, i);
         // A line wholly on a hole boundary is covered, but has no interior
@@ -4197,7 +4238,24 @@ bool tg_poly_contains_line(const struct tg_poly *a, const struct tg_line *b) {
             return false;
         }
     }
-    return true;
+    int nsegs = tg_line_num_segments(b);
+    for (int i = 0; i < nsegs; i++) {
+        struct tg_segment seg = line_segment_at(b, i);
+        if (!tg_ring_intersects_segment(ext, seg, false)) {
+            continue;
+        }
+        bool in_hole = false;
+        for (int j = 0; j < nholes; j++) {
+            if (tg_ring_contains_segment(tg_poly_hole_at(a, j), seg, true)) {
+                in_hole = true;
+                break;
+            }
+        }
+        if (!in_hole && !poly_boundary_covers_segment(a, seg)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Tests whether a polygon intersects a line.
