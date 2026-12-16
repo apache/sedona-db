@@ -536,6 +536,10 @@ impl ImportedSedonaCExec {
     ///
     /// This will query the plan for its schema and properties.
     pub fn try_new(inner: SedonaCExecutionPlan) -> Result<Self> {
+        Self::try_new_inner(inner, true)
+    }
+
+    fn try_new_inner(inner: SedonaCExecutionPlan, verify_with_fetch: bool) -> Result<Self> {
         // Refuse to import a structure without a valid release callback
         if inner.release.is_none() {
             return sedona_internal_err!("SedonaCExecutionPlan does not have a release callback");
@@ -572,9 +576,11 @@ impl ImportedSedonaCExec {
         // can also tighten its fetch via `with_fetch` (otherwise it marks the limit
         // satisfied and drops an enclosing tighter GlobalLimitExec). Only expose a
         // non-None fetch when the foreign plan supports the complete operation.
-        if let Some(Some(limit)) = fetch_state {
-            if !supports_with_fetch_roundtrip(&inner, limit) {
-                fetch_state = None;
+        if verify_with_fetch {
+            if let Some(Some(limit)) = fetch_state {
+                if !supports_with_fetch_roundtrip(&inner, limit) {
+                    fetch_state = None;
+                }
             }
         }
 
@@ -763,7 +769,8 @@ impl ExecutionPlan for ImportedSedonaCExec {
             return None;
         }
 
-        let mut imported = Self::try_new(updated).ok()?;
+        let mut imported = Self::try_new_inner(updated, false).ok()?;
+        imported.inner.with_property?;
         match (limit, imported.fetch_state) {
             (Some(requested), Some(Some(actual))) if actual <= requested => {}
             (None, Some(None)) => {}
@@ -2614,5 +2621,211 @@ ImportedSedonaCExec
                 );
             }
         });
+    }
+
+    struct CountingFetchForeignPlan {
+        inner: SedonaCExecutionPlan,
+        with_fetch_calls: Arc<AtomicUsize>,
+    }
+
+    impl CountingFetchForeignPlan {
+        fn into_ffi(self) -> SedonaCExecutionPlan {
+            let boxed = Box::new(self);
+            SedonaCExecutionPlan {
+                get_schema: Some(counting_fetch_get_schema),
+                get_property_schema: Some(counting_fetch_get_property_schema),
+                get_property: Some(counting_fetch_get_property),
+                with_property: Some(counting_fetch_with_property),
+                execute: Some(counting_fetch_execute),
+                execute_async: None,
+                reserved: null_mut(),
+                release: Some(counting_fetch_release),
+                private_data: Box::into_raw(boxed) as *mut c_void,
+            }
+        }
+    }
+
+    unsafe extern "C" fn counting_fetch_get_schema(
+        self_: *const SedonaCExecutionPlan,
+        out: *mut FFI_ArrowSchema,
+        err: *mut SedonaCError,
+    ) -> c_int {
+        let state = &*((*self_).private_data as *const CountingFetchForeignPlan);
+        (state.inner.get_schema.unwrap())(&state.inner, out, err)
+    }
+
+    unsafe extern "C" fn counting_fetch_get_property_schema(
+        self_: *const SedonaCExecutionPlan,
+        property: *const c_char,
+        out: *mut FFI_ArrowSchema,
+        err: *mut SedonaCError,
+    ) -> c_int {
+        let state = &*((*self_).private_data as *const CountingFetchForeignPlan);
+        (state.inner.get_property_schema.unwrap())(&state.inner, property, out, err)
+    }
+
+    unsafe extern "C" fn counting_fetch_get_property(
+        self_: *const SedonaCExecutionPlan,
+        property: *const c_char,
+        args: *mut SedonaCExecutionPlanArgs,
+        out: *mut arrow_array::ffi::FFI_ArrowArray,
+        err: *mut SedonaCError,
+    ) -> c_int {
+        let state = &*((*self_).private_data as *const CountingFetchForeignPlan);
+        (state.inner.get_property.unwrap())(&state.inner, property, args, out, err)
+    }
+
+    unsafe extern "C" fn counting_fetch_with_property(
+        self_: *const SedonaCExecutionPlan,
+        property: *const c_char,
+        args: *mut SedonaCExecutionPlanArgs,
+        out: *mut SedonaCExecutionPlan,
+        err: *mut SedonaCError,
+    ) -> c_int {
+        let state = &*((*self_).private_data as *const CountingFetchForeignPlan);
+        if cstr_from_ptr_or_empty(property).as_ref() == "fetch" {
+            state.with_fetch_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut updated = SedonaCExecutionPlan::default();
+        let code =
+            (state.inner.with_property.unwrap())(&state.inner, property, args, &mut updated, err);
+        if code == ERRNO_OK && updated.release.is_some() {
+            let wrapped = CountingFetchForeignPlan {
+                inner: updated,
+                with_fetch_calls: state.with_fetch_calls.clone(),
+            }
+            .into_ffi();
+            std::ptr::write(out, wrapped);
+        }
+        code
+    }
+
+    unsafe extern "C" fn counting_fetch_execute(
+        self_: *const SedonaCExecutionPlan,
+        args: *mut SedonaCExecutionPlanArgs,
+        out: *mut FFI_ArrowArrayStream,
+        err: *mut SedonaCError,
+    ) -> c_int {
+        let state = &*((*self_).private_data as *const CountingFetchForeignPlan);
+        (state.inner.execute.unwrap())(&state.inner, args, out, err)
+    }
+
+    unsafe extern "C" fn counting_fetch_release(self_: *mut SedonaCExecutionPlan) {
+        if !(*self_).private_data.is_null() {
+            let _ = Box::from_raw((*self_).private_data as *mut CountingFetchForeignPlan);
+            (*self_).private_data = null_mut();
+        }
+        (*self_).release = None;
+    }
+
+    #[test]
+    fn test_with_fetch_invokes_foreign_callback_once_and_preserves_sync_mode() {
+        let runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+        let with_fetch_calls = Arc::new(AtomicUsize::new(0));
+
+        let exec = make_memory_exec(vec![vec![1, 2, 3, 4, 5]], None);
+        let inner: SedonaCExecutionPlan =
+            ExportedExecutionPlan::new(exec.clone(), task_ctx.clone(), runtime.clone()).into();
+        let foreign = CountingFetchForeignPlan {
+            inner,
+            with_fetch_calls: with_fetch_calls.clone(),
+        }
+        .into_ffi();
+
+        let imported = ImportedSedonaCExec::try_new(foreign).unwrap();
+        assert_eq!(with_fetch_calls.load(Ordering::SeqCst), 0);
+
+        let limited = imported
+            .with_fetch(Some(2))
+            .expect("with_fetch(Some(2)) should succeed");
+        assert_eq!(limited.fetch(), Some(2));
+        assert_eq!(
+            with_fetch_calls.load(Ordering::SeqCst),
+            1,
+            "with_fetch must invoke the foreign with_property(\"fetch\") callback exactly once"
+        );
+
+        let tightened = limited
+            .with_fetch(Some(1))
+            .expect("with_fetch(Some(1)) should succeed");
+        assert_eq!(tightened.fetch(), Some(1));
+        assert_eq!(
+            with_fetch_calls.load(Ordering::SeqCst),
+            2,
+            "tightening fetch must invoke the foreign callback once without redundant probing"
+        );
+
+        // Verify ExportedExecutionPlan::with_async_execution(false) keeps execute_async = None
+        // on the plan returned by with_property("fetch").
+        let sync_only_ffi: SedonaCExecutionPlan =
+            ExportedExecutionPlan::new(exec, task_ctx, runtime)
+                .with_async_execution(false)
+                .into();
+        assert!(sync_only_ffi.execute_async.is_none());
+        let payload = br#"{"fetch":2}"#;
+        let mut ffi_args = SedonaCExecutionPlanArgs {
+            args: payload.as_ptr(),
+            args_len: payload.len(),
+            exec_plans: std::ptr::null(),
+            num_exec_plans: 0,
+            exprs: std::ptr::null(),
+            num_exprs: 0,
+            reserved: null_mut(),
+        };
+        let mut updated = SedonaCExecutionPlan::default();
+        let mut err = SedonaCError::default();
+        let code = unsafe {
+            sync_only_ffi.with_property.unwrap()(
+                &sync_only_ffi,
+                c"fetch".as_ptr(),
+                &mut ffi_args,
+                &mut updated,
+                &mut err,
+            )
+        };
+        assert_eq!(code, ERRNO_OK);
+        assert!(updated.release.is_some());
+        assert!(
+            updated.execute_async.is_none(),
+            "with_property(\"fetch\") must preserve with_async_execution(false)"
+        );
+    }
+
+    #[test]
+    fn test_exported_global_limit_exec_preserves_tighter_outer_limit() {
+        let runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+        let config = ConfigOptions::new();
+
+        // DataFusion's GlobalLimitExec exposes fetch() == Some(5) while returning
+        // None from with_fetch(). Exporting it directly must not allow an outer
+        // tighter GlobalLimitExec(2) to be dropped by LimitPushdown.
+        let mem = make_memory_exec(vec![vec![1, 2, 3, 4, 5, 6, 7]], None);
+        let foreign_limit: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(mem, 0, Some(5)));
+        assert_eq!(foreign_limit.fetch(), Some(5));
+        assert!(foreign_limit.with_fetch(Some(2)).is_none());
+
+        let exported = ExportedExecutionPlan::new(foreign_limit, task_ctx.clone(), runtime.clone());
+        let imported = ImportedSedonaCExec::try_new(exported.into()).unwrap();
+        assert_eq!(imported.fetch(), None);
+        assert!(imported.with_fetch(Some(2)).is_none());
+
+        let outer_limited: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(Arc::new(imported), 0, Some(2)));
+        let optimized = LimitPushdown::new()
+            .optimize(outer_limited, &config)
+            .unwrap();
+        assert!(
+            displayable(optimized.as_ref())
+                .indent(false)
+                .to_string()
+                .contains("LimitExec"),
+            "tighter outer LimitExec must be preserved above exported GlobalLimitExec"
+        );
+        assert_eq!(
+            collect_sorted_ids(optimized, task_ctx, &runtime),
+            vec![1, 2]
+        );
     }
 }
