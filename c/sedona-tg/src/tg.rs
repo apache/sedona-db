@@ -812,6 +812,7 @@ mod test {
             for (line, contains, covers) in [
                 ("LINESTRING (0 1, 1 1, 1.5 1.5)", true, true),
                 ("LINESTRING (1 0, 1 2)", true, true),
+                ("LINESTRING (1 2, 1 0)", true, true),
                 ("LINESTRING (0 0, 1 0, 1 2)", true, true),
                 ("LINESTRING (0.5 0.5, 1 0, 1 2)", true, true),
                 ("LINESTRING (0 1, 2 1)", true, true),
@@ -822,6 +823,7 @@ mod test {
                 check(l_shape, line, contains, covers);
             }
             test_predicate::<Touches>(l_shape, "LINESTRING (1 0, 1 2)", false);
+            test_predicate::<Touches>(l_shape, "LINESTRING (1 2, 1 0)", false);
         }
 
         for c_shape in [
@@ -857,6 +859,8 @@ mod test {
         let with_hole = "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), (1 1, 3 1, 3 3, 1 3, 1 1))";
         check(with_hole, "LINESTRING (0 0, 2 0, 2 0.5)", true, true);
         check(with_hole, "LINESTRING (1 1, 3 1, 3.5 1)", true, true);
+        check(with_hole, "LINESTRING (1 1, 4 1)", true, true);
+        check(with_hole, "LINESTRING (3 3, 0 3)", true, true);
         check(with_hole, "LINESTRING (0 1, 3 1)", true, true);
         check(with_hole, "LINESTRING (1 1, 3 1, 3 3)", false, true);
 
@@ -904,22 +908,52 @@ mod test {
             true,
         );
 
-        for (poly, line) in [
+        for (poly, line, touches) in [
             (
                 "POLYGON ((0 0, 1 5, 0 7, 0 0))",
                 "LINESTRING (0 0, 0.2 1, 1 5)",
+                true,
+            ),
+            (
+                "POLYGON ((0 0, 1 5, 0 7, 0 0))",
+                "LINESTRING (0 0, 0.2 1, 0.6 3, 1 5)",
+                true,
+            ),
+            (
+                "POLYGON ((1 5, 0 7, 0 0, 1 5))",
+                "LINESTRING (0 0, 0.2 1, 0.6 3, 1 5)",
+                true,
             ),
             (
                 "POLYGON ((0 0, 1 5, 0 7, 0 0))",
                 "LINESTRING (0.2 1, 0.6 3)",
+                true,
+            ),
+            (
+                "POLYGON ((0 0, 1 5, 5 5, 5 0, 0 0))",
+                "LINESTRING (0.2 1, 0.4 2)",
+                false,
+            ),
+            (
+                "POLYGON ((0 0, 1 5, 5 5, 5 0, 0 0), (2 2, 3 2, 3 3, 2 3, 2 2))",
+                "LINESTRING (0.2 1, 0.4 2)",
+                false,
             ),
             (
                 "POLYGON ((0 0, 3 1, 3 4, 0 4, 0 0))",
                 "LINESTRING (0 0, 1 0.3333333333333333, 3 1)",
+                true,
+            ),
+            (
+                "POLYGON ((0 0, 3 1, 3 4, 2 4, 2 3, 1 3, 1 4, 0 4, 0 0))",
+                "LINESTRING (0 0, 1 0.3333333333333333, 3 1)",
+                true,
             ),
         ] {
-            test_predicate::<Contains>(poly, line, false);
-            test_predicate::<Within>(line, poly, false);
+            check(poly, line, false, true);
+            if touches {
+                test_predicate::<Touches>(poly, line, true);
+            }
         }
 
         let hole_touches_ext = "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), (0 2, 2 1, 2 3, 0 2))";
@@ -941,6 +975,36 @@ mod test {
         );
         check(two_touching_holes, "LINESTRING (1 3, 5 3)", false, true);
         check(two_touching_holes, "LINESTRING (1 3, 5.5 3)", true, true);
+
+        let notch_midpoint = "POLYGON ((0 0, 2 0, 2 4, 1 4, 0.7 2, 0 4, 0 0))";
+        for line in ["LINESTRING (0.4 0, 1 4)", "LINESTRING (1 4, 0.4 0)"] {
+            check(notch_midpoint, line, true, true);
+            test_predicate::<Touches>(notch_midpoint, line, false);
+        }
+        let ulp_slit = "POLYGON ((0 0, 3 0, 3 2, 1.0000000000000002 2, \
+            1.0000000000000002 1, 1 1, 1 2, 0 2, 0 0))";
+        check(ulp_slit, "LINESTRING (0 2, 3 2)", false, false);
+        test_predicate::<Touches>(ulp_slit, "LINESTRING (0 2, 3 2)", true);
+
+        let concave_hole_outer = "POLYGON ((-1 -1, 5 -1, 5 5, -1 5, -1 -1), \
+            (0 0, 4 0, 4 4, 2 2, 0 4, 0 0))";
+        for (inner, expected) in [
+            ("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))", false),
+            ("POLYGON ((0 0, 4 0, 4 4, 2 2, 0 4, 0 0))", false),
+            ("POLYGON ((0 4, 2 2, 4 4, 0 4))", true),
+            (
+                "POLYGON ((-0.5 -0.5, 4.5 -0.5, 4.5 4.5, -0.5 4.5, -0.5 -0.5), \
+                 (0 0, 4 0, 4 4, 0 4, 0 0))",
+                true,
+            ),
+            (
+                "POLYGON ((-0.5 -0.5, 4.5 -0.5, 4.5 4.5, -0.5 4.5, -0.5 -0.5), \
+                 (1 0.5, 3 0.5, 3 1.5, 1 1.5, 1 0.5))",
+                false,
+            ),
+        ] {
+            check(concave_hole_outer, inner, expected, expected);
+        }
 
         let multi_poly = "MULTIPOLYGON (((0 0, 2 0, 2 2, 0 2, 0 0)), \
             ((10 0, 12 0, 12 2, 10 2, 10 0)))";
@@ -1004,8 +1068,16 @@ mod test {
             assert!(Contains::evaluate(&comb_geom, &comb_in).unwrap());
             assert!(Within::evaluate(&comb_in, &comb_geom).unwrap());
             assert!(Covers::evaluate(&comb_geom, &comb_in).unwrap());
+            assert!(!Touches::evaluate(&comb_geom, &comb_in).unwrap());
             assert!(!Contains::evaluate(&comb_geom, &comb_gaps).unwrap());
             assert!(!Covers::evaluate(&comb_geom, &comb_gaps).unwrap());
+            assert!(Touches::evaluate(&comb_geom, &comb_gaps).unwrap());
+
+            let hole_outer = Geom::parse_wkt(concave_hole_outer, index_type).unwrap();
+            let hole_env =
+                Geom::parse_wkt("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))", index_type).unwrap();
+            assert!(!Contains::evaluate(&hole_outer, &hole_env).unwrap());
+            assert!(!Covers::evaluate(&hole_outer, &hole_env).unwrap());
         }
     }
 }

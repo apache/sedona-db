@@ -2958,22 +2958,14 @@ static bool contsegiter3(struct tg_segment seg2, int index, void *udata) {
     return true;
 }
 
-static double mid_double(double a, double b) {
-    double sum = a + b;
-    if (isfinite(sum)) {
-        return sum * 0.5;
-    }
-    return a * 0.5 + b * 0.5;
-}
-
 static double seg_point_key(struct tg_point p, bool use_x, double sign) {
     return (use_x ? p.x : p.y) * sign;
 }
 
 struct seg_event {
     double key;
-    struct tg_point pt;
     int delta;
+    int flip;
 };
 
 struct seg_partition {
@@ -2982,7 +2974,6 @@ struct seg_partition {
     double sign;
     double key_a;
     double key_b;
-    bool stop_on_crossing;
     bool touched;
     bool proper_crossing;
     bool oom;
@@ -2993,7 +2984,7 @@ struct seg_partition {
 };
 
 static bool seg_partition_init(struct seg_partition *part,
-    struct tg_segment seg, bool stop_on_crossing)
+    struct tg_segment seg)
 {
     double dx = seg.b.x - seg.a.x;
     double dy = seg.b.y - seg.a.y;
@@ -3009,17 +3000,16 @@ static bool seg_partition_init(struct seg_partition *part,
     part->sign = sign;
     part->key_a = key_a;
     part->key_b = key_b;
-    part->stop_on_crossing = stop_on_crossing;
     part->touched = false;
     part->proper_crossing = false;
     part->oom = false;
     part->events = part->stack_buf;
     part->cap = (int)(sizeof(part->stack_buf) / sizeof(part->stack_buf[0]));
     part->events[0] = (struct seg_event){
-        .key = key_a, .pt = seg.a, .delta = 0,
+        .key = key_a, .delta = 0, .flip = 0,
     };
     part->events[1] = (struct seg_event){
-        .key = key_b, .pt = seg.b, .delta = 0,
+        .key = key_b, .delta = 0, .flip = 0,
     };
     part->nevents = 2;
     return true;
@@ -3032,7 +3022,7 @@ static void seg_partition_free(struct seg_partition *part) {
 }
 
 static bool seg_partition_push(struct seg_partition *part, double key,
-    struct tg_point pt, int delta)
+    int delta, int flip)
 {
     if (part->nevents == part->cap) {
         int new_cap = part->cap * 2;
@@ -3058,8 +3048,8 @@ static bool seg_partition_push(struct seg_partition *part, double key,
     }
     part->events[part->nevents++] = (struct seg_event){
         .key = key,
-        .pt = pt,
         .delta = delta,
+        .flip = flip,
     };
     return true;
 }
@@ -3069,13 +3059,9 @@ static bool seg_partition_add_collinear(struct seg_partition *part,
 {
     double kc = seg_point_key(c, part->use_x, part->sign);
     double kd = seg_point_key(d, part->use_x, part->sign);
-    struct tg_point lo_pt = c;
-    struct tg_point hi_pt = d;
     double lo_k = kc;
     double hi_k = kd;
     if (kd < kc) {
-        lo_pt = d;
-        hi_pt = c;
         lo_k = kd;
         hi_k = kc;
     }
@@ -3085,18 +3071,13 @@ static bool seg_partition_add_collinear(struct seg_partition *part,
     part->touched = true;
     if (lo_k < part->key_a) {
         lo_k = part->key_a;
-        lo_pt = part->seg.a;
     }
     if (hi_k > part->key_b) {
         hi_k = part->key_b;
-        hi_pt = part->seg.b;
     }
     if (lo_k < hi_k) {
-        return seg_partition_push(part, lo_k, lo_pt, 1) &&
-            seg_partition_push(part, hi_k, hi_pt, -1);
-    }
-    if (lo_k > part->key_a && lo_k < part->key_b) {
-        return seg_partition_push(part, lo_k, lo_pt, 0);
+        return seg_partition_push(part, lo_k, 1, 0) &&
+            seg_partition_push(part, hi_k, -1, 0);
     }
     return true;
 }
@@ -3118,16 +3099,10 @@ static bool seg_partition_iter(struct tg_segment edge, int index,
     if (oc == 0 && od == 0) {
         return seg_partition_add_collinear(part, c, d);
     }
-    if ((oc > 0 && od > 0) || (oc < 0 && od < 0)) {
-        return true;
-    }
-    int oa = orient_exact(c, d, a);
-    int ob = orient_exact(c, d, b);
-    if ((oa > 0 && ob > 0) || (oa < 0 && ob < 0)) {
-        return true;
-    }
-    part->touched = true;
-    if (oc != 0 && od != 0 && oa != 0 && ob != 0) {
+    if (c.x != d.x && c.y != d.y &&
+        tg_rect_covers_rect(tg_segment_rect(edge),
+            tg_segment_rect(part->seg)))
+    {
         // Keep sub-ULP slanted-edge wobble consistent with raycast/collinear.
         struct tg_point e0 = c;
         struct tg_point e1 = d;
@@ -3140,18 +3115,32 @@ static bool seg_partition_iter(struct tg_segment edge, int index,
         {
             return seg_partition_add_collinear(part, c, d);
         }
-        part->proper_crossing = true;
-        return !part->stop_on_crossing;
     }
-    if (oc == 0) {
+    if ((oc > 0 && od > 0) || (oc < 0 && od < 0)) {
+        return true;
+    }
+    int oa = orient_exact(c, d, a);
+    int ob = orient_exact(c, d, b);
+    if ((oa > 0 && ob > 0) || (oa < 0 && ob < 0)) {
+        return true;
+    }
+    part->touched = true;
+    if (oc != 0 && od != 0 && oa != 0 && ob != 0) {
+        part->proper_crossing = true;
+        return false;
+    }
+    // Track even-odd parity along seg shifted infinitesimally to its left
+    // (orient > 0): an edge meeting seg at an interior vertex crosses that
+    // shifted line iff its other endpoint lies strictly on the left.
+    if (oc == 0 && od > 0) {
         double kc = seg_point_key(c, part->use_x, part->sign);
         if (kc > part->key_a && kc < part->key_b) {
-            return seg_partition_push(part, kc, c, 0);
+            return seg_partition_push(part, kc, 0, 1);
         }
-    } else if (od == 0) {
+    } else if (od == 0 && oc > 0) {
         double kd = seg_point_key(d, part->use_x, part->sign);
         if (kd > part->key_a && kd < part->key_b) {
-            return seg_partition_push(part, kd, d, 0);
+            return seg_partition_push(part, kd, 0, 1);
         }
     }
     return true;
@@ -3163,8 +3152,92 @@ static int seg_event_cmp(const void *a, const void *b) {
     return (ka > kb) - (ka < kb);
 }
 
+struct seg_start_ctx {
+    struct tg_segment seg;
+    int sy;
+    bool in;
+};
+
+static bool seg_start_eval_edge(struct tg_segment edge, int index,
+    void *udata)
+{
+    (void)index;
+    struct seg_start_ctx *ctx = udata;
+    struct tg_point e0 = edge.a;
+    struct tg_point e1 = edge.b;
+    if (e0.y == e1.y) {
+        return true;
+    }
+    if (e1.y < e0.y) {
+        struct tg_point tmp = e0;
+        e0 = e1;
+        e1 = tmp;
+    }
+    struct tg_point a = ctx->seg.a;
+    if (ctx->sy > 0) {
+        if (a.y < e0.y || a.y >= e1.y) {
+            return true;
+        }
+    } else {
+        if (a.y <= e0.y || a.y > e1.y) {
+            return true;
+        }
+    }
+    double xmin = fmin0(e0.x, e1.x);
+    if (a.x < xmin) {
+        ctx->in = !ctx->in;
+        return true;
+    }
+    double xmax = fmax0(e0.x, e1.x);
+    if (a.x > xmax) {
+        return true;
+    }
+    int o = orient_exact(e0, e1, a);
+    if (o == 0) {
+        o = orient_exact(e0, e1, ctx->seg.b);
+        if (o == 0) {
+            o = ctx->seg.b.y > a.y ? 1 : -1;
+        }
+    }
+    if (o > 0) {
+        ctx->in = !ctx->in;
+    }
+    return true;
+}
+
+// Exact point-in-ring test for a + d1*(b-a) + d2*left_normal(b-a) as
+// 0 < d2 << d1 -> 0, matching the left-shifted sweep parity.
+static bool ring_contains_seg_start(const struct tg_ring *ring,
+    struct tg_segment seg)
+{
+    struct tg_point a = seg.a;
+    if (!(a.x >= ring->rect.min.x && a.x <= ring->rect.max.x &&
+          a.y >= ring->rect.min.y && a.y <= ring->rect.max.y))
+    {
+        return false;
+    }
+    int sy = seg.b.y != a.y ? (seg.b.y > a.y ? 1 : -1)
+                            : (seg.b.x > a.x ? 1 : -1);
+    if ((sy > 0 && a.y == ring->rect.max.y) ||
+        (sy < 0 && a.y == ring->rect.min.y))
+    {
+        return false;
+    }
+    struct seg_start_ctx ctx = {
+        .seg = seg,
+        .sy = sy,
+        .in = false,
+    };
+    struct tg_rect ray = {
+        .min = { a.x, a.y },
+        .max = { ring->rect.max.x, a.y },
+    };
+    tg_ring_search(ring, ray, seg_start_eval_edge, &ctx);
+    return ctx.in;
+}
+
 static bool seg_partition_any_uncovered(struct seg_partition *part,
-    bool (*pred)(struct tg_point mid, const void *udata), const void *udata)
+    bool in_start, bool want_in)
 {
     int n = part->nevents;
     if (n > 2) {
@@ -3184,36 +3257,22 @@ static bool seg_partition_any_uncovered(struct seg_partition *part,
         }
     }
     int depth = 0;
+    bool in = in_start;
     int i = 0;
     while (i < n) {
         double cur_key = part->events[i].key;
-        struct tg_point cur_pt = part->events[i].pt;
         while (i < n && part->events[i].key == cur_key) {
             depth += part->events[i].delta;
+            if (part->events[i].flip) {
+                in = !in;
+            }
             i++;
         }
-        if (i < n && depth == 0) {
-            struct tg_point next_pt = part->events[i].pt;
-            struct tg_point mid = {
-                .x = mid_double(cur_pt.x, next_pt.x),
-                .y = mid_double(cur_pt.y, next_pt.y),
-            };
-            if (pred(mid, udata)) {
-                return true;
-            }
+        if (i < n && depth == 0 && in == want_in) {
+            return true;
         }
     }
     return false;
-}
-
-static bool ring_point_outside(struct tg_point mid, const void *udata) {
-    return !tg_ring_contains_point((const struct tg_ring *)udata, mid,
-        true).hit;
-}
-
-static bool ring_point_strictly_inside(struct tg_point mid, const void *udata) {
-    return tg_ring_contains_point((const struct tg_ring *)udata, mid,
-        false).hit;
 }
 
 bool tg_ring_contains_segment(const struct tg_ring *ring,
@@ -3250,7 +3309,7 @@ bool tg_ring_contains_segment(const struct tg_ring *ring,
             return true;
         }
         struct seg_partition part;
-        if (!seg_partition_init(&part, seg, true)) {
+        if (!seg_partition_init(&part, seg)) {
             return false;
         }
         tg_ring_search(ring, tg_segment_rect(seg), seg_partition_iter, &part);
@@ -3260,8 +3319,8 @@ bool tg_ring_contains_segment(const struct tg_ring *ring,
         } else if (!part.touched && res_a.idx == -1 && res_b.idx == -1) {
             contained = true;
         } else {
-            contained = !seg_partition_any_uncovered(&part,
-                ring_point_outside, ring);
+            bool in_start = ring_contains_seg_start(ring, seg);
+            contained = !seg_partition_any_uncovered(&part, in_start, false);
         }
         seg_partition_free(&part);
         return contained;
@@ -3309,7 +3368,7 @@ bool tg_ring_intersects_segment(const struct tg_ring *ring,
         return false;
     }
     struct seg_partition part;
-    if (!seg_partition_init(&part, seg, true)) {
+    if (!seg_partition_init(&part, seg)) {
         return false;
     }
     tg_ring_search(ring, tg_segment_rect(seg), seg_partition_iter, &part);
@@ -3321,8 +3380,8 @@ bool tg_ring_intersects_segment(const struct tg_ring *ring,
     } else if (!part.touched && res_a.idx == -1 && res_b.idx == -1) {
         intersects = false;
     } else {
-        intersects = seg_partition_any_uncovered(&part,
-            ring_point_strictly_inside, ring);
+        bool in_start = ring_contains_seg_start(ring, seg);
+        intersects = seg_partition_any_uncovered(&part, in_start, true);
     }
     seg_partition_free(&part);
     return intersects;
@@ -3406,7 +3465,7 @@ bool tg_ring_intersects_ring(const struct tg_ring *ring,
             return true;
         }
     }
-    return false;
+    return tg_ring_contains_ring(other, ring, true);
 }
 
 bool tg_ring_contains_line(const struct tg_ring *a, const struct tg_line *b,
@@ -4291,10 +4350,6 @@ bool tg_poly_covers_line(const struct tg_poly *a, const struct tg_line *b) {
     return true;
 }
 
-static bool poly_point_strictly_inside(struct tg_point mid, const void *udata) {
-    return tg_poly_contains_point((const struct tg_poly *)udata, mid);
-}
-
 static bool poly_segment_intersects_interior(const struct tg_poly *poly,
     struct tg_segment seg)
 {
@@ -4308,20 +4363,33 @@ static bool poly_segment_intersects_interior(const struct tg_poly *poly,
         return true;
     }
     struct seg_partition part;
-    if (!seg_partition_init(&part, seg, false)) {
+    if (!seg_partition_init(&part, seg)) {
         return false;
     }
     struct tg_rect seg_rect = tg_segment_rect(seg);
-    tg_ring_search(tg_poly_exterior(poly), seg_rect, seg_partition_iter, &part);
+    const struct tg_ring *ext = tg_poly_exterior(poly);
+    tg_ring_search(ext, seg_rect, seg_partition_iter, &part);
     int nholes = tg_poly_num_holes(poly);
-    for (int i = 0; i < nholes && !part.oom; i++) {
+    for (int i = 0; i < nholes && !part.oom && !part.proper_crossing; i++) {
         const struct tg_ring *hole = tg_poly_hole_at(poly, i);
         if (tg_rect_intersects_rect(tg_ring_rect(hole), seg_rect)) {
             tg_ring_search(hole, seg_rect, seg_partition_iter, &part);
         }
     }
-    bool inside = !part.oom &&
-        seg_partition_any_uncovered(&part, poly_point_strictly_inside, poly);
+    bool inside;
+    if (part.oom) {
+        inside = false;
+    } else if (part.proper_crossing) {
+        inside = true;
+    } else {
+        bool in_start = ring_contains_seg_start(ext, seg);
+        for (int i = 0; i < nholes; i++) {
+            if (ring_contains_seg_start(tg_poly_hole_at(poly, i), seg)) {
+                in_start = !in_start;
+            }
+        }
+        inside = seg_partition_any_uncovered(&part, in_start, true);
+    }
     seg_partition_free(&part);
     return inside;
 }
