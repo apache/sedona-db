@@ -781,19 +781,22 @@ fn wrap_expr_columns(
 #[cfg(test)]
 mod test {
     use std::ops::Deref;
+    use std::path::Path;
 
-    use arrow_array::RecordBatch;
+    use arrow_array::{Int64Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
-    use datafusion::datasource::file_format::FileFormat;
+    use datafusion::datasource::file_format::{FileFormat, format_as_file_type};
     use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
     use datafusion::datasource::table_schema::TableSchema;
     use datafusion::execution::object_store::ObjectStoreUrl;
     use datafusion::{
         execution::SessionStateBuilder,
-        prelude::{ParquetReadOptions, SessionContext, col},
+        prelude::{DataFrame, ParquetReadOptions, SessionContext, col},
     };
     use datafusion_common::ScalarValue;
-    use datafusion_expr::{Expr, Operator, ScalarUDF, Signature, SimpleScalarUDF, Volatility};
+    use datafusion_expr::{
+        Expr, LogicalPlanBuilder, Operator, ScalarUDF, Signature, SimpleScalarUDF, Volatility,
+    };
     use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
 
@@ -802,8 +805,9 @@ mod test {
     use sedona_schema::crs::deserialize_crs;
     use sedona_schema::datatypes::{SedonaType, WKB_GEOMETRY};
     use sedona_schema::schema::SedonaSchema;
-    use sedona_testing::create::create_scalar;
+    use sedona_testing::create::{create_array, create_scalar};
     use sedona_testing::data::{geoarrow_data_dir, test_geoparquet};
+    use tempfile::tempdir;
 
     use super::*;
 
@@ -1021,6 +1025,128 @@ mod test {
 
         let batches_out = df.collect().await.unwrap();
         assert!(!batches_out.is_empty());
+    }
+
+    async fn write_geoparquet_v2(ctx: &SessionContext, df: DataFrame, path: &Path) {
+        let format = GeoParquetFormatFactory::new_with_options(TableGeoParquetOptions {
+            geoparquet_version: crate::options::GeoParquetVersion::V2_0,
+            ..Default::default()
+        });
+        let file_type = format_as_file_type(Arc::new(format));
+        let plan = LogicalPlanBuilder::copy_to(
+            df.into_unoptimized_plan(),
+            path.to_string_lossy().into(),
+            file_type,
+            Default::default(),
+            vec![],
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        DataFrame::new(ctx.state(), plan).collect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_geostats_pruning_matches_columns_by_name() {
+        let tmpdir = tempdir().unwrap();
+        let ctx = setup_context();
+
+        // Both rows have geom at (0, 0) and other_geom at (100, 100).
+        let geom = create_array(&[Some("POINT (0 0)"), Some("POINT (0 0)")], &WKB_GEOMETRY);
+        let other_geom = create_array(
+            &[Some("POINT (100 100)"), Some("POINT (100 100)")],
+            &WKB_GEOMETRY,
+        );
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            WKB_GEOMETRY.to_storage_field("geom", true).unwrap(),
+            WKB_GEOMETRY.to_storage_field("other_geom", true).unwrap(),
+        ]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2])), geom, other_geom],
+        )
+        .unwrap();
+        ctx.register_batch("points", batch).unwrap();
+
+        // Write the same columns in opposite orders to two GeoParquet 2.0
+        // files with native Parquet geometry statistics.
+        let points = ctx.table("points").await.unwrap();
+        write_geoparquet_v2(
+            &ctx,
+            points
+                .clone()
+                .filter(col("id").eq(datafusion_expr::lit(1i64)))
+                .unwrap()
+                .select(vec![col("id"), col("geom"), col("other_geom")])
+                .unwrap(),
+            &tmpdir.path().join("a.parquet"),
+        )
+        .await;
+        write_geoparquet_v2(
+            &ctx,
+            points
+                .filter(col("id").eq(datafusion_expr::lit(2i64)))
+                .unwrap()
+                .select(vec![col("id"), col("other_geom"), col("geom")])
+                .unwrap(),
+            &tmpdir.path().join("b.parquet"),
+        )
+        .await;
+
+        let udf: ScalarUDF = SimpleScalarUDF::new_with_signature(
+            "st_intersects",
+            Signature::any(2, Volatility::Immutable),
+            DataType::Boolean,
+            Arc::new(|_args| Ok(ScalarValue::Boolean(Some(true)).into())),
+        )
+        .into();
+        ctx.register_udf(udf.clone());
+
+        let window = create_scalar(
+            Some("POLYGON ((-1 -1, 1 -1, 1 1, -1 1, -1 -1))"),
+            &WKB_GEOMETRY,
+        );
+        let storage_field = WKB_GEOMETRY.to_storage_field("", true).unwrap();
+        let table_path = format!("{}/*.parquet", tmpdir.path().display());
+
+        let collect_ids = || async {
+            let batches = ctx
+                .table(&table_path)
+                .await
+                .unwrap()
+                .filter(udf.call(vec![
+                    col("geom"),
+                    Expr::Literal(window.clone(), Some(storage_field.metadata().into())),
+                ]))
+                .unwrap()
+                .select(vec![col("id")])
+                .unwrap()
+                .sort(vec![col("id").sort(true, true)])
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .values()
+                        .to_vec()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(collect_ids().await, vec![1, 2]);
+
+        ctx.sql("SET datafusion.execution.parquet.pruning TO false")
+            .await
+            .unwrap();
+        assert_eq!(collect_ids().await, vec![1, 2]);
     }
 
     #[tokio::test]
