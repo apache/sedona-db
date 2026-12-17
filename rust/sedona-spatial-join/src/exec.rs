@@ -17,14 +17,21 @@
 use std::{fmt::Formatter, sync::Arc};
 
 use arrow_schema::SchemaRef;
-use datafusion_common::{JoinSide, Result, project_schema, tree_node::TreeNodeRecursion};
+use datafusion_common::{
+    JoinSide, Result, config::ConfigOptions, plan_err, project_schema, tree_node::TreeNodeRecursion,
+};
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_expr::JoinType;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::equivalence::{ProjectionMapping, join_equivalence_properties};
+use datafusion_physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
 use datafusion_physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
     common::can_project,
+    filter_pushdown::{
+        ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase,
+        FilterPushdownPropagation,
+    },
     joins::utils::{ColumnIndex, JoinFilter, build_join_schema, check_join_is_valid},
     joins::utils::{reorder_output_after_swap, swap_join_projection},
     metrics::{ExecutionPlanMetricsSet, MetricsSet},
@@ -34,6 +41,7 @@ use parking_lot::Mutex;
 use sedona_common::{SpatialJoinOptions, sedona_internal_err};
 
 use crate::{
+    dynamic_filter::{DynamicFilterTarget, SpatialJoinDynamicFilter, st_intersects_udf},
     join_provider::{DefaultSpatialJoinProvider, SpatialJoinProvider},
     prepare::{SpatialJoinComponents, SpatialJoinComponentsBuilder},
     spatial_predicate::{KNNPredicate, SpatialPredicate, SpatialPredicateTrait},
@@ -117,6 +125,9 @@ pub struct SpatialJoinExec {
     seed: u64,
     /// Factories to create the index builder and evaluated batches
     join_provider: Arc<dyn SpatialJoinProvider>,
+    /// Dynamic filter on the probe side that is updated with the bounds of the
+    /// build side once it has been collected
+    dynamic_filter: Option<Arc<DynamicFilterPhysicalExpr>>,
 }
 
 impl SpatialJoinExec {
@@ -177,6 +188,7 @@ impl SpatialJoinExec {
             once_async_spatial_join_components: Arc::new(Mutex::new(None)),
             seed,
             join_provider: Arc::new(DefaultSpatialJoinProvider),
+            dynamic_filter: None,
         })
     }
 
@@ -188,6 +200,79 @@ impl SpatialJoinExec {
         self.join_provider = join_provider;
         self
     }
+
+    /// Create a dynamic filter for the probe side of this join
+    ///
+    /// Returns `None` if this join can't filter its probe side: dropping probe
+    /// rows that meet no build-side geometry must not change the output (e.g., not
+    /// a right or full outer join), the predicate must be a relation such as
+    /// `ST_Intersects()` or a distance predicate with a literal distance between
+    /// planar geometries (not a KNN predicate), and the probe operand must be a
+    /// column of the probe input.
+    ///
+    /// The filter passes everything until it is attached to this join with
+    /// [`Self::with_dynamic_filter_expr`] and the join executes: once the build side
+    /// has been collected, the join updates the filter to
+    /// `ST_Intersects(<probe column>, <envelope>) OR ...` over a few envelopes that
+    /// cover the build side and marks it complete. Engines that don't run
+    /// DataFusion's filter pushdown optimizer can push the filter into the probe
+    /// side scan themselves.
+    pub fn create_dynamic_filter(&self) -> Result<Option<Arc<DynamicFilterPhysicalExpr>>> {
+        Ok(self
+            .dynamic_filter_target()?
+            .map(|target| target.create_dynamic_filter()))
+    }
+
+    /// Attach a probe-side dynamic filter created by [`Self::create_dynamic_filter`]
+    ///
+    /// Errors if this join can't filter its probe side or if `filter` applies to
+    /// a different column.
+    pub fn with_dynamic_filter_expr(
+        mut self,
+        filter: Arc<DynamicFilterPhysicalExpr>,
+    ) -> Result<Self> {
+        match self.dynamic_filter_target()? {
+            Some(target) if target.matches(&filter) => {
+                self.dynamic_filter = Some(filter);
+                Ok(self)
+            }
+            Some(_) => plan_err!(
+                "Dynamic filter {filter} does not apply to the probe side of this spatial join"
+            ),
+            None => plan_err!("This spatial join can't filter its probe side"),
+        }
+    }
+
+    fn dynamic_filter_target(&self) -> Result<Option<DynamicFilterTarget>> {
+        DynamicFilterTarget::try_new(
+            &self.on,
+            self.join_type,
+            &self.left.schema(),
+            &self.right.schema(),
+        )
+    }
+
+    /// Create a copy of this join with new children that keeps the dynamic filter
+    fn with_new_children_internal(
+        &self,
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+        projection: Option<Vec<usize>>,
+    ) -> Result<Self> {
+        let mut new_exec = SpatialJoinExec::try_new_internal(
+            left,
+            right,
+            self.on.clone(),
+            self.filter.clone(),
+            &self.join_type,
+            projection,
+            self.seed,
+        )?
+        .with_spatial_join_provider(Arc::clone(&self.join_provider));
+        new_exec.dynamic_filter = self.dynamic_filter.clone();
+        Ok(new_exec)
+    }
+
     /// How the join is performed
     pub fn join_type(&self) -> &JoinType {
         &self.join_type
@@ -256,16 +341,42 @@ impl SpatialJoinExec {
             },
             None => None,
         };
-        Ok(SpatialJoinExec::try_new_internal(
-            Arc::clone(&self.left),
-            Arc::clone(&self.right),
-            self.on.clone(),
-            self.filter.clone(),
-            &self.join_type,
-            projection,
-            self.seed,
-        )?
-        .with_spatial_join_provider(Arc::clone(&self.join_provider)))
+        self.with_new_children_internal(Arc::clone(&self.left), Arc::clone(&self.right), projection)
+    }
+
+    /// The dynamic filter to publish the build side to during execution, if any
+    fn spatial_join_dynamic_filter(
+        &self,
+        context: &TaskContext,
+    ) -> Result<Option<SpatialJoinDynamicFilter>> {
+        let Some(filter) = &self.dynamic_filter else {
+            return Ok(None);
+        };
+        // An earlier execution of this plan (e.g., the previous iteration of a recursive
+        // query) may have left the bounds of another build side in the filter
+        filter.update(lit(true))?;
+
+        let config = context.session_config().options();
+        let target = match self.dynamic_filter_target()? {
+            Some(target)
+                if target.matches(filter)
+                    && config.optimizer.enable_join_dynamic_filter_pushdown =>
+            {
+                target
+            }
+            _ => {
+                // Leave the filter passing everything
+                filter.mark_complete();
+                return Ok(None);
+            }
+        };
+        Ok(Some(SpatialJoinDynamicFilter::new(
+            Arc::clone(filter),
+            target,
+            st_intersects_udf(context.scalar_functions().get("st_intersects")),
+            self.right.schema(),
+            Arc::clone(config),
+        )))
     }
 
     /// This function creates the cache object that stores the plan properties such as schema,
@@ -374,11 +485,16 @@ impl ExecutionPlan for SpatialJoinExec {
                 (&predicate.left, &predicate.right, None)
             }
         };
+        let dynamic_filter = self
+            .dynamic_filter
+            .as_ref()
+            .map(|filter| Arc::clone(filter) as Arc<dyn PhysicalExpr>);
         for expr in [
             Some(left),
             Some(right),
             distance,
             self.filter.as_ref().map(JoinFilter::expression),
+            dynamic_filter.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -404,6 +520,65 @@ impl ExecutionPlan for SpatialJoinExec {
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![&self.left, &self.right]
+    }
+
+    fn dynamic_expressions_produced(&self) -> Vec<Arc<dyn PhysicalExpr>> {
+        self.dynamic_filter
+            .iter()
+            .map(|filter| Arc::clone(filter) as Arc<dyn PhysicalExpr>)
+            .collect()
+    }
+
+    fn gather_filters_for_pushdown(
+        &self,
+        phase: FilterPushdownPhase,
+        parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+        config: &ConfigOptions,
+    ) -> Result<FilterDescription> {
+        let left_child = ChildFilterDescription::all_unsupported(&parent_filters);
+        let mut right_child = ChildFilterDescription::all_unsupported(&parent_filters);
+
+        // Like HashJoinExec, offer a dynamic filter to the probe side after the
+        // physical plan has been optimized, unless a previous pass already did.
+        if phase == FilterPushdownPhase::Post
+            && self.dynamic_filter.is_none()
+            && config.optimizer.enable_join_dynamic_filter_pushdown
+            && let Some(dynamic_filter) = self.create_dynamic_filter()?
+        {
+            right_child = right_child.with_self_filter(dynamic_filter);
+        }
+
+        Ok(FilterDescription::new()
+            .with_child(left_child)
+            .with_child(right_child))
+    }
+
+    fn handle_child_pushdown_result(
+        &self,
+        _phase: FilterPushdownPhase,
+        child_pushdown_result: ChildPushdownResult,
+        _config: &ConfigOptions,
+    ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        // The probe side may only use the filter for statistics (and report that it
+        // wasn't pushed down), so keep it whatever the probe side reports.
+        let probe_filter = child_pushdown_result
+            .self_filters
+            .get(1)
+            .and_then(|filters| filters.first())
+            .map(|filter| Arc::clone(&filter.predicate));
+        let mut result = FilterPushdownPropagation::all_unsupported(child_pushdown_result);
+        if let Some(predicate) = probe_filter
+            && let Ok(dynamic_filter) = Arc::downcast::<DynamicFilterPhysicalExpr>(predicate)
+        {
+            let mut new_node = self.with_new_children_internal(
+                Arc::clone(&self.left),
+                Arc::clone(&self.right),
+                self.projection.clone(),
+            )?;
+            new_node.dynamic_filter = Some(dynamic_filter);
+            result = result.with_updated_node(Arc::new(new_node) as Arc<dyn ExecutionPlan>);
+        }
+        Ok(result)
     }
 
     /// Tries to push `projection` down through `SpatialJoinExec`. If possible, performs the
@@ -454,16 +629,11 @@ impl ExecutionPlan for SpatialJoinExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let new_exec = SpatialJoinExec::try_new_internal(
+        let new_exec = self.with_new_children_internal(
             Arc::clone(&children[0]),
             Arc::clone(&children[1]),
-            self.on.clone(),
-            self.filter.clone(),
-            &self.join_type,
             self.projection.clone(),
-            self.seed,
-        )?
-        .with_spatial_join_provider(Arc::clone(&self.join_provider));
+        )?;
         Ok(Arc::new(new_exec))
     }
 
@@ -516,7 +686,8 @@ impl ExecutionPlan for SpatialJoinExec {
                         self.metrics.clone(),
                         self.join_provider.clone(),
                         self.seed,
-                    );
+                    )
+                    .with_dynamic_filter(self.spatial_join_dynamic_filter(&context)?);
                     Ok(spatial_join_components_builder.build(build_streams))
                 })?
         };
@@ -878,6 +1049,322 @@ mod exec_transform_tests {
         assert_eq!(probe_expr.index(), 1);
         assert_eq!(build_expr.name(), "lgeom");
         assert_eq!(build_expr.index(), 2);
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod dynamic_filter_tests {
+    use arrow_array::{Array, Int32Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::physical_optimizer::{PhysicalOptimizerRule, filter_pushdown::FilterPushdown};
+    use datafusion_common::{
+        cast::{as_boolean_array, as_int32_array},
+        config::ConfigOptions,
+    };
+    use datafusion_execution::config::SessionConfig;
+    use datafusion_physical_expr::expressions::Column;
+    use datafusion_physical_plan::collect;
+    use rstest::rstest;
+    use sedona_common::option::{NumSpatialPartitionsConfig, SedonaOptions};
+    use sedona_expr::spatial_filter::{SpatialFilter, SpatialFilterFactory};
+    use sedona_geometry::{bounding_box::BoundingBox, interval::IntervalTrait};
+    use sedona_schema::datatypes::WKB_GEOMETRY;
+    use sedona_testing::create::create_array;
+
+    use super::*;
+    use crate::spatial_predicate::{DistancePredicate, RelationPredicate, SpatialRelationType};
+
+    #[tokio::test]
+    async fn test_dynamic_filter_is_published() -> Result<()> {
+        let build_schema = Arc::new(Schema::new(vec![
+            WKB_GEOMETRY.to_storage_field("geom", true)?,
+        ]));
+        let probe_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            WKB_GEOMETRY.to_storage_field("geom", true)?,
+        ]));
+        let build_batch = RecordBatch::try_new(
+            Arc::clone(&build_schema),
+            vec![create_array(
+                &[Some("POINT (0 0)"), Some("POINT (10 10)")],
+                &WKB_GEOMETRY,
+            )],
+        )?;
+        let probe_batch = RecordBatch::try_new(
+            Arc::clone(&probe_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                create_array(
+                    &[
+                        Some("POINT (0 0)"),
+                        Some("POINT (5 5)"),
+                        Some("POINT (10 10)"),
+                    ],
+                    &WKB_GEOMETRY,
+                ),
+            ],
+        )?;
+        let on = SpatialPredicate::Relation(RelationPredicate::new(
+            Arc::new(Column::new("geom", 0)),
+            Arc::new(Column::new("geom", 1)),
+            SpatialRelationType::Intersects,
+        ));
+
+        // A right join keeps unmatched probe rows, so it can't filter them
+        let right_join = SpatialJoinExec::try_new(
+            MemorySourceConfig::try_new_exec(
+                &[vec![build_batch.clone()]],
+                Arc::clone(&build_schema),
+                None,
+            )?,
+            MemorySourceConfig::try_new_exec(
+                &[vec![probe_batch.clone()]],
+                Arc::clone(&probe_schema),
+                None,
+            )?,
+            on.clone(),
+            None,
+            &JoinType::Right,
+            None,
+            &SpatialJoinOptions::default(),
+        )?;
+        assert!(right_join.create_dynamic_filter()?.is_none());
+
+        // A filter for another column is rejected by a join that can filter its probe side
+        let wrong_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("id", 0))],
+            lit(true),
+        ));
+        let err = SpatialJoinExec::try_new(
+            MemorySourceConfig::try_new_exec(
+                &[vec![build_batch.clone()]],
+                Arc::clone(&build_schema),
+                None,
+            )?,
+            MemorySourceConfig::try_new_exec(
+                &[vec![probe_batch.clone()]],
+                Arc::clone(&probe_schema),
+                None,
+            )?,
+            on.clone(),
+            None,
+            &JoinType::Inner,
+            None,
+            &SpatialJoinOptions::default(),
+        )?
+        .with_dynamic_filter_expr(wrong_filter)
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not apply to the probe side of this spatial join")
+        );
+
+        let join = SpatialJoinExec::try_new(
+            MemorySourceConfig::try_new_exec(&[vec![build_batch]], build_schema, None)?,
+            MemorySourceConfig::try_new_exec(&[vec![probe_batch]], probe_schema, None)?,
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            &SpatialJoinOptions::default(),
+        )?;
+
+        let filter = join.create_dynamic_filter()?.unwrap();
+        let join = Arc::new(join.with_dynamic_filter_expr(Arc::clone(&filter))?);
+        assert_eq!(join.dynamic_expressions_produced().len(), 1);
+
+        // A value left by an earlier execution must not filter the probe side of this one
+        filter.update(lit(false))?;
+        let stream = Arc::clone(&join) as Arc<dyn ExecutionPlan>;
+        let stream = stream.execute(0, Arc::new(TaskContext::default()))?;
+        assert_eq!(filter.current()?.to_string(), "true");
+
+        let batches = datafusion_physical_plan::common::collect(stream).await?;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+
+        // Once the join has run, the filter holds one envelope per build geometry
+        filter.wait_complete().await;
+        let SpatialFilter::Or(lhs, rhs) =
+            SpatialFilterFactory::default().try_from_expr(&filter.current()?)?
+        else {
+            return sedona_internal_err!("expected an OR of two envelopes");
+        };
+        let mut bounds = Vec::new();
+        for spatial_filter in [*lhs, *rhs] {
+            let SpatialFilter::Intersects(column, bbox) = spatial_filter else {
+                return sedona_internal_err!("expected ST_Intersects()");
+            };
+            assert_eq!(column, Column::new("geom", 1));
+            bounds.push(bbox);
+        }
+        bounds.sort_by(|a, b| a.y().lo().total_cmp(&b.y().lo()));
+        assert_eq!(
+            bounds,
+            vec![
+                BoundingBox::xy((0.0, 0.0), (0.0, 0.0)),
+                BoundingBox::xy((10.0, 10.0), (10.0, 10.0)),
+            ]
+        );
+
+        Ok(())
+    }
+
+    /// Every probe row that is in the output of the join must pass the filter
+    #[rstest]
+    #[tokio::test]
+    async fn test_dynamic_filter_keeps_matches(
+        #[values(1, 4)] num_spatial_partitions: usize,
+        #[values(
+            Some(SpatialRelationType::Intersects),
+            Some(SpatialRelationType::Contains),
+            Some(SpatialRelationType::Within),
+            Some(SpatialRelationType::Covers),
+            Some(SpatialRelationType::CoveredBy),
+            Some(SpatialRelationType::Touches),
+            Some(SpatialRelationType::Crosses),
+            Some(SpatialRelationType::Overlaps),
+            Some(SpatialRelationType::Equals),
+            // A distance join
+            None
+        )]
+        relation_type: Option<SpatialRelationType>,
+    ) -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            WKB_GEOMETRY.to_storage_field("geom", true)?,
+        ]));
+
+        // Geometries on a coarse grid, so that many pairs meet only at their boundaries. The build
+        // side is on the diagonal, which leaves most of the probe side without a match.
+        let mut rng = fastrand::Rng::with_seed(42);
+        let mut batches = Vec::new();
+        for (num_rows, diagonal) in [(100, true), (1000, false)] {
+            let wkts = (0..num_rows)
+                .map(|i| {
+                    let x = rng.i32(0..40);
+                    let y = if diagonal { x } else { rng.i32(0..40) };
+                    let (w, h) = (rng.i32(1..3), rng.i32(1..3));
+                    match i % 5 {
+                        0 => None,
+                        1 => Some("POINT EMPTY".to_string()),
+                        2 => Some(format!("POINT ({x} {y})")),
+                        3 => Some(format!("LINESTRING ({x} {y}, {} {})", x + w, y + h)),
+                        _ => Some(format!(
+                            "POLYGON (({x} {y}, {x1} {y}, {x1} {y1}, {x} {y1}, {x} {y}))",
+                            x1 = x + w,
+                            y1 = y + h
+                        )),
+                    }
+                })
+                .collect::<Vec<_>>();
+            batches.push(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from_iter_values(0..num_rows)),
+                    create_array(
+                        &wkts.iter().map(|wkt| wkt.as_deref()).collect::<Vec<_>>(),
+                        &WKB_GEOMETRY,
+                    ),
+                ],
+            )?);
+        }
+        let probe_batch = batches.pop().unwrap();
+        let build_batch = batches.pop().unwrap();
+
+        let build_geom = Arc::new(Column::new("geom", 1));
+        let probe_geom = Arc::new(Column::new("geom", 1));
+        let on = match relation_type {
+            Some(relation_type) => SpatialPredicate::Relation(RelationPredicate::new(
+                build_geom,
+                probe_geom,
+                relation_type,
+            )),
+            None => SpatialPredicate::Distance(DistancePredicate::new(
+                build_geom,
+                probe_geom,
+                lit(1.0),
+                JoinSide::None,
+            )),
+        };
+        let mut options = SedonaOptions::default();
+        options.spatial_join.debug.num_spatial_partitions =
+            NumSpatialPartitionsConfig::Fixed(num_spatial_partitions);
+        let join = SpatialJoinExec::try_new(
+            MemorySourceConfig::try_new_exec(&[vec![build_batch]], Arc::clone(&schema), None)?,
+            MemorySourceConfig::try_new_exec(
+                &[vec![probe_batch.clone()]],
+                Arc::clone(&schema),
+                None,
+            )?,
+            on,
+            None,
+            &JoinType::RightSemi,
+            Some(vec![0]),
+            &options.spatial_join,
+        )?;
+        let filter = join.create_dynamic_filter()?.unwrap();
+        let join = Arc::new(join.with_dynamic_filter_expr(Arc::clone(&filter))?);
+        let context = TaskContext::default()
+            .with_session_config(SessionConfig::new().with_option_extension(options));
+        let output = collect(join, Arc::new(context)).await?;
+
+        let passes = filter
+            .current()?
+            .evaluate(&probe_batch)?
+            .into_array(probe_batch.num_rows())?;
+        let passes = as_boolean_array(&passes)?;
+        let num_passes = passes.true_count();
+        assert!(num_passes > 0 && num_passes < probe_batch.num_rows() / 2);
+
+        let matches = output
+            .iter()
+            .flat_map(|batch| as_int32_array(batch.column(0)).unwrap().values().to_vec())
+            .collect::<Vec<_>>();
+        assert!(!matches.is_empty());
+        for id in matches {
+            assert!(passes.is_valid(id as usize) && passes.value(id as usize));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_filter_pushdown_attaches_dynamic_filter() -> Result<()> {
+        let build_schema = Arc::new(Schema::new(vec![
+            WKB_GEOMETRY.to_storage_field("geom", true)?,
+        ]));
+        let probe_schema = Arc::new(Schema::new(vec![
+            WKB_GEOMETRY.to_storage_field("geom", true)?,
+        ]));
+        let join: Arc<dyn ExecutionPlan> = Arc::new(SpatialJoinExec::try_new(
+            MemorySourceConfig::try_new_exec(&[vec![]], build_schema, None)?,
+            MemorySourceConfig::try_new_exec(&[vec![]], probe_schema, None)?,
+            SpatialPredicate::Relation(RelationPredicate::new(
+                Arc::new(Column::new("geom", 0)),
+                Arc::new(Column::new("geom", 0)),
+                SpatialRelationType::Intersects,
+            )),
+            None,
+            &JoinType::Inner,
+            None,
+            &SpatialJoinOptions::default(),
+        )?);
+
+        let mut config = ConfigOptions::default();
+        let optimized =
+            FilterPushdown::new_post_optimization().optimize(Arc::clone(&join), &config)?;
+        assert_eq!(optimized.dynamic_expressions_produced().len(), 1);
+
+        // Running the rule again does not create another filter
+        let optimized = FilterPushdown::new_post_optimization().optimize(optimized, &config)?;
+        assert_eq!(optimized.dynamic_expressions_produced().len(), 1);
+
+        config.optimizer.enable_join_dynamic_filter_pushdown = false;
+        let optimized = FilterPushdown::new_post_optimization().optimize(join, &config)?;
+        assert!(optimized.dynamic_expressions_produced().is_empty());
 
         Ok(())
     }

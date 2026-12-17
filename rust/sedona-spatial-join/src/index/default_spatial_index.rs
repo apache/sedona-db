@@ -35,12 +35,13 @@ use geo_index::rtree::{
 use parking_lot::Mutex;
 use sedona_expr::statistics::GeoStatistics;
 use sedona_geo::to_geo::item_to_geometry;
-use sedona_geometry::interval::Interval;
+use sedona_geometry::{bounding_box::BoundingBox, interval::Interval};
 use wkb::reader::Wkb;
 
 use crate::index::SpatialIndex;
 use crate::index::spatial_index::DISTANCE_TOLERANCE;
 use crate::{
+    dynamic_filter::reduce_envelopes,
     evaluated_batch::EvaluatedBatch,
     index::{
         IndexQueryResult, QueryResultMetrics,
@@ -790,6 +791,36 @@ impl SpatialIndex for DefaultSpatialIndex {
     fn get_actual_execution_mode(&self) -> ExecutionMode {
         self.inner.refiner.actual_execution_mode()
     }
+
+    fn covering_envelopes(&self, max_count: usize) -> Option<Vec<BoundingBox>> {
+        // Boxes split at the antimeridian aren't meaningful outside the index
+        if self.inner.wraparound.is_some() {
+            return None;
+        }
+
+        let rtree = &self.inner.rtree;
+        if rtree.num_items() == 0 {
+            return Some(Vec::new());
+        }
+
+        // The boxes on each level of the packed R-tree are in Hilbert order, so merging
+        // neighbours yields compact clusters. Start from the lowest level that is small
+        // enough to merge cheaply.
+        let max_boxes = max_count.saturating_mul(rtree.node_size() as usize);
+        let mut level = 0;
+        while level + 1 < rtree.num_levels()
+            && rtree.boxes_at_level(level).ok()?.len() / 4 > max_boxes
+        {
+            level += 1;
+        }
+        let boxes = rtree.boxes_at_level(level).ok()?;
+        Some(reduce_envelopes(
+            boxes
+                .chunks_exact(4)
+                .map(|b| BoundingBox::xy((b[0] as f64, b[2] as f64), (b[1] as f64, b[3] as f64))),
+            max_count,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -823,6 +854,7 @@ mod tests {
     use sedona_common::option::{
         ExecutionMode, SpatialJoinDebugOptions, SpatialJoinOptions, SpatialLibrary,
     };
+    use sedona_geometry::interval::IntervalTrait;
     use sedona_geometry::wkb_factory::write_wkb_empty_point;
     use sedona_schema::datatypes::WKB_GEOMETRY;
     use sedona_testing::create::create_array;
@@ -967,6 +999,100 @@ mod tests {
 
         assert_eq!(index.schema(), schema);
         assert_eq!(index.num_indexed_batches(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_covering_envelopes() {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            WKB_GEOMETRY.to_storage_field("geom", true).unwrap(),
+        ]));
+        let spatial_predicate = SpatialPredicate::Relation(RelationPredicate::new(
+            Arc::new(Column::new("geom", 0)),
+            Arc::new(Column::new("geom", 1)),
+            SpatialRelationType::Intersects,
+        ));
+
+        // An empty index is covered by no envelopes
+        let mut builder = DefaultSpatialIndexBuilder::new(
+            schema.clone(),
+            spatial_predicate.clone(),
+            SpatialJoinOptions::default(),
+            JoinType::Inner,
+            4,
+            SpatialJoinBuildMetrics::default(),
+        )
+        .unwrap();
+        let index = builder.finish().unwrap();
+        assert_eq!(index.covering_envelopes(16), Some(vec![]));
+
+        // A few geometries are each their own envelope
+        let builder = DefaultSpatialIndexBuilder::new(
+            schema.clone(),
+            spatial_predicate.clone(),
+            SpatialJoinOptions::default(),
+            JoinType::Inner,
+            4,
+            SpatialJoinBuildMetrics::default(),
+        )
+        .unwrap();
+        let geom_array = create_array(
+            &[
+                Some("POINT (0 0)"),
+                None,
+                Some("LINESTRING (10 10, 11 12)"),
+                Some("POINT EMPTY"),
+            ],
+            &WKB_GEOMETRY,
+        );
+        let indexed_batch = EvaluatedBatch {
+            batch: RecordBatch::try_new(schema.clone(), vec![geom_array.clone()]).unwrap(),
+            geom_array: EvaluatedGeometryArray::try_new(geom_array, &WKB_GEOMETRY).unwrap(),
+        };
+        let index = build_index(builder, indexed_batch, schema.clone()).await;
+        let mut envelopes = index.covering_envelopes(16).unwrap();
+        envelopes.sort_by(|a, b| a.x().lo().total_cmp(&b.x().lo()));
+        assert_eq!(
+            envelopes,
+            vec![
+                BoundingBox::xy((0.0, 0.0), (0.0, 0.0)),
+                BoundingBox::xy((10.0, 11.0), (10.0, 12.0)),
+            ]
+        );
+
+        // Many geometries are merged into compact clusters
+        let builder = DefaultSpatialIndexBuilder::new(
+            schema.clone(),
+            spatial_predicate,
+            SpatialJoinOptions::default(),
+            JoinType::Inner,
+            4,
+            SpatialJoinBuildMetrics::default(),
+        )
+        .unwrap();
+        let wkts: Vec<String> = (0..1000).map(|i| format!("POINT ({i} {i})")).collect();
+        let geom_array = create_array(
+            &wkts
+                .iter()
+                .map(|wkt| Some(wkt.as_str()))
+                .collect::<Vec<_>>(),
+            &WKB_GEOMETRY,
+        );
+        let indexed_batch = EvaluatedBatch {
+            batch: RecordBatch::try_new(schema.clone(), vec![geom_array.clone()]).unwrap(),
+            geom_array: EvaluatedGeometryArray::try_new(geom_array, &WKB_GEOMETRY).unwrap(),
+        };
+        let index = build_index(builder, indexed_batch, schema).await;
+        let envelopes = index.covering_envelopes(4).unwrap();
+        assert_eq!(envelopes.len(), 4);
+        for i in 0..1000 {
+            let point = BoundingBox::xy((i as f64, i as f64), (i as f64, i as f64));
+            assert!(envelopes.iter().any(|envelope| envelope.contains(&point)));
+        }
+        let area: f64 = envelopes
+            .iter()
+            .map(|envelope| envelope.x().width() * envelope.y().width())
+            .sum();
+        assert!(area < 999.0 * 999.0 / 2.0);
     }
 
     #[tokio::test]

@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod dynamic_filter;
 pub mod evaluated_batch;
 pub mod exec;
 pub mod index;
