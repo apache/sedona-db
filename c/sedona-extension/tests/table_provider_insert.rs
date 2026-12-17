@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ffi::{c_char, c_int, c_void};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -100,7 +100,7 @@ unsafe extern "C" fn owned_counting_with_property(
     let state = &*((*self_).private_data as *const OwnedCountingExec);
     let mut cloned = SedonaCExecutionPlan::default();
     let code = (state.inner.with_property.unwrap())(&state.inner, property, args, &mut cloned, err);
-    if code == 0 && !property.is_null() && CStr::from_ptr(property).to_str() == Ok("clone") {
+    if code == 0 && cloned.release.is_some() {
         let wrapped = OwnedCountingExec {
             inner: cloned,
             sync_calls: state.sync_calls.clone(),
@@ -161,7 +161,7 @@ unsafe extern "C" fn borrowed_counting_with_property(
     let inner = &*state.inner;
     let mut cloned = SedonaCExecutionPlan::default();
     let code = (inner.with_property.unwrap())(inner, property, args, &mut cloned, err);
-    if code == 0 && !property.is_null() && CStr::from_ptr(property).to_str() == Ok("clone") {
+    if code == 0 && cloned.release.is_some() {
         let wrapped = OwnedCountingExec {
             inner: cloned,
             sync_calls: state.sync_calls.clone(),
