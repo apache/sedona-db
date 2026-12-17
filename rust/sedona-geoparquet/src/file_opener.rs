@@ -109,6 +109,7 @@ pub(crate) struct GeoParquetMorselizer {
     pub object_store: Arc<dyn ObjectStore>,
     pub metadata_size_hint: Option<usize>,
     pub predicate: Option<Arc<dyn PhysicalExpr>>,
+    /// Unprojected file fields of the table schema used to bind the predicate.
     pub file_schema: SchemaRef,
     pub enable_pruning: bool,
     pub metrics: GeoParquetFileOpenerMetrics,
@@ -187,16 +188,14 @@ impl MorselPlanner for GeoParquetMetadataPlanner {
             {
                 let spatial_filter = SpatialFilterFactory::default()
                     .with_bounder_factory(self.bounder_factory.clone())
-                    .try_from_expr(predicate)?;
+                    .try_from_expr(predicate, &self.file_schema)?;
                 filter_access_plan_using_geoparquet_file_metadata(
-                    &self.file_schema,
                     &mut access_plan,
                     &spatial_filter,
                     metadata,
                     &self.metrics,
                 )?;
                 filter_access_plan_using_geoparquet_covering(
-                    &self.file_schema,
                     &mut access_plan,
                     &spatial_filter,
                     metadata,
@@ -204,7 +203,6 @@ impl MorselPlanner for GeoParquetMetadataPlanner {
                     &self.metrics,
                 )?;
                 filter_access_plan_using_native_geostats(
-                    &self.file_schema,
                     &mut access_plan,
                     &spatial_filter,
                     &parquet_metadata,
@@ -393,15 +391,12 @@ fn validate_wkb_values<'a>(
 /// Inspects the GeoParquetMetadata for a bbox at the column metadata level
 /// and skips all row groups in the file if the spatial_filter evaluates to false.
 fn filter_access_plan_using_geoparquet_file_metadata(
-    file_schema: &SchemaRef,
     access_plan: &mut ParquetAccessPlan,
     spatial_filter: &SpatialFilter,
     metadata: &GeoParquetMetadata,
     metrics: &GeoParquetFileOpenerMetrics,
 ) -> Result<()> {
-    let column_geo_stats = geoparquet_file_geo_stats(file_schema, metadata)?;
-    let table_geo_stats =
-        TableGeoStatistics::try_from_stats_and_schema(&column_geo_stats, file_schema)?;
+    let table_geo_stats = geoparquet_file_geo_stats(metadata);
     if !spatial_filter.evaluate(&table_geo_stats)? {
         metrics.files_ranges_spatial_pruned.add_pruned(1);
         for i in access_plan.row_group_indexes() {
@@ -419,7 +414,6 @@ fn filter_access_plan_using_geoparquet_file_metadata(
 /// Iterates through an existing access plan and skips row groups based on
 /// the statistics of bbox columns (if specified in the GeoParquet column metadata).
 fn filter_access_plan_using_geoparquet_covering(
-    file_schema: &SchemaRef,
     access_plan: &mut ParquetAccessPlan,
     spatial_filter: &SpatialFilter,
     metadata: &GeoParquetMetadata,
@@ -435,24 +429,20 @@ fn filter_access_plan_using_geoparquet_covering(
 
     // The GeoParquetMetadata refers to bbox covering columns as e.g. {"xmin": ["bbox", "xmin"]},
     // but we need flattened integer references to retrieve min/max statistics for each of these.
-    let covering_specs = parse_column_coverings(file_schema, parquet_metadata, metadata)?;
+    let covering_specs = parse_column_coverings(parquet_metadata, metadata)?;
 
     // If there are no covering specs, don't iterate through the row groups
     // This has the side-effect of ensuring the row_groups_spatial_pruned matched count is not
     // double counted except in the rare case where we prune based on both.
-    if covering_specs.iter().all(|spec| spec.is_none()) {
+    if covering_specs.is_empty() {
         return Ok(());
     }
 
     // Iterate through the row groups
     for i in row_group_indices_to_scan {
         // Generate row group statistics based on the covering statistics
-        let row_group_column_geo_stats =
+        let row_group_geo_stats =
             row_group_covering_geo_stats(parquet_metadata.row_group(i), &covering_specs);
-        let row_group_geo_stats = TableGeoStatistics::try_from_stats_and_schema(
-            &row_group_column_geo_stats,
-            file_schema,
-        )?;
 
         // Evaluate predicate!
         if !spatial_filter.evaluate(&row_group_geo_stats)? {
@@ -471,7 +461,6 @@ fn filter_access_plan_using_geoparquet_covering(
 /// Iterates through an existing access plan and skips row groups based on
 /// the Parquet format GeoStatistics (i.e., Geometry/Geography Parquet types).
 fn filter_access_plan_using_native_geostats(
-    file_schema: &SchemaRef,
     access_plan: &mut ParquetAccessPlan,
     spatial_filter: &SpatialFilter,
     parquet_metadata: &ParquetMetaData,
@@ -484,34 +473,26 @@ fn filter_access_plan_using_native_geostats(
         return Ok(());
     }
 
-    // Get the indices we need to index in to the Parquet column()s.
-    // For schemas with no nested columns, this will be a sequential
-    // range of 0..n.
-    let top_level_indices = top_level_column_indices(parquet_metadata);
-
-    // If there are no native geometry or geography logical types at the
-    // top level indices, don't iterate through the row groups. This has the side-effect
-    // of ensuring the row_groups_spatial_pruned matched count is not double counted except
-    // in the rare case where we prune based on both.
-    let parquet_schema = parquet_metadata.file_metadata().schema_descr();
-    if top_level_indices.iter().all(|i| {
-        !matches!(
-            parquet_schema.column(*i).logical_type_ref(),
-            Some(LogicalType::Geometry(_)) | Some(LogicalType::Geography(_))
-        )
-    }) {
+    let schema = parquet_metadata.file_metadata().schema_descr();
+    let native_columns: Vec<_> = schema
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(|(_, col)| {
+            matches!(
+                col.logical_type_ref(),
+                Some(LogicalType::Geometry(_) | LogicalType::Geography(_))
+            )
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if native_columns.is_empty() {
         return Ok(());
     }
 
-    // Iterate through the row groups
     for i in row_group_indices_to_scan {
-        // Generate row group statistics based on the covering statistics
-        let row_group_column_geo_stats =
-            row_group_native_geo_stats(parquet_metadata.row_group(i), &top_level_indices);
-        let row_group_geo_stats = TableGeoStatistics::try_from_stats_and_schema(
-            &row_group_column_geo_stats,
-            file_schema,
-        )?;
+        let row_group_geo_stats =
+            row_group_native_geo_stats(parquet_metadata.row_group(i), &native_columns);
 
         // Evaluate predicate!
         if !spatial_filter.evaluate(&row_group_geo_stats)? {
@@ -525,61 +506,36 @@ fn filter_access_plan_using_native_geostats(
     Ok(())
 }
 
-/// Calculates a Vec of [GeoStatistics] based on GeoParquet file-level metadata
-///
-/// Each element is either a [GeoStatistics] populated with a [BoundingBox]
-/// or [GeoStatistics::unspecified], which is a value that will ensure that
-/// any spatial predicate that references those statistics will evaluate to
-/// true.
-fn geoparquet_file_geo_stats(
-    file_schema: &SchemaRef,
-    metadata: &GeoParquetMetadata,
-) -> Result<Vec<GeoStatistics>> {
-    file_schema
-        .fields()
+/// File-level statistics are named by the GeoParquet metadata.
+fn geoparquet_file_geo_stats(metadata: &GeoParquetMetadata) -> TableGeoStatistics {
+    metadata
+        .columns
         .iter()
-        .map(|field| -> Result<GeoStatistics> {
-            // If this column is in the GeoParquet metadata, construct actual statistics
-            // (otherwise, construct unspecified statistics)
-            if let Some(column_metadata) = metadata.columns.get(field.name()) {
-                Ok(column_metadata.to_geo_statistics())
-            } else {
-                Ok(GeoStatistics::unspecified())
-            }
-        })
+        .map(|(name, column)| (vec![name.clone()], column.to_geo_statistics()))
         .collect()
 }
 
-/// Calculates a Vec of [GeoStatistics] based on GeoParquet covering columns
-///
-/// Each element is either a [GeoStatistics] populated with a [BoundingBox]
-/// or [GeoStatistics::unspecified], which is a value that will ensure that
-/// any spatial predicate that references those statistics will evaluate to
-/// true.
 fn row_group_covering_geo_stats(
     row_group_metadata: &RowGroupMetaData,
-    covering_specs: &[Option<[usize; 4]>],
-) -> Vec<GeoStatistics> {
+    covering_specs: &HashMap<String, [usize; 4]>,
+) -> TableGeoStatistics {
     covering_specs
         .iter()
-        .map(|covering_column_indices| {
-            if let Some(indices) = covering_column_indices {
-                let stats = indices
-                    .map(|j| row_group_metadata.column(j).statistics())
-                    .map(|maybe_stats| match maybe_stats {
-                        Some(stats) => column_stats_min_max(stats),
-                        None => None,
-                    });
-                match (stats[0], stats[1], stats[2], stats[3]) {
-                    (Some(xmin), Some(ymin), Some(xmax), Some(ymax)) => {
-                        GeoStatistics::unspecified()
-                            .with_bbox(Some(BoundingBox::xy((xmin.0, xmax.1), (ymin.0, ymax.1))))
-                    }
-                    _ => GeoStatistics::unspecified(),
-                }
-            } else {
-                GeoStatistics::unspecified()
-            }
+        .filter_map(|(name, indices)| {
+            let stats = indices.map(|i| {
+                row_group_metadata
+                    .column(i)
+                    .statistics()
+                    .and_then(column_stats_min_max)
+            });
+            let [Some(xmin), Some(ymin), Some(xmax), Some(ymax)] = stats else {
+                return None;
+            };
+            let bbox = BoundingBox::xy((xmin.0, xmax.1), (ymin.0, ymax.1));
+            Some((
+                vec![name.clone()],
+                GeoStatistics::unspecified().with_bbox(Some(bbox)),
+            ))
         })
         .collect()
 }
@@ -617,16 +573,11 @@ fn column_stats_min_max(stats: &Statistics) -> Option<(f64, f64)> {
 
 /// Calculates column indices for xmin, xmax, ymin, and ymax
 ///
-/// We need to build a map from Vec<String> (i.e., ["bbox", "xmin"]) to column integers,
-/// because that is how column statistics are retrieved from a row group.
-/// Nested column statistics aren't handled by arrow-rs or datafusion:
-/// (e.g. https://github.com/apache/arrow-rs/pull/7365), but we might need to do this
-/// anyway.
+/// Resolve each covering path (e.g. ["bbox", "xmin"]) to its Parquet leaf index.
 fn parse_column_coverings(
-    file_schema: &SchemaRef,
     parquet_metadata: &ParquetMetaData,
     metadata: &GeoParquetMetadata,
-) -> Result<Vec<Option<[usize; 4]>>> {
+) -> Result<HashMap<String, [usize; 4]>> {
     let mut column_index_map: HashMap<Vec<String>, usize> = HashMap::new();
     let schema_descr = parquet_metadata.file_metadata().schema_descr();
     for (i, col) in schema_descr.columns().iter().enumerate() {
@@ -634,53 +585,33 @@ fn parse_column_coverings(
         column_index_map.insert(path_vec, i);
     }
 
-    file_schema
-        .fields()
-        .iter()
-        .map(|field| -> Result<_> {
-            if !metadata.columns.contains_key(field.name()) {
-                return Ok(None);
+    let mut coverings = HashMap::new();
+    for name in metadata.columns.keys() {
+        if let Some(spec) = metadata.bbox_covering(Some(name))? {
+            let indices = [spec.xmin, spec.ymin, spec.xmax, spec.ymax]
+                .map(|path| column_index_map.get(&path).copied());
+            if let [Some(xmin), Some(ymin), Some(xmax), Some(ymax)] = indices {
+                coverings.insert(name.clone(), [xmin, ymin, xmax, ymax]);
             }
-
-            if let Some(covering_spec) = metadata.bbox_covering(Some(field.name()))? {
-                let indices = [
-                    covering_spec.xmin,
-                    covering_spec.ymin,
-                    covering_spec.xmax,
-                    covering_spec.ymax,
-                ]
-                .map(|path| column_index_map.get(&path));
-
-                match (indices[0], indices[1], indices[2], indices[3]) {
-                    (Some(xmin), Some(ymin), Some(xmax), Some(ymax)) => {
-                        Ok(Some([*xmin, *ymin, *xmax, *ymax]))
-                    }
-                    _ => Ok(None),
-                }
-            } else {
-                Ok(None)
-            }
-        })
-        .collect()
+        }
+    }
+    Ok(coverings)
 }
 
-/// Calculates a Vec of [GeoStatistics] based on Parquet-native GeoStatistics
-///
-/// Each element is either a [GeoStatistics] populated with a [BoundingBox]
-/// or [GeoStatistics::unspecified], which is a value that will ensure that
-/// any spatial predicate that references those statistics will evaluate to
-/// true.
+/// Read the path and statistics from the same Parquet leaf column.
 fn row_group_native_geo_stats(
     row_group_metadata: &RowGroupMetaData,
     column_indices: &[usize],
-) -> Vec<GeoStatistics> {
+) -> TableGeoStatistics {
     column_indices
         .iter()
-        .map(|column_index| {
-            let native_geo_stats_opt = row_group_metadata.column(*column_index).geo_statistics();
-            native_geo_stats_opt
-                .map(parquet_geo_stats_to_sedona_geo_stats)
-                .unwrap_or(GeoStatistics::unspecified())
+        .filter_map(|i| {
+            let column = row_group_metadata.column(*i);
+            let stats = column.geo_statistics()?;
+            Some((
+                column.column_path().parts().to_vec(),
+                parquet_geo_stats_to_sedona_geo_stats(stats),
+            ))
         })
         .collect()
 }
@@ -750,24 +681,6 @@ fn parquet_geo_stats_to_sedona_geo_stats(
     out
 }
 
-/// Calculates column indices for top-level columns of file_schema
-///
-/// We need to build a list of top-level indices, where the indices refer to the
-/// flattened list of columns (e.g., `.column(i)` in row group metadata). Each
-/// top-level field contributes the index of its first leaf, so a nested field
-/// (several leaves) keeps its place and the list lines up with file_schema.
-fn top_level_column_indices(parquet_metadata: &ParquetMetaData) -> Vec<usize> {
-    let mut top_level_indices = Vec::new();
-    let schema_descr = parquet_metadata.file_metadata().schema_descr();
-    for i in 0..schema_descr.num_columns() {
-        if schema_descr.get_column_root_idx(i) == top_level_indices.len() {
-            top_level_indices.push(i);
-        }
-    }
-
-    top_level_indices
-}
-
 /// Returns true if there are any fields with GeoArrow metadata
 ///
 /// This is used to defer to the parent implementation if there is no
@@ -809,11 +722,6 @@ mod test {
 
     #[test]
     fn file_stats() {
-        let file_schema = Schema::new(vec![
-            Field::new("not_geo", DataType::Binary, true),
-            WKB_GEOMETRY.to_storage_field("some_geo", true).unwrap(),
-        ]);
-
         let geoparquet_metadata_with_stats = GeoParquetMetadata::try_new(
             r#"{
                 "columns": {
@@ -844,24 +752,18 @@ mod test {
         .unwrap();
 
         assert_eq!(
-            geoparquet_file_geo_stats(&file_schema.clone().into(), &geoparquet_metadata_with_stats)
-                .unwrap(),
-            vec![
-                GeoStatistics::unspecified(),
+            geoparquet_file_geo_stats(&geoparquet_metadata_with_stats),
+            TableGeoStatistics::from([(
+                vec!["some_geo".into()],
                 GeoStatistics::unspecified()
                     .with_bbox(Some(BoundingBox::xy((1.0, 3.0), (2.0, 4.0))))
                     .try_with_str_geometry_types(Some(&["Point Z", "Linestring ZM"]))
                     .unwrap()
-            ]
+            )])
         );
-
         assert_eq!(
-            geoparquet_file_geo_stats(
-                &file_schema.clone().into(),
-                &geoparquet_metadata_without_stats
-            )
-            .unwrap(),
-            vec![GeoStatistics::unspecified(), GeoStatistics::unspecified()]
+            geoparquet_file_geo_stats(&geoparquet_metadata_without_stats),
+            TableGeoStatistics::from([(vec!["some_geo".into()], GeoStatistics::unspecified())])
         );
     }
 
@@ -873,7 +775,7 @@ mod test {
                 .convert(file_schema.as_ref())
                 .unwrap(),
         );
-        let covering_specs = [None, Some([2, 3, 4, 5]), None];
+        let covering_specs = HashMap::from([("some_geo".into(), [2, 3, 4, 5])]);
 
         let row_group_metadata_without_covering_stats =
             RowGroupMetaData::builder(parquet_schema.clone())
@@ -894,11 +796,7 @@ mod test {
                 &row_group_metadata_without_covering_stats,
                 &covering_specs
             ),
-            vec![
-                GeoStatistics::unspecified(),
-                GeoStatistics::unspecified(),
-                GeoStatistics::unspecified()
-            ]
+            TableGeoStatistics::new()
         );
 
         let xmin_stats = Statistics::Double(ValueStatistics::new(
@@ -971,42 +869,29 @@ mod test {
 
         assert_eq!(
             row_group_covering_geo_stats(&row_group_metadata_with_covering_stats, &covering_specs),
-            vec![
-                GeoStatistics::unspecified(),
+            TableGeoStatistics::from([(
+                vec!["some_geo".into()],
                 GeoStatistics::unspecified()
-                    .with_bbox(Some(BoundingBox::xy((-2.0, 3.0), (0.0, 5.0)))),
-                GeoStatistics::unspecified()
-            ]
+                    .with_bbox(Some(BoundingBox::xy((-2.0, 3.0), (0.0, 5.0))))
+            )])
         );
     }
 
     #[test]
     fn native_geo_stats_nested_column_before_geometry() {
-        // Parquet columns: not_geo (0), bbox.xmin..bbox.ymax (1..=4), some_geo (5)
-        let file_schema: SchemaRef = Arc::new(Schema::new(vec![
-            Field::new("not_geo", DataType::Binary, true),
-            Field::new(
-                "bbox",
-                DataType::Struct(
-                    vec![
-                        Field::new("xmin", DataType::Float64, true),
-                        Field::new("ymin", DataType::Float64, true),
-                        Field::new("xmax", DataType::Float64, true),
-                        Field::new("ymax", DataType::Float64, true),
-                    ]
-                    .into(),
-                ),
-                true,
-            ),
-            WKB_GEOMETRY.to_storage_field("some_geo", true).unwrap(),
-        ]));
-        let parquet_schema = Arc::new(
-            ArrowSchemaConverter::new()
-                .convert(file_schema.as_ref())
-                .unwrap(),
-        );
-
-        let mut columns: Vec<_> = (0..5)
+        use parquet::schema::{parser::parse_message_type, types::SchemaDescriptor};
+        let schema = parse_message_type(
+            "message points {
+                OPTIONAL group bbox {
+                    OPTIONAL DOUBLE xmin;
+                    OPTIONAL DOUBLE xmax;
+                }
+                OPTIONAL BYTE_ARRAY some_geo (GEOMETRY);
+            }",
+        )
+        .unwrap();
+        let parquet_schema = Arc::new(SchemaDescriptor::new(Arc::new(schema)));
+        let mut columns: Vec<_> = (0..2)
             .map(|i| {
                 ColumnChunkMetaData::builder(parquet_schema.column(i))
                     .build()
@@ -1014,7 +899,7 @@ mod test {
             })
             .collect();
         columns.push(
-            ColumnChunkMetaData::builder(parquet_schema.column(5))
+            ColumnChunkMetaData::builder(parquet_schema.column(2))
                 .set_geo_statistics(Box::new(GeospatialStatistics::new(
                     Some(parquet::geospatial::bounding_box::BoundingBox::new(
                         1.0, 2.0, 3.0, 4.0,
@@ -1028,33 +913,22 @@ mod test {
             .set_column_metadata(columns)
             .build()
             .unwrap();
-        let parquet_metadata = ParquetMetaDataBuilder::new(FileMetaData::new(
-            0,
-            0,
-            None,
-            None,
-            parquet_schema.clone(),
-            None,
-        ))
-        .add_row_group(row_group_metadata)
-        .build();
+        let metadata =
+            ParquetMetaDataBuilder::new(FileMetaData::new(0, 0, None, None, parquet_schema, None))
+                .add_row_group(row_group_metadata)
+                .build();
+        let metrics = GeoParquetFileOpenerMetrics::new(&ExecutionPlanMetricsSet::new());
 
-        // One index per top-level field; the struct contributes its first leaf
-        let indices = top_level_column_indices(&parquet_metadata);
-        assert_eq!(indices, vec![0, 1, 5]);
-
-        // The statistics line up with file_schema, so the geometry column resolves
-        let column_geo_stats = row_group_native_geo_stats(parquet_metadata.row_group(0), &indices);
-        assert_eq!(
-            column_geo_stats,
-            vec![
-                GeoStatistics::unspecified(),
-                GeoStatistics::unspecified(),
-                GeoStatistics::unspecified()
-                    .with_bbox(Some(BoundingBox::xy((1.0, 2.0), (3.0, 4.0)))),
-            ]
-        );
-        TableGeoStatistics::try_from_stats_and_schema(&column_geo_stats, &file_schema).unwrap();
+        // A disjoint window prunes the geometry after the struct's two leaves.
+        // The same window on a missing field has no statistics and must keep the group.
+        for (name, expected_groups) in [("some_geo", vec![]), ("missing", vec![0])] {
+            let filter =
+                SpatialFilter::Intersects(vec![name.into()], BoundingBox::xy((10, 11), (10, 11)));
+            let mut plan = ParquetAccessPlan::new_all(1);
+            filter_access_plan_using_native_geostats(&mut plan, &filter, &metadata, &metrics)
+                .unwrap();
+            assert_eq!(plan.row_group_indexes(), expected_groups);
+        }
     }
 
     #[test]
@@ -1191,37 +1065,27 @@ mod test {
 
         // Should return the correct (flattened) indices
         assert_eq!(
-            parse_column_coverings(
-                &file_schema_with_covering(),
-                &parquet_metadata,
-                &geoparquet_metadata_with_covering()
-            )
-            .unwrap(),
-            vec![None, Some([2, 3, 4, 5]), None]
+            parse_column_coverings(&parquet_metadata, &geoparquet_metadata_with_covering())
+                .unwrap(),
+            HashMap::from([("some_geo".into(), [2, 3, 4, 5])])
         );
 
-        // If there is no covering in the GeoParquet metadata, should return all Nones
+        // If there is no covering in the GeoParquet metadata, should return no coverings
         assert_eq!(
-            parse_column_coverings(
-                &file_schema_with_covering(),
-                &parquet_metadata,
-                &geoparquet_metadata_without_covering
-            )
-            .unwrap(),
-            vec![None, None, None]
+            parse_column_coverings(&parquet_metadata, &geoparquet_metadata_without_covering)
+                .unwrap(),
+            HashMap::new()
         );
 
         // If there is a covering in the GeoParquet metadata but the columns don't exist,
         // we should also return all Nones
-        // If there is no covering in the GeoParquet metadata, should return all Nones
         assert_eq!(
             parse_column_coverings(
-                &file_schema_with_covering(),
                 &parquet_metadata,
                 &geoparquet_metadata_with_invalid_covering
             )
             .unwrap(),
-            vec![None, None, None]
+            HashMap::new()
         );
     }
 

@@ -701,6 +701,27 @@ def test_read_parquet_validate_wkb_partial_invalid_rows(con, tmp_path):
         ).to_arrow_table()
 
 
+@pytest.mark.parametrize("other_file", ["reordered", "missing_column"])
+def test_prune_native_geostats_by_file_column(con, tmp_path, other_file):
+    geom = "ST_SetSRID(ST_Point(0, 0), 4326)"
+    distant = "ST_SetSRID(ST_Point(100, 100), 4326)"
+    con.sql(f"SELECT 1 AS id, {distant} AS other_geom, {geom} AS geom").to_parquet(
+        tmp_path / "a.parquet", geoparquet_version="2.0"
+    )
+    columns = f"{geom} AS geom, {distant} AS other_geom"
+    if other_file == "missing_column":
+        columns = f"{geom} AS geom"
+    con.sql(f"SELECT 2 AS id, {columns}").to_parquet(
+        tmp_path / "b.parquet", geoparquet_version="2.0"
+    )
+
+    con.read_parquet(str(tmp_path)).to_view("points", overwrite=True)
+    result = con.sql(
+        f"SELECT id FROM points WHERE ST_Intersects(geom, {geom}) ORDER BY id"
+    )
+    assert result.to_arrow_table()["id"].to_pylist() == [1, 2]
+
+
 def test_prune_geography_equals_full_longitude(con, tmp_path):
     if "s2geography" not in sedonadb.__features__:
         pytest.skip("Python package built without s2geography")

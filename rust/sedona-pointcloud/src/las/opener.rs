@@ -46,6 +46,8 @@ pub struct LasOpener {
     pub batch_size: usize,
     /// Optional limit on the number of rows to read
     pub limit: Option<usize>,
+    /// Unprojected schema used to bind the filter predicate
+    pub predicate_schema: arrow_schema::SchemaRef,
     /// Filter predicate for pruning
     pub predicate: Option<Arc<dyn PhysicalExpr>>,
     /// Factory for instantiating LAS/LAZ reader
@@ -62,6 +64,7 @@ impl FileOpener for LasOpener {
         let batch_size = self.batch_size;
         let limit = self.limit;
         let predicate = self.predicate.clone();
+        let predicate_schema = self.predicate_schema.clone();
         let round_robin = self.options.round_robin_partitioning;
 
         let file_reader: Box<LasFileReader> = self
@@ -86,7 +89,7 @@ impl FileOpener for LasOpener {
             let factory = SpatialFilterFactory::default();
             let spatial_filter = pruning_predicate
                 .as_ref()
-                .and_then(|p| factory.try_from_expr(p.orig_expr()).ok());
+                .and_then(|p| factory.try_from_expr(p.orig_expr(), &predicate_schema).ok());
 
             // file pruning
             if let Some(pruning_predicate) = &pruning_predicate {

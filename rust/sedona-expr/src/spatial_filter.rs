@@ -32,7 +32,7 @@ use sedona_geometry::{
     interval::{Interval, IntervalTrait, WraparoundInterval},
     types::Edges,
 };
-use sedona_schema::{datatypes::SedonaType, schema::SedonaSchema};
+use sedona_schema::datatypes::SedonaType;
 
 use crate::{
     metadata_preserving_column::MetadataPreservingColumn,
@@ -43,6 +43,12 @@ use crate::{
 // s2geography pads literal bounds by two radian epsilons (about 2.5e-14
 // degrees), while file statistics may retain the original coordinates.
 const GEOGRAPHY_MARGIN_DEGREES: f64 = 1e-13;
+
+/// Field names from root to leaf. A dot in a field name is part of that component.
+pub type ColumnPath = Vec<String>;
+
+/// Spatial statistics keyed by the field path in the data source.
+pub type TableGeoStatistics = HashMap<ColumnPath, GeoStatistics>;
 
 /// Simplified parsed spatial filter
 ///
@@ -55,11 +61,11 @@ const GEOGRAPHY_MARGIN_DEGREES: f64 = 1e-13;
 #[derive(Debug, Clone)]
 pub enum SpatialFilter {
     /// ST_Intersects(\<column\>, \<literal\>) or ST_Intersects(\<literal\>, \<column\>)
-    Intersects(Column, BoundingBox),
+    Intersects(ColumnPath, BoundingBox),
     /// ST_Covers(\<column\>, \<literal\>) or ST_Covers(\<literal\>, \<column\>)
-    Covers(Column, BoundingBox, Edges),
+    Covers(ColumnPath, BoundingBox, Edges),
     /// ST_HasZ(\<column\>)
-    HasZ(Column),
+    HasZ(ColumnPath),
     /// Logical AND
     And(Box<SpatialFilter>, Box<SpatialFilter>),
     /// Logical OR
@@ -71,7 +77,7 @@ pub enum SpatialFilter {
 }
 
 impl SpatialFilter {
-    /// Compute the maximum extent of a filter for a specific column index
+    /// Compute the maximum extent of a filter for a specific top-level column
     ///
     /// Some spatial file formats have the ability to push down a bounding box
     /// into an index. This function allows deriving that bounding box based
@@ -84,7 +90,7 @@ impl SpatialFilter {
         match self {
             SpatialFilter::Intersects(column, bounding_box)
             | SpatialFilter::Covers(column, bounding_box, _) => {
-                if column.name() == column_name {
+                if matches!(column.as_slice(), [name] if name == column_name) {
                     return bounding_box.clone();
                 }
             }
@@ -114,21 +120,16 @@ impl SpatialFilter {
     /// In other words, returns false if and only if the expression is guaranteed
     /// to be false.
     pub fn evaluate(&self, table_stats: &TableGeoStatistics) -> Result<bool> {
-        self.evaluate_internal(table_stats)
-    }
-
-    fn evaluate_internal(&self, table_stats: &TableGeoStatistics) -> Result<bool> {
+        let stats =
+            |path: &ColumnPath| table_stats.get(path).unwrap_or(&GeoStatistics::UNSPECIFIED);
         match self {
-            SpatialFilter::Intersects(column, bounds) => Ok(Self::evaluate_intersects_bbox(
-                table_stats.get(column)?,
-                bounds,
-            )),
-            SpatialFilter::Covers(column, bounds, edges) => Ok(Self::evaluate_covers_bbox(
-                table_stats.get(column)?,
-                bounds,
-                *edges,
-            )),
-            SpatialFilter::HasZ(column) => Ok(Self::evaluate_has_z(table_stats.get(column)?)),
+            SpatialFilter::Intersects(column, bounds) => {
+                Ok(Self::evaluate_intersects_bbox(stats(column), bounds))
+            }
+            SpatialFilter::Covers(column, bounds, edges) => {
+                Ok(Self::evaluate_covers_bbox(stats(column), bounds, *edges))
+            }
+            SpatialFilter::HasZ(column) => Ok(Self::evaluate_has_z(stats(column))),
             SpatialFilter::And(lhs, rhs) => Self::evaluate_and(lhs, rhs, table_stats),
             SpatialFilter::Or(lhs, rhs) => Self::evaluate_or(lhs, rhs, table_stats),
             SpatialFilter::LiteralFalse => Ok(false),
@@ -197,14 +198,14 @@ impl SpatialFilter {
     }
 
     fn evaluate_and(lhs: &Self, rhs: &Self, table_stats: &TableGeoStatistics) -> Result<bool> {
-        let maybe_lhs = lhs.evaluate_internal(table_stats)?;
-        let maybe_rhs = rhs.evaluate_internal(table_stats)?;
+        let maybe_lhs = lhs.evaluate(table_stats)?;
+        let maybe_rhs = rhs.evaluate(table_stats)?;
         Ok(maybe_lhs && maybe_rhs)
     }
 
     fn evaluate_or(lhs: &Self, rhs: &Self, table_stats: &TableGeoStatistics) -> Result<bool> {
-        let maybe_lhs = lhs.evaluate_internal(table_stats)?;
-        let maybe_rhs = rhs.evaluate_internal(table_stats)?;
+        let maybe_lhs = lhs.evaluate(table_stats)?;
+        let maybe_rhs = rhs.evaluate(table_stats)?;
         Ok(maybe_lhs || maybe_rhs)
     }
 }
@@ -224,21 +225,25 @@ impl SpatialFilterFactory {
 
     /// Construct a SpatialPredicate from a [PhysicalExpr]
     ///
-    /// Parses expr to extract known expressions we can evaluate against statistics.
-    pub fn try_from_expr(&self, expr: &Arc<dyn PhysicalExpr>) -> Result<SpatialFilter> {
-        if let Some(spatial_filter) = self.try_from_range_predicate(expr)? {
+    /// Column indices refer to the input schema of the expression.
+    pub fn try_from_expr(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+        schema: &Schema,
+    ) -> Result<SpatialFilter> {
+        if let Some(spatial_filter) = self.try_from_range_predicate(expr, schema)? {
             Ok(spatial_filter)
-        } else if let Some(spatial_filter) = self.try_from_distance_predicate(expr)? {
+        } else if let Some(spatial_filter) = self.try_from_distance_predicate(expr, schema)? {
             Ok(spatial_filter)
         } else if let Some(binary_expr) = expr.downcast_ref::<BinaryExpr>() {
             match binary_expr.op() {
                 Operator::And => Ok(SpatialFilter::And(
-                    Box::new(self.try_from_expr(binary_expr.left())?),
-                    Box::new(self.try_from_expr(binary_expr.right())?),
+                    Box::new(self.try_from_expr(binary_expr.left(), schema)?),
+                    Box::new(self.try_from_expr(binary_expr.right(), schema)?),
                 )),
                 Operator::Or => Ok(SpatialFilter::Or(
-                    Box::new(self.try_from_expr(binary_expr.left())?),
-                    Box::new(self.try_from_expr(binary_expr.right())?),
+                    Box::new(self.try_from_expr(binary_expr.left(), schema)?),
+                    Box::new(self.try_from_expr(binary_expr.right(), schema)?),
                 )),
                 // Not a binary expression we know about
                 _ => Ok(SpatialFilter::Unknown),
@@ -262,23 +267,23 @@ impl SpatialFilterFactory {
     /// Construct a SpatialPredicate from a logical [Expr].
     ///
     /// Parses `expr` to extract known expressions we can evaluate against statistics.
-    /// Logical columns are resolved by name, so the index stored in the resulting
-    /// [Column] is always zero.
     pub fn try_from_logical_expr(&self, expr: &Expr) -> Result<SpatialFilter> {
-        let physical_expr = logical_to_physical_expr(expr)?;
-        self.try_from_expr(&physical_expr)
+        let mut fields = Vec::new();
+        let physical_expr = logical_to_physical_expr(expr, &mut fields)?;
+        self.try_from_expr(&physical_expr, &Schema::new(fields))
     }
 
     fn try_from_range_predicate(
         &self,
         expr: &Arc<dyn PhysicalExpr>,
+        schema: &Schema,
     ) -> Result<Option<SpatialFilter>> {
         let Some(scalar_fun) = expr.downcast_ref::<ScalarFunctionExpr>() else {
             return Ok(None);
         };
 
         let raw_args = scalar_fun.args();
-        let args = parse_args(raw_args);
+        let args = parse_args(raw_args, schema);
         let fun_name = scalar_fun.fun().name();
         match fun_name {
             "st_intersects" | "st_touches" | "st_crosses" | "st_overlaps" => {
@@ -391,6 +396,7 @@ impl SpatialFilterFactory {
     fn try_from_distance_predicate(
         &self,
         expr: &Arc<dyn PhysicalExpr>,
+        schema: &Schema,
     ) -> Result<Option<SpatialFilter>> {
         let Some(ParsedDistancePredicate {
             arg0,
@@ -402,7 +408,7 @@ impl SpatialFilterFactory {
         };
 
         let raw_args = [arg0, arg1, arg_distance];
-        let args = parse_args(&raw_args);
+        let args = parse_args(&raw_args, schema);
 
         match (&args[0], &args[1], &args[2]) {
             (ArgRef::Col(column), ArgRef::Lit(literal), ArgRef::Lit(distance))
@@ -461,7 +467,7 @@ impl SpatialFilterFactory {
     // DataFusion's logical and physical protobuf codecs preserve the WKB bytes
     // but drop the literal's Arrow extension metadata, which carries that type.
     // In that case we can still test for intersection with the vertex bounds.
-    fn containment_filter(&self, column: Column, literal: &Literal) -> Result<SpatialFilter> {
+    fn containment_filter(&self, column: ColumnPath, literal: &Literal) -> Result<SpatialFilter> {
         let field = literal.return_field(&Schema::empty())?;
         if field.extension_type_name().is_none() {
             return Ok(Self::untyped_containment_filter(column, literal.value()));
@@ -482,7 +488,7 @@ impl SpatialFilterFactory {
         Ok(SpatialFilter::Covers(column, bounds, edges))
     }
 
-    fn untyped_containment_filter(column: Column, value: &ScalarValue) -> SpatialFilter {
+    fn untyped_containment_filter(column: ColumnPath, value: &ScalarValue) -> SpatialFilter {
         let (ScalarValue::Binary(Some(bytes))
         | ScalarValue::LargeBinary(Some(bytes))
         | ScalarValue::BinaryView(Some(bytes))) = value
@@ -576,23 +582,27 @@ impl SpatialFilterFactory {
 /// Convert the small logical-expression subset understood by the spatial filter
 /// parser to its physical counterparts. This keeps logical and physical parsing
 /// on the same implementation path.
-fn logical_to_physical_expr(expr: &Expr) -> Result<Arc<dyn PhysicalExpr>> {
+fn logical_to_physical_expr(expr: &Expr, fields: &mut Vec<Field>) -> Result<Arc<dyn PhysicalExpr>> {
     match expr {
-        Expr::Column(column) => Ok(Arc::new(Column::new(&column.name, 0))),
+        Expr::Column(column) => {
+            let index = fields.len();
+            fields.push(Field::new(&column.name, DataType::Null, true));
+            Ok(Arc::new(Column::new(&column.name, index)))
+        }
         Expr::Literal(value, metadata) => Ok(Arc::new(Literal::new_with_metadata(
             value.clone(),
             metadata.clone(),
         ))),
         Expr::BinaryExpr(binary) => Ok(Arc::new(BinaryExpr::new(
-            logical_to_physical_expr(&binary.left)?,
+            logical_to_physical_expr(&binary.left, fields)?,
             binary.op,
-            logical_to_physical_expr(&binary.right)?,
+            logical_to_physical_expr(&binary.right, fields)?,
         ))),
         Expr::ScalarFunction(function) => {
             let args = function
                 .args
                 .iter()
-                .map(logical_to_physical_expr)
+                .map(|arg| logical_to_physical_expr(arg, fields))
                 .collect::<Result<Vec<_>>>()?;
             let return_type = if function.func.name() == "st_distance" {
                 DataType::Float64
@@ -646,104 +656,26 @@ impl PhysicalExpr for UnknownSentinelExpr {
     }
 }
 
-/// Table GeoStatistics
-///
-/// Enables providing a collection of GeoStatistics to [SpatialFilter::evaluate]
-/// such that attempts to access out-of-bounds values results in a readable
-/// error.
-pub enum TableGeoStatistics {
-    /// Provide statistics for every Column in the table. These must be
-    /// [GeoStatistics::unspecified] for non-spatial columns.
-    ///
-    /// These are resolved using [Column::index].
-    ByPosition(Vec<GeoStatistics>),
-
-    /// Provide statistics for specific named columns. Columns not included
-    /// are treated as [GeoStatistics::unspecified].
-    ///
-    /// These are resolved using [Column::name]. This may be used for logical
-    /// expressions (where columns are resolved by name) or as a workaround
-    /// for physical expressions where the index is relative to a projected
-    /// schema <https://github.com/apache/sedona-db/issues/389>.
-    ByName(HashMap<String, GeoStatistics>),
-}
-
-impl TableGeoStatistics {
-    /// Construct TableGeoStatistics with no columns
-    pub fn empty() -> Self {
-        TableGeoStatistics::ByPosition(vec![])
-    }
-
-    /// Construct TableGeoStatistics from a slice of all column statistics and a schema
-    pub fn try_from_stats_and_schema(
-        column_stats: &[GeoStatistics],
-        schema: &Schema,
-    ) -> Result<Self> {
-        let mut stats_map = HashMap::new();
-        for i in schema.geometry_column_indices()? {
-            stats_map.insert(schema.field(i).name().to_string(), column_stats[i].clone());
-        }
-        Ok(Self::ByName(stats_map))
-    }
-
-    /// For a given [Column], obtain [GeoStatistics]
-    ///
-    /// This will error if the provided statistics have an index out of bounds.
-    /// Names that cannot be resolved will be treated as unspecified.
-    fn get(&self, column: &Column) -> Result<&GeoStatistics> {
-        match self {
-            Self::ByPosition(items) => {
-                if column.index() >= items.len() {
-                    sedona_internal_err!(
-                        "Can't obtain GeoStatistics for column at index {} from schema with {} columns",
-                        column.index(),
-                        items.len()
-                    )
-                } else {
-                    Ok(&items[column.index()])
-                }
-            }
-            Self::ByName(items) => {
-                if let Some(item) = items.get(column.name()) {
-                    Ok(item)
-                } else {
-                    Ok(&GeoStatistics::UNSPECIFIED)
-                }
-            }
-        }
-    }
-}
-
-// Useful for testing (create from a single GeoStatistics)
-impl From<GeoStatistics> for TableGeoStatistics {
-    fn from(value: GeoStatistics) -> Self {
-        TableGeoStatistics::ByPosition(vec![value])
-    }
-}
-
 /// Internal utility to help match physical expression types
 enum ArgRef<'a> {
-    Col(Column),
+    Col(ColumnPath),
     Lit(&'a Literal),
     Other,
 }
 
-fn parse_args(args: &[Arc<dyn PhysicalExpr>]) -> Vec<ArgRef<'_>> {
-    args.iter().map(parse_arg).collect::<Vec<_>>()
+fn parse_args<'a>(args: &'a [Arc<dyn PhysicalExpr>], schema: &Schema) -> Vec<ArgRef<'a>> {
+    args.iter().map(|arg| parse_arg(arg, schema)).collect()
 }
 
-fn parse_arg(arg: &Arc<dyn PhysicalExpr>) -> ArgRef<'_> {
-    if let Some(column_wrapper) = arg.downcast_ref::<MetadataPreservingColumn>() {
-        return parse_arg(column_wrapper.inner());
+fn parse_arg<'a>(arg: &'a Arc<dyn PhysicalExpr>, schema: &Schema) -> ArgRef<'a> {
+    if let Some(wrapper) = arg.downcast_ref::<MetadataPreservingColumn>() {
+        return parse_arg(wrapper.inner(), schema);
     }
 
     if let Some(column) = arg.downcast_ref::<Column>() {
-        ArgRef::Col(column.clone())
-    } else if let Some(column_wrapper) = arg.downcast_ref::<MetadataPreservingColumn>() {
-        if let Some(column) = column_wrapper.inner().downcast_ref::<Column>() {
-            ArgRef::Col(column.clone())
-        } else {
-            ArgRef::Other
+        match schema.fields().get(column.index()) {
+            Some(field) => ArgRef::Col(vec![field.name().clone()]),
+            None => ArgRef::Other,
         }
     } else if let Some(literal) = arg.downcast_ref::<Literal>() {
         ArgRef::Lit(literal)
@@ -767,6 +699,16 @@ mod test {
     use sedona_testing::create::create_scalar;
 
     use super::*;
+
+    fn geometry_schema() -> Schema {
+        Schema::new(vec![
+            WKB_GEOMETRY.to_storage_field("geometry", true).unwrap(),
+        ])
+    }
+
+    fn table_stats(stats: GeoStatistics) -> TableGeoStatistics {
+        TableGeoStatistics::from([(vec!["geometry".to_string()], stats)])
+    }
 
     fn dummy_st_hasz() -> ScalarUDF {
         SimpleScalarUDF::new_with_signature(
@@ -808,11 +750,11 @@ mod test {
         );
         let bounds = factory.literal_bounds(&literal, None).unwrap();
 
-        let stats_no_info = TableGeoStatistics::from(GeoStatistics::unspecified());
-        let stats_intersecting = TableGeoStatistics::from(
+        let stats_no_info = table_stats(GeoStatistics::unspecified());
+        let stats_intersecting = table_stats(
             GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy((0.5, 1.5), (1.5, 2.5)))),
         );
-        let col0 = Column::new("col0", 0);
+        let col0 = vec!["geometry".to_string()];
 
         assert!(
             SpatialFilter::Intersects(col0.clone(), bounds.clone())
@@ -825,7 +767,7 @@ mod test {
                 .unwrap()
         );
 
-        let stats_empty_bbox = TableGeoStatistics::from(
+        let stats_empty_bbox = table_stats(
             GeoStatistics::unspecified()
                 .with_bbox(Some(BoundingBox::xy(Interval::empty(), Interval::empty()))),
         );
@@ -859,14 +801,14 @@ mod test {
         );
         let bounds = factory.literal_bounds(&literal, None).unwrap();
 
-        let stats_no_info = TableGeoStatistics::from(GeoStatistics::unspecified());
-        let stats_covered = TableGeoStatistics::from(
+        let stats_no_info = table_stats(GeoStatistics::unspecified());
+        let stats_covered = table_stats(
             GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy((0, 4), (0, 4)))),
         );
-        let stats_not_covered = TableGeoStatistics::from(
+        let stats_not_covered = table_stats(
             GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy((3.0, 3.0), (5.0, 5.0)))),
         );
-        let col0 = Column::new("col0", 0);
+        let col0 = vec!["geometry".to_string()];
 
         // Covers should return true when column bbox is fully contained in literal bounds
         assert!(
@@ -887,7 +829,7 @@ mod test {
 
         // A fixed margin in geometry units would hide this nearby miss.
         let tiny_bounds = BoundingBox::xy((0.0, 1e-15), (0.0, 1e-15));
-        let tiny_stats = TableGeoStatistics::from(
+        let tiny_stats = table_stats(
             GeoStatistics::unspecified()
                 .with_bbox(Some(BoundingBox::xy((3e-15, 3e-15), (3e-15, 3e-15)))),
         );
@@ -900,13 +842,13 @@ mod test {
 
     #[test]
     fn predicate_covers_expands_statistics() {
-        let column = Column::new("col0", 0);
+        let column = vec!["geometry".to_string()];
         let literal_bounds =
             BoundingBox::xy((3.0 - 3e-14, 3.0 + 3e-14), (3.0 - 3e-14, 3.0 + 3e-14));
-        let tight_stats = TableGeoStatistics::from(
+        let tight_stats = table_stats(
             GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy((3.0, 3.0), (3.0, 3.0)))),
         );
-        let distant_stats = TableGeoStatistics::from(
+        let distant_stats = table_stats(
             GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy((4.0, 4.0), (4.0, 4.0)))),
         );
 
@@ -920,7 +862,7 @@ mod test {
                 .evaluate(&distant_stats)
                 .unwrap()
         );
-        let wrapped_stats = TableGeoStatistics::from(
+        let wrapped_stats = table_stats(
             GeoStatistics::unspecified()
                 .with_bbox(Some(BoundingBox::xy((170.0, -170.0), (3.0, 3.0)))),
         );
@@ -932,7 +874,7 @@ mod test {
         );
         assert!(
             SpatialFilter::Covers(column, literal_bounds, Edges::Spherical)
-                .evaluate(&TableGeoStatistics::from(GeoStatistics::unspecified()))
+                .evaluate(&table_stats(GeoStatistics::unspecified()))
                 .unwrap()
         );
     }
@@ -1018,7 +960,7 @@ mod test {
             ));
             assert!(
                 matches!(
-                    factory.try_from_expr(&expr).unwrap(),
+                    factory.try_from_expr(&expr, &geometry_schema()).unwrap(),
                     SpatialFilter::Covers(_, _, Edges::Spherical)
                 ),
                 "{name} with reversed={reversed} should use containment pruning"
@@ -1035,7 +977,7 @@ mod test {
     #[case("st_covered_by", true)]
     #[case("st_coveredby", true)]
     fn containment_without_literal_metadata(#[case] name: &str, #[case] reversed: bool) {
-        let column = datafusion_expr::col("g");
+        let column = datafusion_expr::col("geometry");
         let literal = Expr::Literal(
             create_scalar(Some("LINESTRING (179 0, 180 0)"), &WKB_GEOGRAPHY),
             None,
@@ -1056,7 +998,7 @@ mod test {
         // An overlapping group can survive even if it only contains one endpoint,
         // expressed on the opposite side of the antimeridian.
         let stats = |y| {
-            TableGeoStatistics::from(
+            table_stats(
                 GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy((-180, -180), (y, y)))),
             )
         };
@@ -1074,12 +1016,14 @@ mod test {
             ("POINT (10 100)", WKB_GEOMETRY, 10, 100),
         ] {
             let value = create_scalar(Some(wkt), &storage);
-            let filter =
-                SpatialFilterFactory::untyped_containment_filter(Column::new("g", 0), &value);
+            let filter = SpatialFilterFactory::untyped_containment_filter(
+                vec!["geometry".to_string()],
+                &value,
+            );
             assert!(matches!(filter, SpatialFilter::Intersects(_, _)));
             let stats =
                 GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy((x, x), (y, y))));
-            assert!(filter.evaluate(&TableGeoStatistics::from(stats)).unwrap());
+            assert!(filter.evaluate(&table_stats(stats)).unwrap());
         }
 
         for value in [
@@ -1089,7 +1033,10 @@ mod test {
             create_scalar(Some("POINT EMPTY"), &WKB_GEOMETRY),
         ] {
             assert!(matches!(
-                SpatialFilterFactory::untyped_containment_filter(Column::new("g", 0), &value),
+                SpatialFilterFactory::untyped_containment_filter(
+                    vec!["geometry".to_string()],
+                    &value
+                ),
                 SpatialFilter::Unknown
             ));
         }
@@ -1097,32 +1044,31 @@ mod test {
 
     #[test]
     fn predicate_has_z() {
-        let col0 = Column::new("col0", 0);
+        let col0 = vec!["geometry".to_string()];
         let has_z = SpatialFilter::HasZ(col0.clone());
 
-        let stats_z_geometry_types = TableGeoStatistics::from(
+        let stats_z_geometry_types = table_stats(
             GeoStatistics::unspecified()
                 .try_with_str_geometry_types(Some(&["POINT Z"]))
                 .unwrap(),
         );
-        let stats_z_bbox = TableGeoStatistics::from(GeoStatistics::unspecified().with_bbox(Some(
+        let stats_z_bbox = table_stats(GeoStatistics::unspecified().with_bbox(Some(
             BoundingBox::xyzm((0, 1), (2, 3), Some((4, 5).into()), None),
         )));
-        let stats_no_info = TableGeoStatistics::from(GeoStatistics::unspecified());
+        let stats_no_info = table_stats(GeoStatistics::unspecified());
 
         assert!(has_z.evaluate(&stats_z_geometry_types).unwrap());
         assert!(has_z.evaluate(&stats_z_bbox).unwrap());
         assert!(has_z.evaluate(&stats_no_info).unwrap());
 
-        let stats_no_z_geometry_types = TableGeoStatistics::from(
+        let stats_no_z_geometry_types = table_stats(
             GeoStatistics::unspecified()
                 .try_with_str_geometry_types(Some(&["POINT"]))
                 .unwrap(),
         );
-        let stats_no_z_bbox =
-            TableGeoStatistics::from(GeoStatistics::unspecified().with_bbox(Some(
-                BoundingBox::xyzm((0, 1), (2, 3), Some(Interval::empty()), None),
-            )));
+        let stats_no_z_bbox = table_stats(GeoStatistics::unspecified().with_bbox(Some(
+            BoundingBox::xyzm((0, 1), (2, 3), Some(Interval::empty()), None),
+        )));
 
         assert!(!has_z.evaluate(&stats_no_z_geometry_types).unwrap());
         assert!(!has_z.evaluate(&stats_no_z_bbox).unwrap());
@@ -1132,12 +1078,12 @@ mod test {
     fn predicate_other() {
         assert!(
             !SpatialFilter::LiteralFalse
-                .evaluate(&TableGeoStatistics::empty())
+                .evaluate(&TableGeoStatistics::new())
                 .unwrap()
         );
         assert!(
             SpatialFilter::Unknown
-                .evaluate(&TableGeoStatistics::empty())
+                .evaluate(&TableGeoStatistics::new())
                 .unwrap()
         );
 
@@ -1146,7 +1092,7 @@ mod test {
                 Box::new(SpatialFilter::Unknown),
                 Box::new(SpatialFilter::Unknown)
             )
-            .evaluate(&TableGeoStatistics::empty())
+            .evaluate(&TableGeoStatistics::new())
             .unwrap()
         );
 
@@ -1155,7 +1101,7 @@ mod test {
                 Box::new(SpatialFilter::Unknown),
                 Box::new(SpatialFilter::LiteralFalse)
             )
-            .evaluate(&TableGeoStatistics::empty())
+            .evaluate(&TableGeoStatistics::new())
             .unwrap()
         );
 
@@ -1164,7 +1110,7 @@ mod test {
                 Box::new(SpatialFilter::Unknown),
                 Box::new(SpatialFilter::Unknown)
             )
-            .evaluate(&TableGeoStatistics::empty())
+            .evaluate(&TableGeoStatistics::new())
             .unwrap()
         );
 
@@ -1173,7 +1119,7 @@ mod test {
                 Box::new(SpatialFilter::Unknown),
                 Box::new(SpatialFilter::LiteralFalse)
             )
-            .evaluate(&TableGeoStatistics::empty())
+            .evaluate(&TableGeoStatistics::new())
             .unwrap()
         );
 
@@ -1182,7 +1128,7 @@ mod test {
                 Box::new(SpatialFilter::LiteralFalse),
                 Box::new(SpatialFilter::LiteralFalse)
             )
-            .evaluate(&TableGeoStatistics::empty())
+            .evaluate(&TableGeoStatistics::new())
             .unwrap()
         );
     }
@@ -1195,7 +1141,7 @@ mod test {
 
         // Not a scalar function
         assert!(matches!(
-            factory.try_from_expr(&literal).unwrap(),
+            factory.try_from_expr(&literal, &geometry_schema()).unwrap(),
             SpatialFilter::Unknown
         ));
 
@@ -1208,7 +1154,9 @@ mod test {
             Arc::new(ConfigOptions::default()),
         ));
         assert!(matches!(
-            factory.try_from_expr(&expr_no_args).unwrap(),
+            factory
+                .try_from_expr(&expr_no_args, &geometry_schema())
+                .unwrap(),
             SpatialFilter::Unknown
         ));
     }
@@ -1231,8 +1179,7 @@ mod test {
         let SpatialFilter::Intersects(column, bounds) = predicate else {
             panic!("expected an intersects filter");
         };
-        assert_eq!(column.name(), "geometry");
-        assert_eq!(column.index(), 0);
+        assert_eq!(column, ["geometry"]);
         assert!(bounds.contains(&BoundingBox::xy((1.0, 1.0), (2.0, 2.0))));
 
         let combined = spatial_expr.and(Expr::Literal(ScalarValue::Boolean(Some(false)), None));
@@ -1294,7 +1241,7 @@ mod test {
             Arc::new(Field::new("", DataType::Boolean, true)),
             Arc::new(ConfigOptions::default()),
         ));
-        let predicate = factory.try_from_expr(&expr).unwrap();
+        let predicate = factory.try_from_expr(&expr, &geometry_schema()).unwrap();
         assert!(
             matches!(predicate, SpatialFilter::Intersects(_, _)),
             "Function {func_name} should produce Intersects filter"
@@ -1308,7 +1255,9 @@ mod test {
             Arc::new(Field::new("", DataType::Boolean, true)),
             Arc::new(ConfigOptions::default()),
         ));
-        let predicate_reversed = factory.try_from_expr(&expr_reversed).unwrap();
+        let predicate_reversed = factory
+            .try_from_expr(&expr_reversed, &geometry_schema())
+            .unwrap();
         assert!(
             matches!(predicate_reversed, SpatialFilter::Intersects(_, _)),
             "Function {func_name} with reversed args should produce Intersects filter"
@@ -1334,7 +1283,7 @@ mod test {
             Arc::new(Field::new("", DataType::Boolean, true)),
             Arc::new(ConfigOptions::default()),
         ));
-        let predicate = factory.try_from_expr(&expr).unwrap();
+        let predicate = factory.try_from_expr(&expr, &geometry_schema()).unwrap();
         assert!(
             matches!(predicate, SpatialFilter::Covers(_, _, Edges::Planar)),
             "Function {func_name} should produce Covers filter"
@@ -1348,7 +1297,9 @@ mod test {
             Arc::new(Field::new("", DataType::Boolean, true)),
             Arc::new(ConfigOptions::default()),
         ));
-        let predicate_reversed = factory.try_from_expr(&expr_reversed).unwrap();
+        let predicate_reversed = factory
+            .try_from_expr(&expr_reversed, &geometry_schema())
+            .unwrap();
         assert!(
             matches!(
                 predicate_reversed,
@@ -1379,7 +1330,7 @@ mod test {
             Arc::new(Field::new("", DataType::Boolean, true)),
             Arc::new(ConfigOptions::default()),
         ));
-        let predicate = factory.try_from_expr(&expr).unwrap();
+        let predicate = factory.try_from_expr(&expr, &geometry_schema()).unwrap();
         assert!(
             matches!(predicate, SpatialFilter::Intersects(_, _)),
             "Function {func_name} should produce Intersects filter"
@@ -1393,7 +1344,9 @@ mod test {
             Arc::new(Field::new("", DataType::Boolean, true)),
             Arc::new(ConfigOptions::default()),
         ));
-        let predicate_reversed = factory.try_from_expr(&expr_reversed).unwrap();
+        let predicate_reversed = factory
+            .try_from_expr(&expr_reversed, &geometry_schema())
+            .unwrap();
         assert!(
             matches!(predicate_reversed, SpatialFilter::Covers(_, _, _)),
             "Function {func_name} with reversed args should produce Covers filter"
@@ -1422,7 +1375,7 @@ mod test {
             Arc::new(Field::new("", DataType::Boolean, true)),
             Arc::new(ConfigOptions::default()),
         ));
-        let predicate = factory.try_from_expr(&expr).unwrap();
+        let predicate = factory.try_from_expr(&expr, &geometry_schema()).unwrap();
         assert!(
             matches!(predicate, SpatialFilter::Covers(_, _, _)),
             "Function {func_name} should produce CoveredBy filter"
@@ -1437,7 +1390,9 @@ mod test {
             Arc::new(Field::new("", DataType::Boolean, true)),
             Arc::new(ConfigOptions::default()),
         ));
-        let predicate_reversed = factory.try_from_expr(&expr_reversed).unwrap();
+        let predicate_reversed = factory
+            .try_from_expr(&expr_reversed, &geometry_schema())
+            .unwrap();
         assert!(
             matches!(predicate_reversed, SpatialFilter::Intersects(_, _)),
             "Function {func_name} with reversed args should produce Intersects filter"
@@ -1465,7 +1420,9 @@ mod test {
             Arc::new(Field::new("", DataType::Boolean, true)),
             Arc::new(ConfigOptions::default()),
         ));
-        let predicate = factory.try_from_expr(&dwithin_expr).unwrap();
+        let predicate = factory
+            .try_from_expr(&dwithin_expr, &geometry_schema())
+            .unwrap();
         assert!(
             matches!(predicate, SpatialFilter::Intersects(_, _)),
             "ST_DWithin should produce Intersects filter with expanded bounds"
@@ -1479,7 +1436,9 @@ mod test {
             Arc::new(Field::new("", DataType::Boolean, true)),
             Arc::new(ConfigOptions::default()),
         ));
-        let predicate_reversed = factory.try_from_expr(&dwithin_expr_reversed).unwrap();
+        let predicate_reversed = factory
+            .try_from_expr(&dwithin_expr_reversed, &geometry_schema())
+            .unwrap();
         assert!(
             matches!(predicate_reversed, SpatialFilter::Intersects(_, _)),
             "ST_DWithin with reversed args should produce Intersects filter"
@@ -1499,7 +1458,9 @@ mod test {
             Operator::LtEq,
             distance_literal.clone(),
         ));
-        let predicate = factory.try_from_expr(&comparison_expr).unwrap();
+        let predicate = factory
+            .try_from_expr(&comparison_expr, &geometry_schema())
+            .unwrap();
         assert!(
             matches!(predicate, SpatialFilter::Intersects(_, _)),
             "ST_Distance <= threshold should produce Intersects filter"
@@ -1511,7 +1472,9 @@ mod test {
             Operator::GtEq,
             distance_expr.clone(),
         ));
-        let predicate_reversed = factory.try_from_expr(&comparison_expr_reversed).unwrap();
+        let predicate_reversed = factory
+            .try_from_expr(&comparison_expr_reversed, &geometry_schema())
+            .unwrap();
         assert!(
             matches!(predicate_reversed, SpatialFilter::Intersects(_, _)),
             "threshold >= ST_Distance should produce Intersects filter"
@@ -1528,7 +1491,9 @@ mod test {
             Arc::new(Field::new("", DataType::Boolean, true)),
             Arc::new(ConfigOptions::default()),
         ));
-        let predicate = factory.try_from_expr(&dwithin_expr).unwrap();
+        let predicate = factory
+            .try_from_expr(&dwithin_expr, &geometry_schema())
+            .unwrap();
         assert!(
             matches!(predicate, SpatialFilter::Unknown),
             "Negative distance should result in Unknown filter"
@@ -1544,7 +1509,9 @@ mod test {
             Arc::new(Field::new("", DataType::Boolean, true)),
             Arc::new(ConfigOptions::default()),
         ));
-        let predicate_nan = factory.try_from_expr(&dwithin_expr_nan).unwrap();
+        let predicate_nan = factory
+            .try_from_expr(&dwithin_expr_nan, &geometry_schema())
+            .unwrap();
         assert!(
             matches!(predicate_nan, SpatialFilter::Unknown),
             "NaN distance should result in Unknown filter"
@@ -1581,7 +1548,7 @@ mod test {
         ));
         assert!(
             factory
-                .try_from_expr(&expr_no_args)
+                .try_from_expr(&expr_no_args, &geometry_schema())
                 .unwrap_err()
                 .message()
                 .contains("unexpected argument count")
@@ -1596,7 +1563,9 @@ mod test {
             Arc::new(ConfigOptions::default()),
         ));
         assert!(matches!(
-            factory.try_from_expr(&expr_wrong_types).unwrap(),
+            factory
+                .try_from_expr(&expr_wrong_types, &geometry_schema())
+                .unwrap(),
             SpatialFilter::Unknown
         ));
     }
@@ -1633,7 +1602,7 @@ mod test {
             Arc::new(Field::new("", DataType::Boolean, true)),
             Arc::new(ConfigOptions::default()),
         ));
-        let predicate = factory.try_from_expr(&expr).unwrap();
+        let predicate = factory.try_from_expr(&expr, &geometry_schema()).unwrap();
         assert!(
             matches!(predicate, SpatialFilter::Unknown),
             "Function {func_name} involving geography should produce Unknown filter"
@@ -1661,7 +1630,9 @@ mod test {
             Arc::new(Field::new("", DataType::Boolean, true)),
             Arc::new(ConfigOptions::default()),
         ));
-        let predicate = factory.try_from_expr(&dwithin_expr).unwrap();
+        let predicate = factory
+            .try_from_expr(&dwithin_expr, &geometry_schema())
+            .unwrap();
         assert!(
             matches!(predicate, SpatialFilter::Unknown),
             "ST_DWithin involving geography should produce Unknown filter"
@@ -1675,7 +1646,9 @@ mod test {
             Arc::new(Field::new("", DataType::Boolean, true)),
             Arc::new(ConfigOptions::default()),
         ));
-        let predicate_reversed = factory.try_from_expr(&dwithin_expr_reversed).unwrap();
+        let predicate_reversed = factory
+            .try_from_expr(&dwithin_expr_reversed, &geometry_schema())
+            .unwrap();
         assert!(
             matches!(predicate_reversed, SpatialFilter::Unknown),
             "ST_DWithin involving geography should produce Unknown filter"
@@ -1695,7 +1668,9 @@ mod test {
             Operator::LtEq,
             distance_literal.clone(),
         ));
-        let predicate = factory.try_from_expr(&comparison_expr).unwrap();
+        let predicate = factory
+            .try_from_expr(&comparison_expr, &geometry_schema())
+            .unwrap();
         assert!(
             matches!(predicate, SpatialFilter::Unknown),
             "ST_Distance <= threshold involving geography should produce Unknown filter"
@@ -1707,7 +1682,9 @@ mod test {
             Operator::GtEq,
             distance_expr.clone(),
         ));
-        let predicate_reversed = factory.try_from_expr(&comparison_expr_reversed).unwrap();
+        let predicate_reversed = factory
+            .try_from_expr(&comparison_expr_reversed, &geometry_schema())
+            .unwrap();
         assert!(
             matches!(predicate_reversed, SpatialFilter::Unknown),
             "threshold >= ST_Distance involving geography should produce Unknown filter"
@@ -1727,7 +1704,7 @@ mod test {
             Arc::new(Field::new("", DataType::Boolean, true)),
             Arc::new(ConfigOptions::default()),
         ));
-        let predicate = factory.try_from_expr(&expr).unwrap();
+        let predicate = factory.try_from_expr(&expr, &geometry_schema()).unwrap();
         assert!(matches!(predicate, SpatialFilter::HasZ(_)));
     }
 
@@ -1746,7 +1723,7 @@ mod test {
         ));
         assert!(
             factory
-                .try_from_expr(&expr_no_args)
+                .try_from_expr(&expr_no_args, &geometry_schema())
                 .unwrap_err()
                 .message()
                 .contains("unexpected argument count")
@@ -1761,7 +1738,9 @@ mod test {
             Arc::new(ConfigOptions::default()),
         ));
         assert!(matches!(
-            factory.try_from_expr(&expr_wrong_types).unwrap(),
+            factory
+                .try_from_expr(&expr_wrong_types, &geometry_schema())
+                .unwrap(),
             SpatialFilter::Unknown
         ));
     }
@@ -1784,14 +1763,20 @@ mod test {
             literal_true.clone(),
         ));
 
-        if let SpatialFilter::And(lhs, rhs) = factory.try_from_expr(&binary_and).unwrap() {
+        if let SpatialFilter::And(lhs, rhs) = factory
+            .try_from_expr(&binary_and, &geometry_schema())
+            .unwrap()
+        {
             assert!(matches!(*lhs, SpatialFilter::LiteralFalse));
             assert!(matches!(*rhs, SpatialFilter::Unknown));
         } else {
             panic!("Parse incorrect!")
         }
 
-        if let SpatialFilter::Or(lhs, rhs) = factory.try_from_expr(&binary_or).unwrap() {
+        if let SpatialFilter::Or(lhs, rhs) = factory
+            .try_from_expr(&binary_or, &geometry_schema())
+            .unwrap()
+        {
             assert!(matches!(*lhs, SpatialFilter::LiteralFalse));
             assert!(matches!(*rhs, SpatialFilter::Unknown));
         } else {
@@ -1800,51 +1785,42 @@ mod test {
     }
 
     #[test]
-    fn table_geo_stats_position() {
-        let column_stats =
-            GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy((0.5, 1.5), (1.5, 2.5))));
-        let table_stats = TableGeoStatistics::from(column_stats.clone());
-
-        assert_eq!(
-            table_stats.get(&Column::new("col0", 0)).unwrap(),
-            &column_stats
-        );
-        assert!(table_stats.get(&Column::new("col1", 1)).is_err());
-    }
-
-    #[test]
-    fn table_geo_stats_name() {
-        let geo_stats =
-            GeoStatistics::unspecified().with_bbox(Some(BoundingBox::xy((0.5, 1.5), (1.5, 2.5))));
+    fn physical_column_path_uses_input_schema() {
         let schema = Schema::new(vec![
-            Field::new("col0", DataType::Binary, true),
-            WKB_GEOMETRY.to_storage_field("col1", true).unwrap(),
+            Field::new("label", DataType::Utf8, true),
+            WKB_GEOMETRY.to_storage_field("a.b", true).unwrap(),
         ]);
-        let table_stats = TableGeoStatistics::try_from_stats_and_schema(
-            &[GeoStatistics::UNSPECIFIED, geo_stats.clone()],
-            &schema,
-        )
-        .unwrap();
+        let column = Column::new("display_name", 1);
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "st_hasz",
+            Arc::new(dummy_st_hasz()),
+            vec![Arc::new(MetadataPreservingColumn::new(
+                column,
+                schema.fields()[1].clone(),
+            ))],
+            Arc::new(Field::new("", DataType::Boolean, true)),
+            Arc::new(ConfigOptions::default()),
+        ));
+        let factory = SpatialFilterFactory::default();
+        let filter = factory.try_from_expr(&expr, &schema).unwrap();
+        let xy = GeoStatistics::unspecified()
+            .try_with_str_geometry_types(Some(&["POINT"]))
+            .unwrap();
+        let mut stats = TableGeoStatistics::from([(vec!["a".into(), "b".into()], xy.clone())]);
+        assert!(filter.evaluate(&stats).unwrap());
+        stats.insert(vec!["a.b".into()], xy);
+        assert!(!filter.evaluate(&stats).unwrap());
 
-        assert_eq!(
-            table_stats.get(&Column::new("col0", usize::MAX)).unwrap(),
-            &GeoStatistics::UNSPECIFIED
-        );
-        assert_eq!(
-            table_stats.get(&Column::new("col1", usize::MAX)).unwrap(),
-            &geo_stats
-        );
-        assert_eq!(
-            table_stats
-                .get(&Column::new("col_not_in_schema", usize::MAX))
-                .unwrap(),
-            &GeoStatistics::UNSPECIFIED
-        );
+        // A column outside the file schema (e.g. a partition column) has no file statistics.
+        assert!(matches!(
+            factory.try_from_expr(&expr, &Schema::empty()).unwrap(),
+            SpatialFilter::Unknown
+        ));
     }
 
     #[test]
     fn bounding_box() {
-        let col_zero = Column::new("foofy", 0);
+        let col_zero = vec!["foofy".to_string()];
         let bbox_02 = BoundingBox::xy((0, 2), (0, 2));
         let bbox_13 = BoundingBox::xy((1, 3), (1, 3));
 

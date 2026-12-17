@@ -127,6 +127,7 @@ impl FileSource for LasSource {
             batch_size: self.batch_size.expect("Must be set"),
             limit: base_config.limit,
             predicate: self.predicate.clone(),
+            predicate_schema: table_schema.clone(),
             file_reader_factory,
             options: self.options.clone(),
         });

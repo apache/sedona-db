@@ -297,7 +297,10 @@ impl PyOpenReaderArgs {
         self.inner
             .filters
             .iter()
-            .map(|f| PyFilter { inner: f.clone() })
+            .map(|f| PyFilter {
+                inner: f.clone(),
+                schema: self.inner.file_schema.clone(),
+            })
             .collect()
     }
 
@@ -308,6 +311,7 @@ impl PyOpenReaderArgs {
         } else {
             Some(PyFilter {
                 inner: conjunction(self.inner.filters.iter().cloned()),
+                schema: self.inner.file_schema.clone(),
             })
         }
     }
@@ -334,6 +338,7 @@ impl PyOpenReaderArgs {
 #[pyclass]
 #[derive(Debug)]
 pub struct PyFilter {
+    schema: Option<SchemaRef>,
     inner: Arc<dyn PhysicalExpr>,
 }
 
@@ -344,7 +349,10 @@ impl PyFilter {
         column_name: &str,
     ) -> Result<Option<(f64, f64, f64, f64)>, PySedonaError> {
         let factory = SpatialFilterFactory::default();
-        let filter = factory.try_from_expr(&self.inner)?;
+        let Some(schema) = &self.schema else {
+            return Ok(None);
+        };
+        let filter = factory.try_from_expr(&self.inner, schema)?;
         let filter_bbox = filter.filter_bbox(column_name);
         if filter_bbox.x().is_full() || filter_bbox.y().is_full() {
             Ok(None)

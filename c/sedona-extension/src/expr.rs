@@ -1178,7 +1178,7 @@ mod tests {
         let factory = SpatialFilterFactory::default();
         for filter in [
             factory.try_from_logical_expr(&logical).unwrap(),
-            factory.try_from_expr(&physical).unwrap(),
+            factory.try_from_expr(&physical, &schema).unwrap(),
         ] {
             assert!(matches!(filter, SpatialFilter::Intersects(_, _)));
         }
