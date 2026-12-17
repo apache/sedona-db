@@ -204,7 +204,6 @@ impl MorselPlanner for GeoParquetMetadataPlanner {
                     &self.metrics,
                 )?;
                 filter_access_plan_using_native_geostats(
-                    &self.file_schema,
                     &mut access_plan,
                     &spatial_filter,
                     &parquet_metadata,
@@ -471,7 +470,6 @@ fn filter_access_plan_using_geoparquet_covering(
 /// Iterates through an existing access plan and skips row groups based on
 /// the Parquet format GeoStatistics (i.e., Geometry/Geography Parquet types).
 fn filter_access_plan_using_native_geostats(
-    file_schema: &SchemaRef,
     access_plan: &mut ParquetAccessPlan,
     spatial_filter: &SpatialFilter,
     parquet_metadata: &ParquetMetaData,
@@ -484,34 +482,26 @@ fn filter_access_plan_using_native_geostats(
         return Ok(());
     }
 
-    // Get the indices we need to index in to the Parquet column()s.
-    // For schemas with no nested columns, this will be a sequential
-    // range of 0..n.
-    let top_level_indices = top_level_column_indices(parquet_metadata);
+    // Get the file's top-level native geometry/geography columns paired with
+    // the leaf index to use with `RowGroupMetaData::column()`.
+    let native_geo_columns = top_level_native_geo_columns(parquet_metadata);
 
     // If there are no native geometry or geography logical types at the
-    // top level indices, don't iterate through the row groups. This has the side-effect
+    // top level, don't iterate through the row groups. This has the side-effect
     // of ensuring the row_groups_spatial_pruned matched count is not double counted except
     // in the rare case where we prune based on both.
-    let parquet_schema = parquet_metadata.file_metadata().schema_descr();
-    if top_level_indices.iter().all(|i| {
-        !matches!(
-            parquet_schema.column(*i).logical_type_ref(),
-            Some(LogicalType::Geometry(_)) | Some(LogicalType::Geography(_))
-        )
-    }) {
+    if native_geo_columns.is_empty() {
         return Ok(());
     }
 
     // Iterate through the row groups
     for i in row_group_indices_to_scan {
-        // Generate row group statistics based on the covering statistics
+        // Generate row group statistics based on the native geometry statistics
         let row_group_column_geo_stats =
-            row_group_native_geo_stats(parquet_metadata.row_group(i), &top_level_indices);
-        let row_group_geo_stats = TableGeoStatistics::try_from_stats_and_schema(
-            &row_group_column_geo_stats,
-            file_schema,
-        )?;
+            row_group_native_geo_stats(parquet_metadata.row_group(i), &native_geo_columns);
+        // Name the statistics after the file's own top-level fields so that
+        // they match the table's column names even when column order differs.
+        let row_group_geo_stats = TableGeoStatistics::ByName(row_group_column_geo_stats);
 
         // Evaluate predicate!
         if !spatial_filter.evaluate(&row_group_geo_stats)? {
@@ -664,23 +654,24 @@ fn parse_column_coverings(
         .collect()
 }
 
-/// Calculates a Vec of [GeoStatistics] based on Parquet-native GeoStatistics
+/// Calculates a name-keyed map of [GeoStatistics] based on Parquet-native GeoStatistics
 ///
-/// Each element is either a [GeoStatistics] populated with a [BoundingBox]
+/// Each value is either a [GeoStatistics] populated with a [BoundingBox]
 /// or [GeoStatistics::unspecified], which is a value that will ensure that
 /// any spatial predicate that references those statistics will evaluate to
 /// true.
 fn row_group_native_geo_stats(
     row_group_metadata: &RowGroupMetaData,
-    column_indices: &[usize],
-) -> Vec<GeoStatistics> {
-    column_indices
+    columns: &[(String, usize)],
+) -> HashMap<String, GeoStatistics> {
+    columns
         .iter()
-        .map(|column_index| {
+        .map(|(column_name, column_index)| {
             let native_geo_stats_opt = row_group_metadata.column(*column_index).geo_statistics();
-            native_geo_stats_opt
+            let geo_stats = native_geo_stats_opt
                 .map(parquet_geo_stats_to_sedona_geo_stats)
-                .unwrap_or(GeoStatistics::unspecified())
+                .unwrap_or(GeoStatistics::unspecified());
+            (column_name.clone(), geo_stats)
         })
         .collect()
 }
@@ -750,22 +741,35 @@ fn parquet_geo_stats_to_sedona_geo_stats(
     out
 }
 
-/// Calculates column indices for top-level columns of file_schema
+/// Calculates the name and leaf column index for top-level native geometry/geography columns
 ///
-/// We need to build a list of top-level indices, where the indices refer to the
-/// flattened list of columns (e.g., `.column(i)` in row group metadata). Each
-/// top-level field contributes the index of its first leaf, so a nested field
-/// (several leaves) keeps its place and the list lines up with file_schema.
-fn top_level_column_indices(parquet_metadata: &ParquetMetaData) -> Vec<usize> {
-    let mut top_level_indices = Vec::new();
+/// The leaf indices refer to the flattened list of columns (e.g., `.column(i)` in
+/// row group metadata). Each top-level field contributes the index of its first
+/// leaf, paired with the field name from the file's own Parquet schema so that
+/// statistics are matched to table columns by name rather than by position.
+fn top_level_native_geo_columns(parquet_metadata: &ParquetMetaData) -> Vec<(String, usize)> {
+    let mut native_geo_columns = Vec::new();
     let schema_descr = parquet_metadata.file_metadata().schema_descr();
+    let root_fields = schema_descr.root_schema().get_fields();
+    let mut previous_root_idx = None;
+
     for i in 0..schema_descr.num_columns() {
-        if schema_descr.get_column_root_idx(i) == top_level_indices.len() {
-            top_level_indices.push(i);
+        let root_idx = schema_descr.get_column_root_idx(i);
+        if previous_root_idx == Some(root_idx) {
+            continue;
+        }
+        previous_root_idx = Some(root_idx);
+
+        if matches!(
+            schema_descr.column(i).logical_type_ref(),
+            Some(LogicalType::Geometry(_)) | Some(LogicalType::Geography(_))
+        ) {
+            let field_name = root_fields[root_idx].name().to_string();
+            native_geo_columns.push((field_name, i));
         }
     }
 
-    top_level_indices
+    native_geo_columns
 }
 
 /// Returns true if there are any fields with GeoArrow metadata
@@ -1039,22 +1043,124 @@ mod test {
         .add_row_group(row_group_metadata)
         .build();
 
-        // One index per top-level field; the struct contributes its first leaf
-        let indices = top_level_column_indices(&parquet_metadata);
-        assert_eq!(indices, vec![0, 1, 5]);
+        // Only the top-level native geometry column is collected, using the
+        // index of its first (and only) leaf.
+        let native_geo_columns = top_level_native_geo_columns(&parquet_metadata);
+        assert_eq!(native_geo_columns, vec![("some_geo".to_string(), 5)]);
 
-        // The statistics line up with file_schema, so the geometry column resolves
-        let column_geo_stats = row_group_native_geo_stats(parquet_metadata.row_group(0), &indices);
+        let column_geo_stats =
+            row_group_native_geo_stats(parquet_metadata.row_group(0), &native_geo_columns);
         assert_eq!(
             column_geo_stats,
-            vec![
-                GeoStatistics::unspecified(),
-                GeoStatistics::unspecified(),
+            HashMap::from([(
+                "some_geo".to_string(),
                 GeoStatistics::unspecified()
-                    .with_bbox(Some(BoundingBox::xy((1.0, 2.0), (3.0, 4.0)))),
-            ]
+                    .with_bbox(Some(BoundingBox::xy((1.0, 2.0), (3.0, 4.0))))
+            )])
         );
-        TableGeoStatistics::try_from_stats_and_schema(&column_geo_stats, &file_schema).unwrap();
+    }
+
+    #[test]
+    fn native_geo_stats_match_by_column_name_not_position() {
+        use datafusion_physical_expr::expressions::Column;
+
+        // File columns are (id, other_geom, geom), while the table schema used
+        // for the query is (id, geom, other_geom).
+        let file_schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            WKB_GEOMETRY.to_storage_field("other_geom", true).unwrap(),
+            WKB_GEOMETRY.to_storage_field("geom", true).unwrap(),
+        ]));
+        let parquet_schema = Arc::new(
+            ArrowSchemaConverter::new()
+                .convert(file_schema.as_ref())
+                .unwrap(),
+        );
+
+        let row_group_metadata = RowGroupMetaData::builder(parquet_schema.clone())
+            .set_column_metadata(vec![
+                ColumnChunkMetaData::builder(parquet_schema.column(0))
+                    .build()
+                    .unwrap(),
+                ColumnChunkMetaData::builder(parquet_schema.column(1))
+                    .set_geo_statistics(Box::new(GeospatialStatistics::new(
+                        Some(parquet::geospatial::bounding_box::BoundingBox::new(
+                            100.0, 101.0, 100.0, 101.0,
+                        )),
+                        None,
+                    )))
+                    .build()
+                    .unwrap(),
+                ColumnChunkMetaData::builder(parquet_schema.column(2))
+                    .set_geo_statistics(Box::new(GeospatialStatistics::new(
+                        Some(parquet::geospatial::bounding_box::BoundingBox::new(
+                            0.0, 1.0, 0.0, 1.0,
+                        )),
+                        None,
+                    )))
+                    .build()
+                    .unwrap(),
+            ])
+            .build()
+            .unwrap();
+        let parquet_metadata = ParquetMetaDataBuilder::new(FileMetaData::new(
+            0,
+            0,
+            None,
+            None,
+            parquet_schema.clone(),
+            None,
+        ))
+        .add_row_group(row_group_metadata)
+        .build();
+
+        let native_geo_columns = top_level_native_geo_columns(&parquet_metadata);
+        assert_eq!(
+            native_geo_columns,
+            vec![("other_geom".to_string(), 1), ("geom".to_string(), 2)]
+        );
+
+        let column_geo_stats =
+            row_group_native_geo_stats(parquet_metadata.row_group(0), &native_geo_columns);
+        assert_eq!(
+            column_geo_stats.get("geom"),
+            Some(
+                &GeoStatistics::unspecified()
+                    .with_bbox(Some(BoundingBox::xy((0.0, 1.0), (0.0, 1.0))))
+            )
+        );
+        assert_eq!(
+            column_geo_stats.get("other_geom"),
+            Some(
+                &GeoStatistics::unspecified()
+                    .with_bbox(Some(BoundingBox::xy((100.0, 101.0), (100.0, 101.0))))
+            )
+        );
+
+        // The "geom" filter matches its own bbox near the origin and does not
+        // pick up "other_geom"'s bbox at (100, 100).
+        let other_geom_stats = column_geo_stats.get("other_geom").unwrap().clone();
+        let table_stats = TableGeoStatistics::ByName(column_geo_stats);
+        let window = BoundingBox::xy((0.25, 0.75), (0.25, 0.75));
+        let geom_filter: SpatialFilter =
+            SpatialFilter::Intersects(Column::new("geom", 1), window.clone());
+        assert!(geom_filter.evaluate(&table_stats).unwrap());
+
+        let other_filter: SpatialFilter =
+            SpatialFilter::Intersects(Column::new("other_geom", 2), window);
+        assert!(!other_filter.evaluate(&table_stats).unwrap());
+
+        // A geometry column in the table that the file does not contain is
+        // treated as unspecified (evaluate to true) rather than panicking.
+        let missing_filter: SpatialFilter = SpatialFilter::Intersects(
+            Column::new("geom", 1),
+            BoundingBox::xy((50.0, 51.0), (50.0, 51.0)),
+        );
+        let stats_without_geom = TableGeoStatistics::ByName(HashMap::from([(
+            "other_geom".to_string(),
+            other_geom_stats,
+        )]));
+        assert!(missing_filter.evaluate(&stats_without_geom).unwrap());
     }
 
     #[test]
