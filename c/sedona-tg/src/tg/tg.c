@@ -841,7 +841,7 @@ static inline double fclamp0(double f, double min, double max) {
 }
 
 static bool feq(double x, double y) {
-    return !((x < y) | (x > y));
+    return (x <= y) && (x >= y);
 }
 
 static bool eq_zero(double x) {
@@ -853,6 +853,11 @@ static bool collinear(
     double x2, double y2, // point 2
     double x3, double y3  // point 3
 ) {
+    if (isnan(x1) || isnan(y1) || isnan(x2) || isnan(y2) ||
+        isnan(x3) || isnan(y3))
+    {
+        return false;
+    }
     bool x1x2 = feq(x1, x2);
     bool x1x3 = feq(x1, x3);
     bool x2x3 = feq(x2, x3);
@@ -1256,7 +1261,7 @@ static enum tg_raycast_result raycast(struct tg_segment seg,
     struct tg_point p)
 {
     struct tg_rect r = tg_segment_rect(seg);
-    if (p.y < r.min.y || p.y > r.max.y) {
+    if (isnan(p.x) || !(p.y >= r.min.y && p.y <= r.max.y)) {
         return TG_OUT;
     }
     if (p.x < r.min.x) {
@@ -1283,7 +1288,7 @@ static enum tg_raycast_result raycast(struct tg_segment seg,
             return TG_OUT;
         }
         if (p.y == b.y) {
-            if (!(p.x < r.min.x || p.x > r.max.x)) {
+            if (p.x >= r.min.x && p.x <= r.max.x) {
                 return TG_ON;
             }
         }
@@ -1381,8 +1386,8 @@ struct tg_rect tg_segment_rect(struct tg_segment seg) {
 }
 
 static bool rect_intersects_rect(struct tg_rect *a, struct tg_rect *b) {
-    return !(b->min.x > a->max.x || b->max.x < a->min.x ||
-             b->min.y > a->max.y || b->max.y < a->min.y);
+    return b->min.x <= a->max.x && b->max.x >= a->min.x &&
+           b->min.y <= a->max.y && b->max.y >= a->min.y;
 }
 
 /// Tests whether a rectangle intersects another rectangle.
@@ -1393,8 +1398,8 @@ bool tg_rect_intersects_rect(struct tg_rect a, struct tg_rect b) {
 
 /// Tests whether a rectangle full contains another rectangle.
 bool tg_rect_covers_rect(struct tg_rect a, struct tg_rect b) {
-    return !(b.min.x < a.min.x || b.max.x > a.max.x ||
-             b.min.y < a.min.y || b.max.y > a.max.y);
+    return b.min.x >= a.min.x && b.max.x <= a.max.x &&
+           b.min.y >= a.min.y && b.max.y <= a.max.y;
 }
 
 /// Returns the number of points. Always 5 for rects.
@@ -1832,8 +1837,8 @@ static struct tg_segment ring_segment_at(const struct tg_ring *ring, int index);
 /// Tests whether a rectangle fully contains a point using xy coordinates.
 /// @see RectFuncs
 bool tg_rect_covers_xy(struct tg_rect rect, double x, double y) {
-    return !(x < rect.min.x || y < rect.min.y ||
-             x > rect.max.x || y > rect.max.y);
+    return x >= rect.min.x && y >= rect.min.y &&
+           x <= rect.max.x && y <= rect.max.y;
 }
 
 /// Tests whether a rectangle fully contains a point.
@@ -1858,17 +1863,17 @@ struct tg_point tg_rect_center(struct tg_rect rect) {
 }
 
 static void rect_inflate(struct tg_rect *rect, struct tg_rect *other) {
-    rect->min.x = fmin0(rect->min.x, other->min.x);
-    rect->min.y = fmin0(rect->min.y, other->min.y);
-    rect->max.x = fmax0(rect->max.x, other->max.x);
-    rect->max.y = fmax0(rect->max.y, other->max.y);
+    rect->min.x = fmin(rect->min.x, other->min.x);
+    rect->min.y = fmin(rect->min.y, other->min.y);
+    rect->max.x = fmax(rect->max.x, other->max.x);
+    rect->max.y = fmax(rect->max.y, other->max.y);
 }
 
 static void rect_inflate_point(struct tg_rect *rect, struct tg_point *point) {
-    rect->min.x = fmin0(rect->min.x, point->x);
-    rect->min.y = fmin0(rect->min.y, point->y);
-    rect->max.x = fmax0(rect->max.x, point->x);
-    rect->max.y = fmax0(rect->max.y, point->y);
+    rect->min.x = fmin(rect->min.x, point->x);
+    rect->min.y = fmin(rect->min.y, point->y);
+    rect->max.x = fmax(rect->max.x, point->x);
+    rect->max.y = fmax(rect->max.y, point->y);
 }
 
 /// Expands a rectangle to include an additional rectangle.
@@ -2742,7 +2747,7 @@ static inline void pip_eval_seg(const struct tg_ring *ring, int i,
     // Performs fail-fast raycast boundary tests first.
     double ymin = fmin0(ring->points[i].y, ring->points[i+1].y);
     double ymax = fmax0(ring->points[i].y, ring->points[i+1].y);
-    if (point.y < ymin || point.y > ymax) {
+    if (!(point.y >= ymin && point.y <= ymax)) {
         return;
     }
     double xmin = fmin0(ring->points[i].x, ring->points[i+1].x);
@@ -2793,7 +2798,7 @@ static struct ring_result standard_pip(const struct tg_ring *ring,
         for16(i, ring->nsegs, {
             double ymin = fmin0(ring->points[i].y, ring->points[i+1].y);
             double ymax = fmax0(ring->points[i].y, ring->points[i+1].y);
-            if (!(point.y < ymin || point.y > ymax)) {
+            if (point.y >= ymin && point.y <= ymax) {
                 goto do_pip;
             }
         });
@@ -2806,7 +2811,7 @@ static struct ring_result standard_pip(const struct tg_ring *ring,
 }
 
 static bool branch_maybe_in(struct ixpoint point, struct ixrect rect) {
-    if (point.y < rect.min.y || point.y > rect.max.y) {
+    if (!(point.y >= rect.min.y && point.y <= rect.max.y)) {
         return false;
     }
     if (point.x > rect.max.x) {
@@ -3633,6 +3638,9 @@ static bool line_covers_segment_iter(struct tg_segment seg, int index,
 static bool line_covers_segment(const struct tg_line *line,
     struct tg_segment seg, int *index)
 {
+    if (!pteq(seg.a, seg.a) || !pteq(seg.b, seg.b)) {
+        return false;
+    }
     int nsegs = tg_line_num_segments(line);
     struct line_covers_segment_iter_ctx ctx = { .rest = seg,
         .next_index = *index };
