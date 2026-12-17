@@ -633,9 +633,16 @@ impl ImportedSedonaCExec {
         }
 
         let mut imported = Self::try_new(updated).ok()?;
-        // Require the returned plan's fetch to match the request exactly:
-        // accepting a smaller fetch would silently discard rows the query needs.
-        if imported.fetch_state != Some(limit) {
+        // Require the returned plan's fetch and partition count to match:
+        // accepting a smaller fetch would silently discard rows, and accepting a
+        // different partition count violates DataFusion's LimitPushdown
+        // assumptions (for example, dropping a GlobalLimitExec over a
+        // single-partition plan whose replacement fans out across multiple
+        // partitions).
+        if imported.fetch_state != Some(limit)
+            || imported.properties.output_partitioning().partition_count()
+                != self.properties.output_partitioning().partition_count()
+        {
             return None;
         }
 
@@ -2260,6 +2267,8 @@ ImportedSedonaCExec
         AcceptsOnlyLimit(u64),
         /// Applies a forced fetch value regardless of the requested limit.
         ForcesFetch(u64),
+        /// Forwards all callbacks unchanged while counting releases on drop.
+        TrackReleases,
     }
 
     struct CustomFetchForeignPlan {
@@ -3037,5 +3046,278 @@ ImportedSedonaCExec
             vec![1, 2],
             "outer LIMIT 2 on fetch-5 foreign plan must fall back to local limit 2 when rewrite returns 1"
         );
+    }
+
+    struct RepartitioningFetchForeignPlan {
+        inner: SedonaCExecutionPlan,
+        replacement: SedonaCExecutionPlan,
+        replacement_releases: Arc<AtomicUsize>,
+    }
+
+    impl RepartitioningFetchForeignPlan {
+        fn into_ffi(self) -> SedonaCExecutionPlan {
+            let boxed = Box::new(self);
+            SedonaCExecutionPlan {
+                get_schema: Some(repart_fetch_get_schema),
+                get_property_schema: Some(repart_fetch_get_property_schema),
+                get_property: Some(repart_fetch_get_property),
+                with_property: Some(repart_fetch_with_property),
+                execute: Some(repart_fetch_execute),
+                execute_async: None,
+                reserved: null_mut(),
+                release: Some(repart_fetch_release),
+                private_data: Box::into_raw(boxed) as *mut c_void,
+            }
+        }
+    }
+
+    unsafe extern "C" fn repart_fetch_get_schema(
+        self_: *const SedonaCExecutionPlan,
+        out: *mut FFI_ArrowSchema,
+        err: *mut SedonaCError,
+    ) -> c_int {
+        let state = &*((*self_).private_data as *const RepartitioningFetchForeignPlan);
+        (state.inner.get_schema.unwrap())(&state.inner, out, err)
+    }
+
+    unsafe extern "C" fn repart_fetch_get_property_schema(
+        self_: *const SedonaCExecutionPlan,
+        property: *const c_char,
+        out: *mut FFI_ArrowSchema,
+        err: *mut SedonaCError,
+    ) -> c_int {
+        let state = &*((*self_).private_data as *const RepartitioningFetchForeignPlan);
+        (state.inner.get_property_schema.unwrap())(&state.inner, property, out, err)
+    }
+
+    unsafe extern "C" fn repart_fetch_get_property(
+        self_: *const SedonaCExecutionPlan,
+        property: *const c_char,
+        args: *mut SedonaCExecutionPlanArgs,
+        out: *mut arrow_array::ffi::FFI_ArrowArray,
+        err: *mut SedonaCError,
+    ) -> c_int {
+        let state = &*((*self_).private_data as *const RepartitioningFetchForeignPlan);
+        (state.inner.get_property.unwrap())(&state.inner, property, args, out, err)
+    }
+
+    unsafe extern "C" fn repart_fetch_with_property(
+        self_: *const SedonaCExecutionPlan,
+        property: *const c_char,
+        args: *mut SedonaCExecutionPlanArgs,
+        out: *mut SedonaCExecutionPlan,
+        err: *mut SedonaCError,
+    ) -> c_int {
+        let state = &*((*self_).private_data as *const RepartitioningFetchForeignPlan);
+        if cstr_from_ptr_or_empty(property).as_ref() == "fetch" {
+            let mut updated = SedonaCExecutionPlan::default();
+            let code = (state.replacement.with_property.unwrap())(
+                &state.replacement,
+                property,
+                args,
+                &mut updated,
+                err,
+            );
+            if code == ERRNO_OK && updated.release.is_some() {
+                let wrapped = CustomFetchForeignPlan {
+                    inner: updated,
+                    mode: ForeignFetchMode::TrackReleases,
+                    releases: state.replacement_releases.clone(),
+                }
+                .into_ffi();
+                std::ptr::write(out, wrapped);
+            }
+            return code;
+        }
+        (state.inner.with_property.unwrap())(&state.inner, property, args, out, err)
+    }
+
+    unsafe extern "C" fn repart_fetch_execute(
+        self_: *const SedonaCExecutionPlan,
+        args: *mut SedonaCExecutionPlanArgs,
+        out: *mut FFI_ArrowArrayStream,
+        err: *mut SedonaCError,
+    ) -> c_int {
+        let state = &*((*self_).private_data as *const RepartitioningFetchForeignPlan);
+        (state.inner.execute.unwrap())(&state.inner, args, out, err)
+    }
+
+    unsafe extern "C" fn repart_fetch_release(self_: *mut SedonaCExecutionPlan) {
+        if !(*self_).private_data.is_null() {
+            let _ = Box::from_raw((*self_).private_data as *mut RepartitioningFetchForeignPlan);
+            (*self_).private_data = null_mut();
+        }
+        (*self_).release = None;
+    }
+
+    #[test]
+    fn test_fetch_rewrite_changing_partition_count_is_rejected() {
+        let runtime = test_runtime();
+        let task_ctx = Arc::new(TaskContext::default());
+        let config = ConfigOptions::new();
+
+        // 1. Unbounded 1-partition scan whose fetch rewrite splits the 4 rows across
+        // 2 partitions (each capped at 2). Accepting it would let LimitPushdown drop
+        // GlobalLimitExec(2) and return [1, 2, 3, 4] instead of [1, 2].
+        {
+            let releases = Arc::new(AtomicUsize::new(0));
+            let one_part = make_memory_exec(vec![vec![1, 2, 3, 4]], None);
+            let two_part = make_memory_exec(vec![vec![1, 2], vec![3, 4]], None);
+            let foreign = RepartitioningFetchForeignPlan {
+                inner: ExportedExecutionPlan::new(one_part, task_ctx.clone(), runtime.clone())
+                    .into(),
+                replacement: ExportedExecutionPlan::new(
+                    two_part,
+                    task_ctx.clone(),
+                    runtime.clone(),
+                )
+                .into(),
+                replacement_releases: releases.clone(),
+            }
+            .into_ffi();
+
+            let imported = ImportedSedonaCExec::try_new(foreign).unwrap();
+            assert_eq!(
+                imported
+                    .properties()
+                    .output_partitioning()
+                    .partition_count(),
+                1
+            );
+            assert!(
+                imported.with_fetch(Some(2)).is_none(),
+                "rewrite changing partition count from 1 to 2 must be rejected"
+            );
+            assert_eq!(
+                releases.load(Ordering::SeqCst),
+                1,
+                "rejected foreign plan handle must be released immediately"
+            );
+
+            let outer_limited: Arc<dyn ExecutionPlan> =
+                Arc::new(GlobalLimitExec::new(Arc::new(imported), 0, Some(2)));
+            let optimized = LimitPushdown::new()
+                .optimize(outer_limited, &config)
+                .unwrap();
+            assert_eq!(
+                optimized
+                    .properties()
+                    .output_partitioning()
+                    .partition_count(),
+                1
+            );
+            assert_eq!(
+                releases.load(Ordering::SeqCst),
+                2,
+                "LimitPushdown must also release its rejected foreign plan handle immediately"
+            );
+            assert_eq!(
+                collect_sorted_ids(optimized, task_ctx.clone(), &runtime),
+                vec![1, 2],
+                "outer LIMIT 2 must return [1, 2] when foreign fetch rewrite changes partition count"
+            );
+        }
+
+        // 2. Pre-fetched 1-partition scan (fetch=4) whose fetch rewrite splits into
+        // 2 partitions (each capped at 2): rejecting the rewrite must fall back to
+        // LocalLimitExec(2) over the original 1-partition plan.
+        {
+            let releases = Arc::new(AtomicUsize::new(0));
+            let one_part = make_memory_exec(vec![vec![1, 2, 3, 4]], Some(4));
+            let two_part = make_memory_exec(vec![vec![1, 2], vec![3, 4]], None);
+            let foreign = RepartitioningFetchForeignPlan {
+                inner: ExportedExecutionPlan::new(one_part, task_ctx.clone(), runtime.clone())
+                    .into(),
+                replacement: ExportedExecutionPlan::new(
+                    two_part,
+                    task_ctx.clone(),
+                    runtime.clone(),
+                )
+                .into(),
+                replacement_releases: releases.clone(),
+            }
+            .into_ffi();
+
+            let imported = ImportedSedonaCExec::try_new(foreign).unwrap();
+            assert_eq!(imported.fetch(), Some(4));
+            let tightened = imported
+                .with_fetch(Some(2))
+                .expect("tightening pre-fetched plan must fall back to LocalLimitExec");
+            assert!(tightened.is::<LocalLimitExec>());
+            assert_eq!(
+                tightened
+                    .properties()
+                    .output_partitioning()
+                    .partition_count(),
+                1
+            );
+            assert_eq!(tightened.fetch(), Some(2));
+            assert_eq!(
+                releases.load(Ordering::SeqCst),
+                1,
+                "rejected foreign plan handle must be released immediately"
+            );
+
+            let outer_limited: Arc<dyn ExecutionPlan> =
+                Arc::new(GlobalLimitExec::new(Arc::new(imported), 0, Some(2)));
+            let optimized = LimitPushdown::new()
+                .optimize(outer_limited, &config)
+                .unwrap();
+            assert_eq!(
+                optimized
+                    .properties()
+                    .output_partitioning()
+                    .partition_count(),
+                1
+            );
+            assert_eq!(
+                releases.load(Ordering::SeqCst),
+                2,
+                "LimitPushdown must also release its rejected foreign plan handle immediately"
+            );
+            assert_eq!(
+                collect_sorted_ids(optimized, task_ctx.clone(), &runtime),
+                vec![1, 2],
+                "outer LIMIT 2 on fetch-4 plan must fall back to local limit 2 when rewrite changes partition count"
+            );
+        }
+
+        // 3. Multi-partition scan whose fetch rewrite shrinks partition count (2 -> 1)
+        // must also be rejected and release its handle immediately.
+        {
+            let releases = Arc::new(AtomicUsize::new(0));
+            let two_part = make_memory_exec(vec![vec![1, 2, 3], vec![11, 12, 13]], None);
+            let one_part = make_memory_exec(vec![vec![1, 2, 3]], None);
+            let foreign = RepartitioningFetchForeignPlan {
+                inner: ExportedExecutionPlan::new(two_part, task_ctx.clone(), runtime.clone())
+                    .into(),
+                replacement: ExportedExecutionPlan::new(
+                    one_part,
+                    task_ctx.clone(),
+                    runtime.clone(),
+                )
+                .into(),
+                replacement_releases: releases.clone(),
+            }
+            .into_ffi();
+
+            let imported = ImportedSedonaCExec::try_new(foreign).unwrap();
+            assert_eq!(
+                imported
+                    .properties()
+                    .output_partitioning()
+                    .partition_count(),
+                2
+            );
+            assert!(
+                imported.with_fetch(Some(2)).is_none(),
+                "rewrite changing partition count from 2 to 1 must be rejected"
+            );
+            assert_eq!(
+                releases.load(Ordering::SeqCst),
+                1,
+                "rejected foreign plan handle must be released immediately"
+            );
+        }
     }
 }
