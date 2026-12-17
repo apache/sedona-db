@@ -272,6 +272,7 @@ mod tests {
                 &[Some("LINESTRING (0 0, 1 1)"), None, None],
                 &WKB_VIEW_GEOMETRY,
             ),
+            &WKB_VIEW_GEOMETRY,
         );
     }
 
@@ -301,6 +302,7 @@ mod tests {
         assert_array_equal(
             &result,
             &create_array(&[None::<&str>, None, None], &WKB_VIEW_GEOMETRY),
+            &WKB_VIEW_GEOMETRY,
         );
     }
 
@@ -352,6 +354,7 @@ mod tests {
                 &[Some("POINT (1 2)"), None, Some("POINT (1 2)")],
                 &WKB_VIEW_GEOMETRY,
             ),
+            &WKB_VIEW_GEOMETRY,
         );
     }
 
@@ -385,6 +388,7 @@ mod tests {
                 &[Some("POINT (1 2)"), None, Some("POINT (1 2)")],
                 &WKB_VIEW_GEOMETRY,
             ),
+            &WKB_VIEW_GEOMETRY,
         );
     }
 
@@ -452,6 +456,7 @@ mod tests {
             assert_array_equal(
                 &tester.invoke_array(input_array).unwrap(),
                 &(Arc::new(expected_array) as ArrayRef),
+                &WKB_VIEW_GEOMETRY,
             );
         }
     }

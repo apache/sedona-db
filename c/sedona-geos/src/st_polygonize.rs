@@ -140,6 +140,7 @@ mod tests {
         assert_array_equal(
             &tester.invoke_arrays(vec![input_geometries]).unwrap(),
             &expected_geometries,
+            &WKB_GEOMETRY,
         );
     }
 

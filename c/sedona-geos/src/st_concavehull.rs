@@ -224,6 +224,7 @@ mod tests {
                 ])
                 .unwrap(),
             &expected_array,
+            &WKB_GEOMETRY,
         );
 
         let input_wkt_array = vec![
@@ -264,6 +265,7 @@ mod tests {
                 ])
                 .unwrap(),
             &expected_array,
+            &WKB_GEOMETRY,
         );
 
         let input_wkt_array = vec![
@@ -298,6 +300,7 @@ mod tests {
                 ])
                 .unwrap(),
             &expected_array,
+            &WKB_GEOMETRY,
         );
     }
 

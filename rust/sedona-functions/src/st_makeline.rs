@@ -300,7 +300,7 @@ mod tests {
         );
 
         let result = tester.invoke_array_array(array0, array1).unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
     #[rstest]

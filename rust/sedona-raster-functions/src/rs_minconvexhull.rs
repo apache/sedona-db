@@ -438,7 +438,7 @@ mod tests {
             [Some("OGC:CRS84"), Some("OGC:CRS84"), None, None],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     #[test]
@@ -476,6 +476,6 @@ mod tests {
             [Some("OGC:CRS84"), None],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 }

@@ -276,7 +276,11 @@ mod tests {
                 None       // NULL
             ]
         );
-        assert_array_equal(&tester.invoke_arrays(vec![arg1, arg2]).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_arrays(vec![arg1, arg2]).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 
     #[rstest]

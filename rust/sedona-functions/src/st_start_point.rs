@@ -259,7 +259,7 @@ mod tests {
         );
 
         let result_start_point = tester_start_point.invoke_array(input.clone()).unwrap();
-        assert_array_equal(&result_start_point, &expected_start_point);
+        assert_array_equal(&result_start_point, &expected_start_point, &sedona_type);
 
         let expected_end_point = create_array(
             &[
@@ -286,7 +286,7 @@ mod tests {
         );
 
         let result_end_point = tester_end_point.invoke_array(input).unwrap();
-        assert_array_equal(&result_end_point, &expected_end_point);
+        assert_array_equal(&result_end_point, &expected_end_point, &sedona_type);
     }
 
     #[rstest]

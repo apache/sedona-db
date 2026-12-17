@@ -135,7 +135,11 @@ mod tests {
             &WKB_GEOMETRY,
         );
         let expected = create_array(&[Some("LINESTRING (0 0, 0 2)"), None, None], &WKB_GEOMETRY);
-        assert_array_equal(&tester.invoke_array_array(lhs, rhs).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(lhs, rhs).unwrap(),
+            &expected,
+            &WKB_GEOMETRY,
+        );
     }
 
     #[test]

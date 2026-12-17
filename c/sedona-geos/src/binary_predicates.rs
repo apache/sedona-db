@@ -148,7 +148,11 @@ mod tests {
         );
 
         let expected: ArrayRef = arrow_array!(Boolean, [Some(true), Some(false), None]);
-        assert_array_equal(&tester.invoke_array_array(arg1, arg2).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(arg1, arg2).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 
     #[rstest]
@@ -185,7 +189,11 @@ mod tests {
         );
 
         let expected: ArrayRef = arrow_array!(Boolean, [Some(true), Some(false), None]);
-        assert_array_equal(&tester.invoke_array_array(arg1, arg2).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(arg1, arg2).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 
     #[rstest]
@@ -222,7 +230,11 @@ mod tests {
         );
 
         let expected: ArrayRef = arrow_array!(Boolean, [Some(true), Some(false), None]);
-        assert_array_equal(&tester.invoke_array_array(arg1, arg2).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(arg1, arg2).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 
     #[rstest]
@@ -259,7 +271,11 @@ mod tests {
         );
 
         let expected: ArrayRef = arrow_array!(Boolean, [Some(true), Some(false), None]);
-        assert_array_equal(&tester.invoke_array_array(arg1, arg2).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(arg1, arg2).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 
     #[rstest]
@@ -296,7 +312,11 @@ mod tests {
         );
 
         let expected: ArrayRef = arrow_array!(Boolean, [Some(true), Some(false), None]);
-        assert_array_equal(&tester.invoke_array_array(arg1, arg2).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(arg1, arg2).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 
     #[rstest]
@@ -333,7 +353,11 @@ mod tests {
         );
 
         let expected: ArrayRef = arrow_array!(Boolean, [Some(true), Some(false), None]);
-        assert_array_equal(&tester.invoke_array_array(arg1, arg2).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(arg1, arg2).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 
     #[rstest]
@@ -370,7 +394,11 @@ mod tests {
         );
 
         let expected: ArrayRef = arrow_array!(Boolean, [Some(true), Some(false), None]);
-        assert_array_equal(&tester.invoke_array_array(arg1, arg2).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(arg1, arg2).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 
     #[rstest]
@@ -406,7 +434,11 @@ mod tests {
             &WKB_GEOMETRY,
         );
         let expected: ArrayRef = arrow_array!(Boolean, [Some(true), Some(false), None]);
-        assert_array_equal(&tester.invoke_array_array(arg1, arg2).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(arg1, arg2).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 
     #[rstest]
@@ -445,6 +477,10 @@ mod tests {
             &WKB_GEOMETRY,
         );
         let expected: ArrayRef = arrow_array!(Boolean, [Some(true), Some(false), None]);
-        assert_array_equal(&tester.invoke_array_array(arg1, arg2).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(arg1, arg2).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 }

@@ -222,7 +222,11 @@ mod tests {
             &WKB_GEOMETRY,
         );
         let expected = create_array(&[Some("POINT (5 0)"), None, None, None], &WKB_GEOMETRY);
-        assert_array_equal(&tester.invoke_array_array(geom1, geom2).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(geom1, geom2).unwrap(),
+            &expected,
+            &WKB_GEOMETRY,
+        );
     }
 
     #[test]
@@ -272,7 +276,11 @@ mod tests {
             &[Some("LINESTRING (5 0, 2.5 2.5)"), None, None, None],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&tester.invoke_array_array(geom1, geom2).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(geom1, geom2).unwrap(),
+            &expected,
+            &WKB_GEOMETRY,
+        );
     }
 
     #[test]

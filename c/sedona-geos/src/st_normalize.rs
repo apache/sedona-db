@@ -145,7 +145,7 @@ mod tests {
             ],
             &sedona_type,
         );
-        sedona_testing::compare::assert_array_equal(&batch_result, &expected);
+        sedona_testing::compare::assert_array_equal(&batch_result, &expected, &sedona_type);
     }
 
     #[rstest]
@@ -190,7 +190,7 @@ mod tests {
             .unwrap();
         let expected =
             sedona_testing::create::create_array(&[Some(wkt.as_str()), None], &WKB_GEOMETRY);
-        sedona_testing::compare::assert_array_equal(&result, &expected);
+        sedona_testing::compare::assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
     #[test]

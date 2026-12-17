@@ -482,7 +482,7 @@ mod tests {
         );
 
         let result = tester.invoke_arrays(vec![points]).unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &sedona_type);
     }
 
     #[rstest]
@@ -517,7 +517,7 @@ mod tests {
         );
 
         let result = tester.invoke_arrays(vec![points]).unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &sedona_type);
     }
 
     #[rstest]
@@ -567,7 +567,7 @@ mod tests {
         );
 
         let result = tester.invoke_arrays(vec![points, z]).unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &sedona_type);
     }
 
     #[rstest]
@@ -602,7 +602,7 @@ mod tests {
         );
 
         let result = tester.invoke_arrays(vec![points]).unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &sedona_type);
     }
 
     #[rstest]
@@ -652,7 +652,7 @@ mod tests {
         );
 
         let result = tester.invoke_arrays(vec![points, m]).unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &sedona_type);
     }
 
     #[rstest]
@@ -689,7 +689,7 @@ mod tests {
         );
 
         let result = tester.invoke_arrays(vec![points]).unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &sedona_type);
     }
 
     #[rstest]
@@ -755,6 +755,6 @@ mod tests {
         );
 
         let result = tester.invoke_arrays(vec![points, z, m]).unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &sedona_type);
     }
 }

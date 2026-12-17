@@ -257,7 +257,11 @@ mod tests {
             &WKB_GEOMETRY,
         );
         let expected: ArrayRef = arrow_array!(Float64, [Some(5.0), None, None]);
-        assert_array_equal(&tester.invoke_array_array(lhs, rhs).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(lhs, rhs).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 
     #[rstest]

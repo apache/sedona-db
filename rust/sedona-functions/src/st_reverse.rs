@@ -462,7 +462,11 @@ mod tests {
             &sedona_type,
         );
 
-        assert_array_equal(&tester.invoke_wkb_array(input_wkt).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_wkb_array(input_wkt).unwrap(),
+            &expected,
+            &sedona_type,
+        );
     }
 
     #[test]
@@ -485,7 +489,7 @@ mod tests {
 
         // Result should be LINESTRING (3 4, 1 2) in little-endian WKB
         let expected = create_array(&[Some("LINESTRING (3 4, 1 2)")], &WKB_GEOMETRY);
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
     #[rstest]

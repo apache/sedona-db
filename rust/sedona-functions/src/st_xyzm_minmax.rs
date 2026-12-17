@@ -392,35 +392,43 @@ mod tests {
         assert_array_equal(
             &xmin_tester.invoke_wkb_array(input_wkt.clone()).unwrap(),
             &expected,
+            &xmin_tester.return_type().unwrap(),
         );
         assert_array_equal(
             &ymin_tester.invoke_wkb_array(input_wkt.clone()).unwrap(),
             &expected,
+            &ymin_tester.return_type().unwrap(),
         );
         assert_array_equal(
             &xmax_tester.invoke_wkb_array(input_wkt.clone()).unwrap(),
             &expected,
+            &xmax_tester.return_type().unwrap(),
         );
         assert_array_equal(
             &ymax_tester.invoke_wkb_array(input_wkt.clone()).unwrap(),
             &expected,
+            &ymax_tester.return_type().unwrap(),
         );
 
         assert_array_equal(
             &zmin_tester.invoke_wkb_array(input_wkt.clone()).unwrap(),
             &expected,
+            &zmin_tester.return_type().unwrap(),
         );
         assert_array_equal(
             &zmax_tester.invoke_wkb_array(input_wkt.clone()).unwrap(),
             &expected,
+            &zmax_tester.return_type().unwrap(),
         );
         assert_array_equal(
             &mmin_tester.invoke_wkb_array(input_wkt.clone()).unwrap(),
             &expected,
+            &mmin_tester.return_type().unwrap(),
         );
         assert_array_equal(
             &mmax_tester.invoke_wkb_array(input_wkt.clone()).unwrap(),
             &expected,
+            &mmax_tester.return_type().unwrap(),
         );
     }
 }

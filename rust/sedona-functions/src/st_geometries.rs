@@ -357,6 +357,7 @@ mod tests {
         assert_array_equal(
             &list_array.value(row),
             &create_array(&expected, sedona_type),
+            sedona_type,
         );
     }
 }

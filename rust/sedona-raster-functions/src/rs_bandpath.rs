@@ -236,7 +236,7 @@ mod tests {
                 Some("s3://bucket/raster_2.tif")
             ]
         );
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     #[test]
@@ -294,7 +294,7 @@ mod tests {
         // raster 2: band 1 is InDb → null.
         let expected: ArrayRef =
             create_array!(Utf8, [Some("s3://bucket/raster_0.tif"), None, None]);
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     #[test]
@@ -320,7 +320,7 @@ mod tests {
                 Some("s3://bucket/raster_2.tif")
             ]
         );
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     #[test]

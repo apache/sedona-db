@@ -220,6 +220,7 @@ mod tests {
                 .invoke_array_array(lhs_array.clone(), rhs_array.clone())
                 .unwrap(),
             &create_array(&[Some("POINT (1 5)"), None, None, None], &WKB_GEOMETRY),
+            &WKB_GEOMETRY,
         );
 
         // Check array/scalar combinations
@@ -231,6 +232,7 @@ mod tests {
                 &[Some("POINT (1 2)"), Some("POINT (2 2)"), None, None],
                 &WKB_GEOMETRY,
             ),
+            &WKB_GEOMETRY,
         );
 
         assert_array_equal(
@@ -241,6 +243,7 @@ mod tests {
                 &[Some("POINT (1 5)"), None, Some("POINT (1 7)"), None],
                 &WKB_GEOMETRY,
             ),
+            &WKB_GEOMETRY,
         );
     }
 

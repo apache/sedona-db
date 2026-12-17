@@ -168,6 +168,7 @@ mod tests {
         assert_array_equal(
             &tester.invoke_array_array(lines, points).unwrap(),
             &expected,
+            &tester.return_type().unwrap(),
         );
     }
 

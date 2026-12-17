@@ -242,7 +242,7 @@ mod tests {
                 "0.2000000000\n0.0800000000\n0.0600000000\n-0.4000000000\n3.0000000000\n4.0000000000",
             ),
         ]));
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
 
         // Test with explicit "GDAL" or "gdal" (two-arg)
         for format in ["GDAL", "gdal"] {
@@ -251,7 +251,7 @@ mod tests {
             let result = tester
                 .invoke_array_scalar(Arc::new(rasters.clone()), format)
                 .unwrap();
-            assert_array_equal(&result, &expected);
+            assert_array_equal(&result, &expected, &tester.return_type().unwrap());
         }
     }
 
@@ -278,7 +278,7 @@ mod tests {
             let result = tester
                 .invoke_array_scalar(Arc::new(rasters), format)
                 .unwrap();
-            assert_array_equal(&result, &expected);
+            assert_array_equal(&result, &expected, &tester.return_type().unwrap());
         }
     }
 
@@ -323,7 +323,7 @@ mod tests {
                 "0.3000000000\n0.1200000000\n0.0900000000\n-0.6000000000\n4.1950000000\n4.7600000000",
             ),
         ]));
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     #[test]

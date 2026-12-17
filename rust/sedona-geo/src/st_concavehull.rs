@@ -318,6 +318,7 @@ mod tests {
                 ])
                 .unwrap(),
             &expected_array,
+            &WKB_GEOMETRY,
         );
     }
 

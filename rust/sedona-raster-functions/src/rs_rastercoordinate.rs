@@ -340,7 +340,7 @@ mod tests {
         let result = tester
             .invoke_array_scalar_scalar(Arc::new(rasters), 2.0_f64, 3.0_f64)
             .unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
 
         // Test that we correctly handle non-invertible geotransforms
         let noninvertible_rasters = build_noninvertible_raster();
@@ -373,7 +373,7 @@ mod tests {
         let result = tester
             .invoke_array_array(Arc::new(rasters), points)
             .unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     #[rstest]
@@ -390,7 +390,7 @@ mod tests {
         let result = tester
             .invoke_array_array(Arc::new(rasters), points)
             .unwrap();
-        assert_array_equal(&result, expected);
+        assert_array_equal(&result, expected, &WKB_GEOMETRY);
     }
 
     #[rstest]
@@ -411,7 +411,7 @@ mod tests {
         let result = tester
             .invoke_array_scalar_scalar(Arc::new(rasters), 2.0_f64, 3.0_f64)
             .unwrap();
-        assert_array_equal(&result, expected);
+        assert_array_equal(&result, expected, &WKB_GEOMETRY);
 
         // Test that we correctly handle non-invertible geotransforms
         let noninvertible_rasters = build_noninvertible_raster();
@@ -460,7 +460,7 @@ mod tests {
         let result = tester
             .invoke_arrays(vec![Arc::new(rasters), world_x, world_y])
             .unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     #[rstest]
@@ -504,7 +504,7 @@ mod tests {
 
         let expected: Arc<dyn arrow_array::Array> =
             Arc::new(arrow_array::Int64Array::from(expected_coords));
-        assert_array_equal(&array, &expected);
+        assert_array_equal(&array, &expected, &tester.return_type().unwrap());
     }
 
     #[test]
@@ -546,6 +546,6 @@ mod tests {
             ],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&array, &expected);
+        assert_array_equal(&array, &expected, &WKB_GEOMETRY);
     }
 }
