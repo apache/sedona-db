@@ -30,9 +30,9 @@ impl GeometryFactory for TgGeomFactory {
     type Geom<'a> = tg::Geom;
 
     fn try_from_wkb<'a>(&self, wkb_bytes: &'a [u8]) -> Result<Self::Geom<'a>> {
-        // tg builds an index when it thinks it will accelerate an operation and the
-        // choice here doesn't affect the timings of current benchmarks.
-        Ok(tg::Geom::parse_wkb(wkb_bytes, tg::IndexType::Unindexed)?)
+        // Let tg index larger lines and rings so predicates can look up segments
+        // without repeatedly scanning the geometry. tg skips small inputs.
+        Ok(tg::Geom::parse_wkb(wkb_bytes, tg::IndexType::Natural)?)
     }
 }
 

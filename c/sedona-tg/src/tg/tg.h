@@ -132,6 +132,9 @@ int tg_geom_fullrect(const struct tg_geom *geom, double min[4], double max[4]);
 /// geometries.
 bool tg_geom_containment_predicates_supported(const struct tg_geom *a,
     const struct tg_geom *b);
+/// Tests whether touches can be evaluated component by component.
+bool tg_geom_touches_supported(const struct tg_geom *a,
+    const struct tg_geom *b);
 bool tg_geom_equals(const struct tg_geom *a, const struct tg_geom *b);
 bool tg_geom_intersects(const struct tg_geom *a, const struct tg_geom *b);
 bool tg_geom_disjoint(const struct tg_geom *a, const struct tg_geom *b);

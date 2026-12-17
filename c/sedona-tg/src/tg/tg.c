@@ -138,6 +138,8 @@ TG_EXTERN int tg_geom_fullrect(const struct tg_geom *geom, double min[4],
     double max[4]);
 TG_EXTERN bool tg_geom_containment_predicates_supported(const struct tg_geom *a,
     const struct tg_geom *b);
+TG_EXTERN bool tg_geom_touches_supported(const struct tg_geom *a,
+    const struct tg_geom *b);
 TG_EXTERN bool tg_geom_equals(const struct tg_geom *a, const struct tg_geom *b);
 TG_EXTERN bool tg_geom_intersects(const struct tg_geom *a,
     const struct tg_geom *b);
@@ -5696,99 +5698,76 @@ const struct tg_geom *tg_geom_geometry_at(const struct tg_geom *geom,
     return NULL;
 }
 
-static bool geom_foreach(const struct tg_geom *geom,
+static bool geom_foreach(const struct tg_geom *geom, bool flatten_multi,
     bool(*iter)(const struct tg_geom *geom, void *udata),
     void *udata)
 {
     if (!geom) {
         return true;
     }
-    if (geom->head.base == BASE_GEOM) {
-        switch (geom->head.type) {
-        case TG_MULTIPOINT:
-        case TG_MULTILINESTRING:
-        case TG_MULTIPOLYGON:
-        case TG_GEOMETRYCOLLECTION:
-            if (geom->multi) {
-                for (int i = 0; i < geom->multi->ngeoms; i++) {
-                    if (!iter(geom->multi->geoms[i], udata)) return false;
+    if (geom->head.type == TG_GEOMETRYCOLLECTION ||
+        (flatten_multi && geom->head.type >= TG_MULTIPOINT))
+    {
+        if (geom->multi) {
+            for (int i = 0; i < geom->multi->ngeoms; i++) {
+                const struct tg_geom *child = geom->multi->geoms[i];
+                if (!geom_foreach(child, flatten_multi, iter, udata)) {
+                    return false;
                 }
             }
-            return true;
-        default:
-            break;
         }
+        return true;
     }
     return iter(geom, udata);
 }
 
-/// tg_geom_foreach flattens a Multi* or GeometryCollection, iterating over
-/// every child (or child of child in case of nested geometry collection).
-/// If the provided geometry is not a Multi* or GeometryCollection then only
-/// that geometry is returned by the iter.
-/// Empty geometries are not returned.
+/// Visits the components of Multi* and GeometryCollection geometries
+/// recursively. Other geometry types are passed directly to the iterator.
 void tg_geom_foreach(const struct tg_geom *geom,
     bool(*iter)(const struct tg_geom *geom, void *udata),
     void *udata)
 {
-    geom_foreach(geom, iter, udata);
+    geom_foreach(geom, true, iter, udata);
 }
 
-struct predicates_supported_pair_ctx {
+struct predicates_supported_ctx {
+    const struct tg_geom *collection;
     const struct tg_geom *target;
     const struct tg_geom *first;
-    bool intersects;
+    bool flatten_multi;
 };
 
 static bool predicates_supported_pair_iter(const struct tg_geom *second,
     void *udata)
 {
-    struct predicates_supported_pair_ctx *ctx = udata;
-    if (second != ctx->first &&
-        tg_geom_intersects(ctx->first, second) &&
-        tg_geom_intersects(second, ctx->target))
-    {
-        ctx->intersects = true;
-        return false;
-    }
-    return true;
+    struct predicates_supported_ctx *ctx = udata;
+    return second == ctx->first ||
+        !tg_geom_intersects(ctx->first, second) ||
+        !tg_geom_intersects(second, ctx->target);
 }
-
-struct predicates_supported_collection_ctx {
-    const struct tg_geom *collection;
-    const struct tg_geom *target;
-    bool supported;
-};
 
 static bool predicates_supported_collection_iter(const struct tg_geom *first,
     void *udata)
 {
-    struct predicates_supported_collection_ctx *ctx = udata;
+    struct predicates_supported_ctx *ctx = udata;
     if (!tg_geom_intersects(first, ctx->target)) {
         return true;
     }
-    struct predicates_supported_pair_ctx pair = {
-        .target = ctx->target,
-        .first = first,
-    };
-    tg_geom_foreach(ctx->collection, predicates_supported_pair_iter, &pair);
-    if (pair.intersects) {
-        ctx->supported = false;
-        return false;
-    }
-    return true;
+    ctx->first = first;
+    return geom_foreach(ctx->collection, ctx->flatten_multi,
+        predicates_supported_pair_iter, ctx);
 }
 
 static bool geom_predicates_supported_one(const struct tg_geom *collection,
-    const struct tg_geom *target)
+    const struct tg_geom *target, bool flatten_multi)
 {
-    struct predicates_supported_collection_ctx ctx = {
+    struct predicates_supported_ctx ctx = {
         .collection = collection,
         .target = target,
-        .supported = true,
+        .flatten_multi = flatten_multi,
     };
-    tg_geom_foreach(collection, predicates_supported_collection_iter, &ctx);
-    return ctx.supported;
+    return geom_foreach(collection, flatten_multi,
+        predicates_supported_collection_iter, &ctx);
 }
 
 /// Tests whether contains and covered-by predicates are supported for the two
@@ -5803,14 +5782,27 @@ bool tg_geom_containment_predicates_supported(const struct tg_geom *a,
     bool a_is_collection = a->head.type >= TG_MULTIPOINT;
     bool b_is_collection = b->head.type >= TG_MULTIPOINT;
     if (a_is_collection && tg_geom_de9im_dims(b) > 0 &&
-        !geom_predicates_supported_one(a, b)) {
+        !geom_predicates_supported_one(a, b, true)) {
         return false;
     }
     if (b_is_collection && tg_geom_de9im_dims(a) > 0 &&
-        !geom_predicates_supported_one(b, a)) {
+        !geom_predicates_supported_one(b, a, true)) {
         return false;
     }
     return true;
+}
+
+/// A shared boundary can become interior even when the target is a point.
+bool tg_geom_touches_supported(const struct tg_geom *a,
+    const struct tg_geom *b)
+{
+    if (!a || !b || tg_geom_error(a) || tg_geom_error(b)) {
+        return false;
+    }
+    return (a->head.type != TG_GEOMETRYCOLLECTION ||
+            geom_predicates_supported_one(a, b, false)) &&
+        (b->head.type != TG_GEOMETRYCOLLECTION ||
+            geom_predicates_supported_one(b, a, false));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -6525,7 +6517,9 @@ static bool geom_contains_iter(const struct tg_geom *geom, void *udata) {
             .max_cover_dim = -1,
             .max_contains_dim = -1,
         };
-        tg_geom_foreach(ctx->geom, geom_contains_iter0, &ctx0);
+        // A MultiLineString inside a GeometryCollection has its own boundary.
+        bool flatten_multi = ctx->geom->head.type != TG_GEOMETRYCOLLECTION;
+        geom_foreach(ctx->geom, flatten_multi, geom_contains_iter0, &ctx0);
         if (ctx0.max_contains_dim >= 0 &&
             ctx0.max_contains_dim == ctx0.max_cover_dim)
         {
@@ -7157,7 +7151,7 @@ static bool geometrycollection_touches_iter(const struct tg_geom *geom,
             .ctx = ctx,
             .child = geom,
         };
-        tg_geom_foreach(ctx->other, geometrycollection_touches_other_iter,
+        geom_foreach(ctx->other, false, geometrycollection_touches_other_iter,
             &child_ctx);
         return !ctx->interior_intersects;
     }
@@ -7172,7 +7166,7 @@ static bool geometrycollection_touches_geom(const struct tg_geom *geom,
         .collection_dim = tg_geom_de9im_dims(geom),
         .other_dim = tg_geom_de9im_dims(other),
     };
-    tg_geom_foreach(geom, geometrycollection_touches_iter, &ctx);
+    geom_foreach(geom, false, geometrycollection_touches_iter, &ctx);
     return ctx.touches && !ctx.interior_intersects;
 }
 
