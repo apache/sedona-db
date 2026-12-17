@@ -815,6 +815,66 @@ def test_prune_geography_parquet():
         )
 
 
+def test_prune_native_geometry_file_column_order(con, tmp_path):
+    # Regression test for https://github.com/apache/sedona-db/issues/1687:
+    # b.parquet stores geom and other_geom in the opposite order of the table
+    con.sql(
+        """
+        SELECT
+            1 AS id,
+            ST_SetSRID(ST_Point(0, 0), 4326) AS geom,
+            ST_SetSRID(ST_Point(100, 100), 4326) AS other_geom
+        """
+    ).to_parquet(tmp_path / "a.parquet", geoparquet_version="2.0")
+    con.sql(
+        """
+        SELECT
+            2 AS id,
+            ST_SetSRID(ST_Point(100, 100), 4326) AS other_geom,
+            ST_SetSRID(ST_Point(0, 0), 4326) AS geom
+        """
+    ).to_parquet(tmp_path / "b.parquet", geoparquet_version="2.0")
+
+    con.read_parquet(tmp_path).to_view("t", overwrite=True)
+    assert con.sql("SELECT * FROM t").columns == ["id", "geom", "other_geom"]
+    result = con.sql(
+        """
+        SELECT id FROM t
+        WHERE ST_Intersects(
+            geom,
+            ST_SetSRID(ST_GeomFromWKT('POLYGON ((-1 -1, 1 -1, 1 1, -1 1, -1 -1))'), 4326)
+        )
+        ORDER BY id
+        """
+    ).to_arrow_table()
+    assert result["id"].to_pylist() == [1, 2]
+
+
+def test_prune_native_geometry_file_missing_column(con, tmp_path):
+    # Regression test for https://github.com/apache/sedona-db/issues/1687:
+    # b.parquet lacks the `added` column that precedes geom in the table
+    con.sql(
+        "SELECT 1 AS id, 'x' AS added, ST_SetSRID(ST_Point(0, 0), 4326) AS geom"
+    ).to_parquet(tmp_path / "a.parquet", geoparquet_version="2.0")
+    con.sql("SELECT 2 AS id, ST_SetSRID(ST_Point(0, 0), 4326) AS geom").to_parquet(
+        tmp_path / "b.parquet", geoparquet_version="2.0"
+    )
+
+    con.read_parquet(tmp_path).to_view("t", overwrite=True)
+    assert con.sql("SELECT * FROM t").columns == ["id", "added", "geom"]
+    result = con.sql(
+        """
+        SELECT id FROM t
+        WHERE ST_Intersects(
+            geom,
+            ST_SetSRID(ST_GeomFromWKT('POLYGON ((-1 -1, 1 -1, 1 1, -1 1, -1 -1))'), 4326)
+        )
+        ORDER BY id
+        """
+    ).to_arrow_table()
+    assert result["id"].to_pylist() == [1, 2]
+
+
 def test_read_partitioned_parquet(con):
     t = con.funcs.table.sd_random_geometry(seed=3847)
     t = t.select(
