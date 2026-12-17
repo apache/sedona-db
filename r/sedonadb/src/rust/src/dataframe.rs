@@ -400,7 +400,10 @@ impl InternalDataFrame {
 
     fn with_params(&self, params_sexp: savvy::Sexp) -> savvy::Result<InternalDataFrame> {
         let param_values = SedonaDBExprFactory::param_values(params_sexp)?;
-        let inner = self.inner.clone().with_param_values(param_values)?;
+        let inner = self.inner.clone();
+        let inner = wait_for_future_captured_r(&self.runtime, async move {
+            inner.with_sedona_param_values(param_values).await
+        })??;
         Ok(new_data_frame(inner, self.runtime.clone()))
     }
 }

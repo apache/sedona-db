@@ -50,12 +50,12 @@ use datafusion::{
 };
 use datafusion::{dataframe::DataFrameWriteOptions, execution::memory_pool::MemoryLimit};
 use datafusion_common::config::{CsvOptions, JsonOptions};
-use datafusion_common::not_impl_err;
-use datafusion_common::TableReference;
+use datafusion_common::{not_impl_err, ParamValues, TableReference};
 use datafusion_expr::dml::InsertOp;
 use datafusion_expr::sqlparser::dialect::{dialect_from_str, Dialect};
 use datafusion_expr::{
     AggregateUDFImpl, LogicalPlan, LogicalPlanBuilder, ScalarUDF, ScalarUDFImpl, SortExpr,
+    UNNAMED_TABLE,
 };
 use datafusion_physical_plan::ExecutionPlan;
 use parking_lot::Mutex;
@@ -755,38 +755,37 @@ impl SedonaContext {
         self.ctx.read_table(Arc::new(table))
     }
 
-    /// Creates a [`DataFrame`] from SQL query text that may contain one or more
-    /// statements
-    pub async fn multi_sql(&self, sql: &str) -> Result<Vec<DataFrame>> {
+    fn parse_sql(&self, sql: &str) -> Result<VecDeque<Statement>> {
         let task_ctx = self.ctx.task_ctx();
         let dialect = &task_ctx.session_config().options().sql_parser.dialect;
         let dialect = ThreadSafeDialect::try_new(dialect)?;
 
-        let statements = dialect.parse(sql)?;
+        dialect.parse(sql)
+    }
+
+    async fn execute_statement(&self, statement: Statement) -> Result<DataFrame> {
+        let plan = create_plan_from_sql(self, statement.clone()).await?;
+        if let Some(plan) = resolve_sedona_catalog_ddl(self, &plan, &statement).await? {
+            // Like DataFusion's built-in DDL, finish catalog mutations before
+            // planning the next statement. Return results that can be collected
+            // repeatedly without executing the DDL again.
+            self.collect_plan(plan).await
+        } else {
+            let df = self.ctx.execute_logical_plan(plan).await?;
+            // Execute DML statements (INSERT, UPDATE, DELETE, TRUNCATE, MERGE)
+            // eagerly like DDL and SET so mutations complete during `.sql()` /
+            // `multi_sql()` and repeated collects do not re-run them.
+            execute_dml_if_bound(df).await
+        }
+    }
+
+    /// Creates a [`DataFrame`] from SQL query text that may contain one or more
+    /// statements
+    pub async fn multi_sql(&self, sql: &str) -> Result<Vec<DataFrame>> {
+        let statements = self.parse_sql(sql)?;
         let mut results = Vec::with_capacity(statements.len());
         for statement in statements {
-            let plan = create_plan_from_sql(self, statement.clone()).await?;
-            let df = if let Some(plan) = resolve_sedona_catalog_ddl(self, &plan, &statement).await?
-            {
-                // Like DataFusion's built-in DDL, finish catalog mutations before
-                // planning the next statement. Return results that can be collected
-                // repeatedly without executing the DDL again.
-                self.collect_plan(plan).await?
-            } else {
-                let df = self.ctx.execute_logical_plan(plan).await?;
-                if matches!(df.logical_plan(), LogicalPlan::Dml(_))
-                    && df.logical_plan().get_parameter_names()?.is_empty()
-                {
-                    // Execute DML statements (INSERT, UPDATE, DELETE, TRUNCATE, MERGE)
-                    // eagerly like DDL and SET so mutations complete during `.sql()` /
-                    // `multi_sql()` and repeated collects do not re-run them.
-                    let plan = df.create_physical_plan().await?;
-                    self.collect_plan(plan).await?
-                } else {
-                    df
-                }
-            };
-            results.push(df);
+            results.push(self.execute_statement(statement).await?);
         }
 
         Ok(results)
@@ -794,12 +793,15 @@ impl SedonaContext {
 
     /// Creates a [`DataFrame`] from SQL query text containing a single statement
     pub async fn sql(&self, sql: &str) -> Result<DataFrame> {
-        let results = self.multi_sql(sql).await?;
-        if results.len() != 1 {
+        let mut statements = self.parse_sql(sql)?;
+        if statements.len() != 1 {
             return plan_err!("Expected single SQL statement");
         }
 
-        Ok(results[0].clone())
+        let statement = statements
+            .pop_front()
+            .ok_or_else(|| sedona_internal_datafusion_err!("Expected single SQL statement"))?;
+        self.execute_statement(statement).await
     }
 
     /// Creates a [`DataFrame`] for reading a Parquet file with Geo type support
@@ -1002,6 +1004,42 @@ pub trait SedonaDataFrame {
     /// Write this DataFrame to newline-delimited JSON file(s), rejecting
     /// geometry columns (see [`Self::write_sedona_csv`]).
     async fn write_sedona_json(self, path: &str) -> Result<Vec<RecordBatch>>;
+
+    /// Bind parameter values to this DataFrame, executing bound DML plans eagerly.
+    ///
+    /// For non-DML plans (or plans that still contain unbound placeholders),
+    /// this behaves like [`DataFrame::with_param_values`]. For a DML plan whose
+    /// placeholders are all bound, the mutation executes once during binding
+    /// and the returned [`DataFrame`] wraps the resulting in-memory count
+    /// batches so repeated collections do not re-run the write.
+    async fn with_sedona_param_values(
+        self,
+        param_values: impl Into<ParamValues> + Send,
+    ) -> Result<DataFrame>;
+}
+
+/// Execute a fully bound DML [`DataFrame`] immediately and wrap its results in
+/// an in-memory [`DataFrame`] so repeated collections do not re-execute the
+/// mutation. Non-DML plans and DML plans with remaining unbound placeholders
+/// are returned unchanged.
+async fn execute_dml_if_bound(df: DataFrame) -> Result<DataFrame> {
+    if matches!(df.logical_plan(), LogicalPlan::Dml(_))
+        && df.logical_plan().get_parameter_names()?.is_empty()
+    {
+        let plan = df.create_physical_plan().await?;
+        let schema = plan.schema();
+        let task_ctx = Arc::new(df.task_ctx());
+        let batches = datafusion_physical_plan::collect(plan, task_ctx).await?;
+        let (state, _) = df.into_parts();
+        let table = MemTable::try_new(schema, vec![batches])?;
+        Ok(DataFrame::new(
+            state,
+            LogicalPlanBuilder::scan(UNNAMED_TABLE, provider_as_source(Arc::new(table)), None)?
+                .build()?,
+        ))
+    } else {
+        Ok(df)
+    }
 }
 
 #[async_trait]
@@ -1083,6 +1121,14 @@ impl SedonaDataFrame for DataFrame {
         reject_geometry_columns(self.schema().as_arrow(), "JSON")?;
         self.write_json(path, DataFrameWriteOptions::new(), None::<JsonOptions>)
             .await
+    }
+
+    async fn with_sedona_param_values(
+        self,
+        param_values: impl Into<ParamValues> + Send,
+    ) -> Result<DataFrame> {
+        let df = self.with_param_values(param_values)?;
+        execute_dml_if_bound(df).await
     }
 }
 
@@ -2924,6 +2970,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sql_multi_statement_dml_errors_before_executing() -> Result<()> {
+        let ctx = SedonaContext::new();
+        ctx.sql("CREATE TABLE single_stmt_dml (id INT)").await?;
+
+        let err = ctx
+            .sql("INSERT INTO single_stmt_dml VALUES (2); INSERT INTO single_stmt_dml VALUES (3)")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Expected single SQL statement"),
+            "unexpected error: {err}"
+        );
+
+        let rows = ctx
+            .sql("SELECT id FROM single_stmt_dml")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn explain_dml_stays_lazy_and_does_not_mutate() -> Result<()> {
         let ctx = SedonaContext::new();
         ctx.sql("CREATE TABLE explain_dml (id INT)").await?;
@@ -3001,7 +3071,7 @@ mod tests {
             );
         }
 
-        // Unbound placeholders remain lazy so callers can bind via with_param_values().
+        // Unbound placeholders remain lazy and reusable; binding executes DML once.
         let df = ctx.sql("INSERT INTO param_dml VALUES ($1)").await?;
         let rows = ctx
             .sql("SELECT id FROM param_dml ORDER BY id")
@@ -3010,21 +3080,11 @@ mod tests {
             .await?;
         assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
 
-        let counts = df
-            .with_param_values(vec![ScalarValue::Int32(Some(99))])?
-            .collect()
+        let bound = df
+            .clone()
+            .with_sedona_param_values(vec![ScalarValue::Int32(Some(99))])
             .await?;
-        #[rustfmt::skip]
-        assert_batches_eq!(
-            [
-                "+-------+",
-                "| count |",
-                "+-------+",
-                "| 1     |",
-                "+-------+",
-            ],
-            &counts
-        );
+        // Row 99 must be visible immediately after binding, before collecting `bound`.
         let rows = ctx
             .sql("SELECT id FROM param_dml ORDER BY id")
             .await?
@@ -3041,6 +3101,73 @@ mod tests {
                 "+----+",
             ],
             &rows
+        );
+
+        // Collecting the same bound result twice returns the same count without re-inserting.
+        for counts in [bound.clone().collect().await?, bound.collect().await?] {
+            #[rustfmt::skip]
+            assert_batches_eq!(
+                [
+                    "+-------+",
+                    "| count |",
+                    "+-------+",
+                    "| 1     |",
+                    "+-------+",
+                ],
+                &counts
+            );
+        }
+        let rows = ctx
+            .sql("SELECT id FROM param_dml ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        #[rustfmt::skip]
+        assert_batches_eq!(
+            [
+                "+----+",
+                "| id |",
+                "+----+",
+                "| 42 |",
+                "| 99 |",
+                "+----+",
+            ],
+            &rows
+        );
+
+        // The unbound DataFrame stays reusable for subsequent bindings.
+        let bound_second = df
+            .with_sedona_param_values(vec![ScalarValue::Int32(Some(100))])
+            .await?;
+        let rows = ctx
+            .sql("SELECT id FROM param_dml ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        #[rustfmt::skip]
+        assert_batches_eq!(
+            [
+                "+-----+",
+                "| id  |",
+                "+-----+",
+                "| 42  |",
+                "| 99  |",
+                "| 100 |",
+                "+-----+",
+            ],
+            &rows
+        );
+        let counts = bound_second.collect().await?;
+        #[rustfmt::skip]
+        assert_batches_eq!(
+            [
+                "+-------+",
+                "| count |",
+                "+-------+",
+                "| 1     |",
+                "+-------+",
+            ],
+            &counts
         );
 
         Ok(())

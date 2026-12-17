@@ -275,3 +275,87 @@ test_that("sd_sql() applies params to query", {
     data.frame(geom = "POINT (2 3)")
   )
 })
+
+test_that("sd_ctx_sql() validates arguments before executing eager DML", {
+  ctx <- sd_connect()
+  sd_ctx_sql(ctx, "CREATE TABLE dml_test (id INT)")
+
+  withr::with_options(list(warn = 2), {
+    expect_error(
+      sd_ctx_sql(ctx, "INSERT INTO dml_test VALUES (1)", param = list(1L)),
+      "Unsupported arguments in sd_sql"
+    )
+  })
+  expect_identical(sd_count(sd_ctx_sql(ctx, "SELECT * FROM dml_test")), 0)
+
+  expect_error(
+    sd_ctx_sql(ctx, "INSERT INTO dml_test VALUES (1)", params = list(1:2)),
+    "non-scalar"
+  )
+  expect_identical(sd_count(sd_ctx_sql(ctx, "SELECT * FROM dml_test")), 0)
+
+  expect_error(
+    sd_ctx_sql(ctx, "INSERT INTO dml_test VALUES (1)", params = list(x = 1L, 2L)),
+    "all named or all unnamed"
+  )
+  expect_identical(sd_count(sd_ctx_sql(ctx, "SELECT * FROM dml_test")), 0)
+
+  expect_error(
+    sd_ctx_sql(
+      ctx,
+      "INSERT INTO dml_test VALUES (1)",
+      params = list(sd_expr_column("x", factory = sd_expr_factory(ctx)))
+    ),
+    "Expected literal expression"
+  )
+  expect_identical(sd_count(sd_ctx_sql(ctx, "SELECT * FROM dml_test")), 0)
+})
+
+test_that("parameterized DML executes once on bind in R", {
+  ctx <- sd_connect()
+  sd_ctx_sql(ctx, "CREATE TABLE dml_param_test (id INT)")
+
+  df <- sd_ctx_sql(ctx, "INSERT INTO dml_param_test VALUES ($1)")
+  expect_identical(sd_count(sd_ctx_sql(ctx, "SELECT * FROM dml_param_test")), 0)
+
+  bound <- df |> sd_with_params(99L)
+  expect_identical(
+    sd_ctx_sql(ctx, "SELECT id FROM dml_param_test ORDER BY id") |> sd_collect(),
+    data.frame(id = 99L)
+  )
+  expect_identical(sd_collect(bound), data.frame(count = 1))
+  expect_identical(sd_collect(bound), data.frame(count = 1))
+  expect_identical(
+    sd_ctx_sql(ctx, "SELECT id FROM dml_param_test ORDER BY id") |> sd_collect(),
+    data.frame(id = 99L)
+  )
+
+  df |> sd_with_params(100L)
+  bound_sql <- sd_ctx_sql(
+    ctx,
+    "INSERT INTO dml_param_test VALUES ($1)",
+    params = list(101L)
+  )
+  expect_identical(
+    sd_ctx_sql(ctx, "SELECT id FROM dml_param_test ORDER BY id") |> sd_collect(),
+    data.frame(id = c(99L, 100L, 101L))
+  )
+  expect_identical(sd_collect(bound_sql), data.frame(count = 1))
+  expect_identical(sd_collect(bound_sql), data.frame(count = 1))
+  expect_identical(
+    sd_ctx_sql(ctx, "SELECT id FROM dml_param_test ORDER BY id") |> sd_collect(),
+    data.frame(id = c(99L, 100L, 101L))
+  )
+
+  bound_named <- sd_ctx_sql(
+    ctx,
+    "INSERT INTO dml_param_test SELECT $id",
+    params = list(id = 102L)
+  )
+  expect_identical(sd_collect(bound_named), data.frame(count = 1))
+  expect_identical(sd_collect(bound_named), data.frame(count = 1))
+  expect_identical(
+    sd_ctx_sql(ctx, "SELECT id FROM dml_param_test ORDER BY id") |> sd_collect(),
+    data.frame(id = c(99L, 100L, 101L, 102L))
+  )
+})

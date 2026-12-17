@@ -24,14 +24,15 @@ use datafusion::{dataframe::DataFrame, datasource::provider_as_source};
 use datafusion_expr::LogicalPlanBuilder;
 use datafusion_expr::ScalarUDFImpl;
 use pyo3::prelude::*;
-use sedona::context::SedonaContext;
+use pyo3::types::{PyDict, PyList};
+use sedona::context::{SedonaContext, SedonaDataFrame};
 use sedona::context_builder::SedonaContextBuilder;
 use sedona_common::{FfiOptions, SedonaOptions};
 use sedona_datasource::format::ExternalFormatFactory;
 use sedona_extension::runtime::RuntimeHandle;
 
 use crate::{
-    dataframe::InternalDataFrame,
+    dataframe::{import_param_values, InternalDataFrame},
     datasource::PyExternalFormat,
     error::PySedonaError,
     import_from::{import_sedona_ffi_catalog_list, import_table_provider_from_any},
@@ -299,12 +300,28 @@ impl InternalContext {
         Ok(InternalDataFrame::new(df, self.runtime.clone()))
     }
 
+    #[pyo3(signature = (query, params_positional_py=None, params_named_py=None))]
     pub fn sql<'py>(
         &self,
         py: Python<'py>,
         query: &str,
+        params_positional_py: Option<Bound<'py, PyList>>,
+        params_named_py: Option<Bound<'py, PyDict>>,
     ) -> Result<InternalDataFrame, PySedonaError> {
-        let df = wait_for_future(py, &self.runtime, self.inner.sql(query))??;
+        let param_values = match (params_positional_py, params_named_py) {
+            (Some(positional), Some(named)) => Some(import_param_values(positional, named)?),
+            (Some(positional), None) => Some(import_param_values(positional, PyDict::new(py))?),
+            (None, Some(named)) => Some(import_param_values(PyList::empty(py), named)?),
+            (None, None) => None,
+        };
+
+        let df = wait_for_future(py, &self.runtime, async {
+            let df = self.inner.sql(query).await?;
+            match param_values {
+                Some(param_values) => df.with_sedona_param_values(param_values).await,
+                None => Ok(df),
+            }
+        })??;
         Ok(InternalDataFrame::new(df, self.runtime.clone()))
     }
 
