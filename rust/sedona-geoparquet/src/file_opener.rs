@@ -496,7 +496,7 @@ fn filter_access_plan_using_native_geostats(
 
     // Iterate through the row groups
     for i in row_group_indices_to_scan {
-        // Generate row group statistics based on the covering statistics
+        // Generate row group statistics based on the native geometry statistics
         let row_group_column_geo_stats =
             row_group_native_geo_stats(parquet_metadata.row_group(i), &native_geo_columns);
         // Name the statistics after the file's own top-level fields so that
@@ -1058,7 +1058,6 @@ mod test {
                     .with_bbox(Some(BoundingBox::xy((1.0, 2.0), (3.0, 4.0))))
             )])
         );
-        TableGeoStatistics::ByName(column_geo_stats);
     }
 
     #[test]
