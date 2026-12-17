@@ -1367,33 +1367,7 @@ static enum tg_raycast_result raycast(struct tg_segment seg,
         }
         return TG_ON;
     }
-    bool bumped = false;
-    if (p.y == a.y || p.y == b.y) {
-        p.y = nexttoward(p.y, INFINITY);
-        bumped = true;
-    }
-    if (p.y < a.y || p.y > b.y) {
-        return TG_OUT;
-    }
-    if (a.x > b.x) {
-        if (p.x >= a.x) {
-            return TG_OUT;
-        }
-        if (p.x <= b.x) {
-            return TG_IN;
-        }
-    } else {
-        if (p.x >= b.x) {
-            return TG_OUT;
-        }
-        if (p.x <= a.x) {
-            return TG_IN;
-        }
-    }
-    if (bumped) {
-        o = orient(a, b, p);
-    }
-    return o >= 0 ? TG_IN : TG_OUT;
+    return p.y < b.y && o > 0 ? TG_IN : TG_OUT;
 }
 
 /// Performs the raycast operation of a point on segment
@@ -2003,22 +1977,19 @@ static void fill_in_upper_index_levels(struct index *index) {
 
 static struct tg_rect process_points(const struct tg_point *points,
     int npoints, struct tg_point *ring_points, struct index *index,
-    bool *convex, bool *clockwise, double *area)
+    bool *clockwise, double *area)
 {
     struct tg_rect rect = { 0 };
     if (npoints < 2) {
         if (points) {
             memcpy(ring_points, points, sizeof(struct tg_point) * npoints);
         }
-        *convex = false;
         *clockwise = false;
         *area = 0;
         return rect;
     }
 
-    struct tg_point a, b, c;
-    bool concave = false;
-    int dir = 0;
+    struct tg_point a, b;
     double cwc = 0;
     int ixspread = index ? index->spread : 0;
 
@@ -2026,31 +1997,20 @@ static struct tg_rect process_points(const struct tg_point *points,
     rect.min = points[0];
     rect.max = points[0];
 
-    //
     struct tg_rect spreadrect;
     spreadrect.min = points[0];
     spreadrect.max = points[0];
 
-    // gather some point positions for concave and clockwise detection
-    #define step_gather_abc_nowrap() { \
+    // gather point positions for MBR, indexing, and clockwise/area calculation
+    #define step_gather_ab_nowrap() { \
         a = points[i]; \
         b = points[i+1]; \
-        c = points[i+2]; \
         ring_points[i] = a; \
     }
 
-    #define step_gather_abc_wrap() { \
+    #define step_gather_ab_wrap() { \
         a = points[i]; \
-        if (i < npoints-2) { \
-            b = points[i+1]; \
-            c = points[i+2]; \
-        } else if (i == npoints-1) { \
-            b = points[0]; \
-            c = points[1]; \
-        } else { \
-            b = points[i+1]; \
-            c = points[0]; \
-        } \
+        b = i < npoints-1 ? points[i+1] : points[0]; \
         ring_points[i] = a; \
     }
 
@@ -2083,117 +2043,35 @@ static struct tg_rect process_points(const struct tg_point *points,
         cwc += (b.x - a.x) * (b.y + a.y); \
     }
 
-    #define step_calc_concave(label) { \
-        int turn = orient(a, b, c); \
-        if (turn != 0) { \
-            if (dir == 0) { \
-                dir = turn; \
-            } else if (turn != dir) { \
-                concave = true; \
-                i++; \
-                goto label; \
-            } \
-        } \
-    }
-
-    // The following code is a large loop that scans over every point and
-    // performs various processing.
-    //
-    // There are two major branch groups, Indexed and Non-indexed.
-    // - Indexed is when there is a provided tablemesa type index structure,
-    //   and each segment spread (usually eight segments at a time) are
-    //   naturally inflated into a single rectangle that is stored contiguously
-    //   in a series of rectangles.
-    // - Non-indexed is when there is no provided index. The entire MBR is
-    //   inflated to included every point.
-    //
-    // For each group, there are the two outer loops. Non-wrapped and Wrapped.
-    // - Non-wrapped takes the next points A, B, C from points[i+0],
-    //   points[i+1], and points[i+2], without checking the points array
-    //   boundary. This is safe because of the "npoints-3" condition.
-    //   This is be quick because all internal operations are loop-unrolled.
-    // - Wrapped is the remaining loop steps, up to three.
-    //
-    // Finally, there is a Convex and Concave section.
-    // - Convex is the initial state. Each step will do some calculations until
-    //   it is determined if the ring is concave. Once it's known to be concave
-    //   the code jumps to the Concave section.
-    // - Concave section is just like the Convex section, but there is no
-    //   calculation needed because it's known that the ring is concave.
-
     int i = 0;
     int j = 0;
     int r = 0;
 
-    // LOOP START
-    // Convex section
     if (!index) {
         // Non-index branch group
-        // Non-wrapped outer loop
-        for (;i < npoints-3; i++) {
-            step_gather_abc_nowrap();
-            step_inflate_rect_no_index();
-            step_calc_clockwise();
-            step_calc_concave(lconcave0);
-        }
-    lconcave0:
-        // Wrapped outer loop
-        for (;i < npoints; i++) {
-            step_gather_abc_wrap();
-            step_inflate_rect_no_index();
-            step_calc_clockwise();
-            step_calc_concave(lconcave);
-        }
-    } else {
-        // Index branch group
-        // Non-wrapped outer loop
-        for (;i < npoints-3; i++) {
-            step_gather_abc_nowrap();
-            step_inflate_rect_with_index();
-            step_calc_clockwise();
-            step_calc_concave(lconcave1);
-        }
-    lconcave1:
-        // Wrapped outer loop
-        for (;i < npoints; i++) {
-            step_gather_abc_wrap();
-            step_inflate_rect_with_index();
-            step_calc_clockwise();
-            step_calc_concave(lconcave);
-        }
-    }
-lconcave:
-    // Concave section
-    if (!index) {
-        // Non-index branch group
-        // Non-wrapped outer loop
-        for (;i < npoints-3; i++) {
-            step_gather_abc_nowrap();
+        for (; i < npoints-1; i++) {
+            step_gather_ab_nowrap();
             step_inflate_rect_no_index();
             step_calc_clockwise();
         }
-        // Wrapped outer loop
-        for (;i < npoints; i++) {
-            step_gather_abc_wrap();
+        for (; i < npoints; i++) {
+            step_gather_ab_wrap();
             step_inflate_rect_no_index();
             step_calc_clockwise();
         }
     } else {
         // Index branch group
-        // Non-wrapped outer loop
-        for (;i < npoints-3; i++) {
-            step_gather_abc_nowrap();
+        for (; i < npoints-1; i++) {
+            step_gather_ab_nowrap();
             step_inflate_rect_with_index();
             step_calc_clockwise();
         }
-        // Wrapped outer loop
-        for (;i < npoints; i++) {
-            step_gather_abc_wrap();
+        for (; i < npoints; i++) {
+            step_gather_ab_wrap();
             step_inflate_rect_with_index();
             step_calc_clockwise();
         }
     }
-    // LOOP END
 
     if (index) {
         // Fill in the final indexing rectangles
@@ -2204,8 +2082,14 @@ lconcave:
         fill_in_upper_index_levels(index);
     }
 
+    #undef step_gather_ab_nowrap
+    #undef step_gather_ab_wrap
+    #undef step_inflate_rect_no_index
+    #undef inflate_mbr_and_copy_next_index_rect
+    #undef step_inflate_rect_with_index
+    #undef step_calc_clockwise
+
     *area = fabs(cwc / 2.0);
-    *convex = !concave;
     *clockwise = cwc > 0;
 
     return rect;
@@ -2251,6 +2135,56 @@ static void fill_index_struct(struct index *index, int nlevels, int nsegs,
         index->levels[i].rects = (void*)&(((char*)index)[np]);
         np += nkeys*sizeof(struct ixrect);
     }
+}
+
+static bool ring_is_convex(const struct tg_point *points, int nsegs) {
+    while (nsegs > 1 && pteq(points[nsegs - 1], points[0])) {
+        nsegs--;
+    }
+    if (nsegs < 3) {
+        return false;
+    }
+    int dir = 0;
+    int prev = -1;
+    int cur = 0;
+    int second = -1;
+    for (int i = 1; i < nsegs; i++) {
+        if (pteq(points[i], points[cur])) {
+            continue;
+        }
+        if (second < 0) {
+            second = i;
+        }
+        if (prev >= 0) {
+            int turn = orient(points[prev], points[cur], points[i]);
+            if (turn != 0) {
+                if (dir == 0) {
+                    dir = turn;
+                } else if (dir != turn) {
+                    return false;
+                }
+            }
+        }
+        prev = cur;
+        cur = i;
+    }
+    if (prev < 0 || second < 0) {
+        return false;
+    }
+    int tail[2] = {
+        orient(points[prev], points[cur], points[0]),
+        orient(points[cur], points[0], points[second]),
+    };
+    for (int k = 0; k < 2; k++) {
+        if (tail[k] != 0) {
+            if (dir == 0) {
+                dir = tail[k];
+            } else if (dir != tail[k]) {
+                return false;
+            }
+        }
+    }
+    return dir != 0;
 }
 
 static struct tg_ring *series_new(const struct tg_point *points, int npoints,
@@ -2312,15 +2246,17 @@ static struct tg_ring *series_new(const struct tg_point *points, int npoints,
     }
 
     ring->rect = process_points(points, npoints, ring->points, ring->index,
-        &ring->convex, &ring->clockwise, &ring->area);
+        &ring->clockwise, &ring->area);
 
     // Fill extra point to ensure perfect close.
     ring->points[npoints] = ring->points[0];
 
     if (closed) {
+        ring->convex = ring_is_convex(ring->points, ring->nsegs);
         ring->head.base = BASE_RING;
         ring->head.type = TG_POLYGON;
     } else {
+        ring->convex = false;
         ring->head.base = BASE_LINE;
         ring->head.type = TG_LINESTRING;
     }

@@ -864,6 +864,39 @@ mod test {
         test_predicate::<Contains>(cw_collinear, "POINT (-1 1)", false);
         test_predicate::<Covers>(cw_collinear, "POINT (0 1.5)", true);
 
+        // Concave polygon whose only inward turn is at vertex 0 before a collinear run
+        let notched = "POLYGON ((1 1, 2 1, 3 1, 3 0, 0 0, 0 3, 1 3, 1 1))";
+        let across_notch = "LINESTRING (0.5 2.5, 2.5 0.5)";
+        test_predicate::<Contains>(notched, across_notch, false);
+        test_predicate::<Covers>(notched, across_notch, false);
+
+        // Degenerate collinear ring must not be treated as convex
+        let col_ring = "POLYGON ((0 0, 1 0, 2 0, 0 0))";
+        test_predicate::<Contains>(col_ring, "POINT (1 0)", false);
+        test_predicate::<Covers>(col_ring, "POINT (1 0)", true);
+
+        // Point 1 ULP inside a triangle sharing y with a vertex must not be bumped outside
+        let tri_ulp = "POLYGON ((1 1, 0.49999999999999994 2, 0 0, 1 1))";
+        let pt_ulp_in = "POINT (0.9999999999999999 1)";
+        let pt_ulp_out = "POINT (1.0000000000000002 1)";
+        test_predicate::<Contains>(tri_ulp, pt_ulp_in, true);
+        test_predicate::<Covers>(tri_ulp, pt_ulp_in, true);
+        test_predicate::<Intersects>(tri_ulp, pt_ulp_in, true);
+        test_predicate::<Contains>(tri_ulp, pt_ulp_out, false);
+        test_predicate::<Covers>(tri_ulp, pt_ulp_out, false);
+        test_predicate::<Intersects>(tri_ulp, pt_ulp_out, false);
+        test_predicate::<Contains>(tri_ulp, "POINT (1 1)", false);
+        test_predicate::<Covers>(tri_ulp, "POINT (1 1)", true);
+
+        // Collinear multi-segment LineString parsing skips convexity and intersects accurately
+        let diag_coords: Vec<(f64, f64)> = (0..=128)
+            .map(|i| (8192.0 * (i as f64) / 128.0, 6144.0 * (i as f64) / 128.0))
+            .collect();
+        let diag_wkb = wkb_line(2, &diag_coords);
+        test_predicate_wkb::<Intersects>(&diag_wkb, &wkb_point(0.0, 0.0), true);
+        test_predicate_wkb::<Intersects>(&diag_wkb, &wkb_point(4096.0, 3072.0), true);
+        test_predicate_wkb::<Intersects>(&diag_wkb, &wkb_point(4096.0, 3073.0), false);
+
         // Segment intersection at underflow (1e-200) and overflow (1e200) scales
         for scale in [1e-200_f64, 1e200_f64] {
             let s1 = wkb_line(2, &[(0.0, 0.0), (scale, scale)]);
