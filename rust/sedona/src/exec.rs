@@ -401,9 +401,12 @@ mod tests {
         }
     }
 
+    type TableMap = HashMap<Vec<String>, Arc<dyn TableProvider>>;
+
     #[derive(Debug, Default)]
     struct TestCatalog {
         objects: Arc<Mutex<HashMap<Vec<String>, CatalogObjectType>>>,
+        tables: Arc<Mutex<TableMap>>,
         creates: Mutex<Vec<(Vec<String>, CreateObjectOptions, bool)>>,
         drops: Mutex<Vec<(Vec<String>, DropObjectOptions)>>,
         ddl_output: Option<Arc<dyn ExecutionPlan>>,
@@ -453,8 +456,12 @@ mod tests {
 
         async fn table(&self, identifier: &[&str]) -> Result<Option<Arc<dyn TableProvider>>> {
             tokio::task::yield_now().await;
+            let key = owned(identifier);
+            if let Some(table) = self.tables.lock().unwrap().get(&key) {
+                return Ok(Some(Arc::clone(table)));
+            }
             if matches!(
-                self.objects.lock().unwrap().get(&owned(identifier)),
+                self.objects.lock().unwrap().get(&key),
                 Some(CatalogObjectType::Table | CatalogObjectType::View)
             ) {
                 Ok(Some(Arc::new(EmptyTable::new(Arc::new(Schema::new(
@@ -891,6 +898,105 @@ mod tests {
             .to_string()
             .contains("already exists"));
         assert_eq!(catalog.drops.lock().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn foreign_dml_executes_eagerly_and_collect_is_idempotent() -> Result<()> {
+        let (ctx, catalog) = test_context();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            true,
+        )]));
+        let mem_table: Arc<dyn TableProvider> = Arc::new(
+            datafusion::datasource::MemTable::try_new(schema, vec![vec![]])?,
+        );
+        catalog
+            .tables
+            .lock()
+            .unwrap()
+            .insert(owned(&["foreign", "public", "existing"]), mem_table);
+
+        let insert_df = ctx
+            .sql("INSERT INTO foreign.public.existing VALUES (10), (20)")
+            .await?;
+        let batches = ctx
+            .sql("SELECT value FROM foreign.public.existing ORDER BY value")
+            .await?
+            .collect()
+            .await?;
+        #[rustfmt::skip]
+        datafusion::assert_batches_eq!(
+            [
+                "+-------+",
+                "| value |",
+                "+-------+",
+                "| 10    |",
+                "| 20    |",
+                "+-------+",
+            ],
+            &batches
+        );
+        for counts in [
+            insert_df.clone().collect().await?,
+            insert_df.collect().await?,
+        ] {
+            #[rustfmt::skip]
+            datafusion::assert_batches_eq!(
+                [
+                    "+-------+",
+                    "| count |",
+                    "+-------+",
+                    "| 2     |",
+                    "+-------+",
+                ],
+                &counts
+            );
+        }
+
+        let update_df = ctx
+            .sql("UPDATE foreign.public.existing SET value = value + 1 WHERE value = 20")
+            .await?;
+        let delete_df = ctx
+            .sql("DELETE FROM foreign.public.existing WHERE value = 10")
+            .await?;
+        let batches = ctx
+            .sql("SELECT value FROM foreign.public.existing ORDER BY value")
+            .await?
+            .collect()
+            .await?;
+        #[rustfmt::skip]
+        datafusion::assert_batches_eq!(
+            [
+                "+-------+",
+                "| value |",
+                "+-------+",
+                "| 21    |",
+                "+-------+",
+            ],
+            &batches
+        );
+        update_df.clone().collect().await?;
+        update_df.collect().await?;
+        delete_df.clone().collect().await?;
+        delete_df.collect().await?;
+        let batches = ctx
+            .sql("SELECT value FROM foreign.public.existing ORDER BY value")
+            .await?
+            .collect()
+            .await?;
+        #[rustfmt::skip]
+        datafusion::assert_batches_eq!(
+            [
+                "+-------+",
+                "| value |",
+                "+-------+",
+                "| 21    |",
+                "+-------+",
+            ],
+            &batches
+        );
         Ok(())
     }
 

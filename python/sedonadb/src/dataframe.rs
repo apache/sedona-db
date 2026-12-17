@@ -47,6 +47,40 @@ use crate::reader::new_py_streaming_reader;
 use crate::runtime::wait_for_future;
 use crate::schema::PySedonaSchema;
 
+pub(crate) fn import_param_values<'py>(
+    params_positional_py: Bound<'py, PyList>,
+    params_named_py: Bound<'py, PyDict>,
+) -> Result<ParamValues, PySedonaError> {
+    match (params_positional_py.is_empty(), params_named_py.is_empty()) {
+        (true, false) => {
+            let params = params_named_py
+                .iter()
+                .map(|(key, param_py)| {
+                    let key_str: String = key.extract()?;
+                    let value = import_arrow_scalar(&param_py)?;
+                    Ok((key_str, value))
+                })
+                .collect::<Result<HashMap<_, _>, PySedonaError>>()?;
+            Ok(ParamValues::Map(params))
+        }
+        (false, true) => {
+            let params = params_positional_py
+                .iter()
+                .map(|param_py| import_arrow_scalar(&param_py))
+                .collect::<Result<Vec<_>, PySedonaError>>()?;
+            Ok(ParamValues::List(params))
+        }
+        (true, true) => {
+            // If both are empty, still attempt to bind with empty parameter set.
+            // This ensures consistent errors for unbound parameters.
+            Ok(ParamValues::Map(Default::default()))
+        }
+        (false, false) => Err(PySedonaError::SedonaPython(
+            "Can't specify both positional and named parameters".to_string(),
+        )),
+    }
+}
+
 #[pyclass]
 
 pub struct InternalDataFrame {
@@ -620,41 +654,16 @@ impl InternalDataFrame {
 
     fn with_params<'py>(
         &self,
+        py: Python<'py>,
         params_positional_py: Bound<'py, PyList>,
         params_named_py: Bound<'py, PyDict>,
     ) -> Result<InternalDataFrame, PySedonaError> {
-        let mut df = self.inner.clone();
-
-        match (params_positional_py.is_empty(), params_named_py.is_empty()) {
-            (true, false) => {
-                let params = params_named_py
-                    .iter()
-                    .map(|(key, param_py)| {
-                        let key_str: String = key.extract()?;
-                        let value = import_arrow_scalar(&param_py)?;
-                        Ok((key_str, value))
-                    })
-                    .collect::<Result<HashMap<_, _>, PySedonaError>>()?;
-                df = df.with_param_values(ParamValues::Map(params))?;
-            }
-            (false, true) => {
-                let params = params_positional_py
-                    .iter()
-                    .map(|param_py| import_arrow_scalar(&param_py))
-                    .collect::<Result<Vec<_>, PySedonaError>>()?;
-                df = df.with_param_values(ParamValues::List(params))?;
-            }
-            (true, true) => {
-                // If both are empty, still attempt to bind with empty parameter set.
-                // This ensures consistent errors for unbound parameters.
-                df = df.with_param_values(ParamValues::Map(Default::default()))?;
-            }
-            (false, false) => {
-                return Err(PySedonaError::SedonaPython(
-                    "Can't specify both positional and named parameters".to_string(),
-                ))
-            }
-        }
+        let param_values = import_param_values(params_positional_py, params_named_py)?;
+        let df = wait_for_future(
+            py,
+            &self.runtime,
+            self.inner.clone().with_sedona_param_values(param_values),
+        )??;
 
         Ok(InternalDataFrame::new(df, self.runtime.clone()))
     }
