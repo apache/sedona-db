@@ -17,6 +17,8 @@
 use datafusion_common::Result;
 use sedona_functions::executor::{GenericExecutor, GeometryFactory};
 
+use sedona_geometry::wkb_header::WkbPointLayout;
+
 use crate::tg;
 
 /// A [GenericExecutor] that iterates over [tg::Geom]etries
@@ -26,31 +28,33 @@ pub type TgGeomExecutor<'a, 'b> = GenericExecutor<'a, 'b, TgGeomFactory, TgGeomF
 #[derive(Default)]
 pub struct TgGeomFactory {}
 
-// For a one-off comparison, building an index can cost more than scanning a
-// short ring. Keep indexing larger array geometries, where comparing two
-// unindexed lines can require a quadratic number of segment checks.
-const MIN_ARRAY_INDEX_WKB_BYTES: usize = 1024;
+// A short array geometry is cheaper to scan for a single point. Comparisons
+// between two lines or rings can benefit from indexes even below this size.
+const MIN_ARRAY_INDEX_WKB_BYTES: usize = 2048;
 
 impl GeometryFactory for TgGeomFactory {
     type Geom<'a> = tg::Geom;
 
-    fn try_from_wkb<'a>(&self, wkb_bytes: &'a [u8]) -> Result<Self::Geom<'a>> {
-        let index = if wkb_bytes.len() >= MIN_ARRAY_INDEX_WKB_BYTES {
-            tg::IndexType::Natural
-        } else {
-            tg::IndexType::Unindexed
-        };
-        Ok(tg::Geom::parse_wkb(wkb_bytes, index)?)
+    fn try_from_wkb<'a>(&self, bytes: &'a [u8]) -> Result<Self::Geom<'a>> {
+        Ok(tg::Geom::parse_wkb(bytes, tg::IndexType::Natural)?)
     }
 
-    fn try_from_scalar_wkb<'a>(
+    fn try_from_array_wkb<'a>(
         &self,
-        wkb_bytes: Option<&'a [u8]>,
+        bytes: Option<&'a [u8]>,
+        peer: Option<&[u8]>,
     ) -> Result<Option<Self::Geom<'a>>> {
-        // The scalar's index can be reused for every row in a batch.
-        Ok(wkb_bytes
-            .map(|bytes| tg::Geom::parse_wkb(bytes, tg::IndexType::Natural))
-            .transpose()?)
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let index = if bytes.len() < MIN_ARRAY_INDEX_WKB_BYTES
+            && peer.is_some_and(|wkb| matches!(WkbPointLayout::try_from_wkb(wkb), Ok(Some(_))))
+        {
+            tg::IndexType::Unindexed
+        } else {
+            tg::IndexType::Natural
+        };
+        Ok(Some(tg::Geom::parse_wkb(bytes, index)?))
     }
 }
 
@@ -63,16 +67,16 @@ mod test {
     use super::*;
 
     #[rstest::rstest]
-    #[case(63, false)] // 1,017 bytes of 2D LineString WKB
-    #[case(64, true)] // 1,033 bytes
-    fn indexes_scalars_and_large_array_elements(
-        #[case] vertices: usize,
-        #[case] index_array: bool,
-    ) {
+    #[case(127, false)] // 2,041 bytes of 2D LineString WKB
+    #[case(128, true)] // 2,057 bytes
+    fn index_depends_on_peer_and_reuse(#[case] vertices: usize, #[case] index_against_point: bool) {
         let coords = (0..vertices).map(|x| format!("{x} 0")).collect::<Vec<_>>();
         let line = format!("LINESTRING ({})", coords.join(", "));
-        let array = create_array_value(&[Some(&line), Some(&line)], &WKB_GEOMETRY);
-        let scalar = create_scalar_value(Some(&line), &WKB_GEOMETRY);
+        let point = "POINT (0 0)";
+        let mixed = create_array_value(&[Some(point), Some(&line), None], &WKB_GEOMETRY);
+        let lines = create_array_value(&[Some(line.as_str()); 3], &WKB_GEOMETRY);
+        let scalar_line = create_scalar_value(Some(&line), &WKB_GEOMETRY);
+        let scalar_point = create_scalar_value(Some(point), &WKB_GEOMETRY);
 
         let plain = tg::Geom::parse_wkt(&line, tg::IndexType::Unindexed)
             .unwrap()
@@ -81,22 +85,30 @@ mod test {
             .unwrap()
             .memsize();
         assert!(indexed > plain);
-        let array_size = if index_array { indexed } else { plain };
+        let against_point = if index_against_point { indexed } else { plain };
 
-        for (lhs, rhs, expected) in [
-            (&array, &array, (array_size, array_size)),
-            (&array, &scalar, (array_size, indexed)),
-            (&scalar, &array, (indexed, array_size)),
-            (&scalar, &scalar, (indexed, indexed)),
+        for (line_arg, peer, expected) in [
+            (&lines, &mixed, vec![against_point, indexed, indexed]),
+            (&lines, &scalar_point, vec![against_point; 3]),
+            (&lines, &scalar_line, vec![indexed; 3]),
+            (&scalar_line, &mixed, vec![indexed; 3]),
+            (&scalar_line, &scalar_point, vec![indexed]),
         ] {
-            let args = [lhs.clone(), rhs.clone()];
-            let executor = TgGeomExecutor::new(&[WKB_GEOMETRY, WKB_GEOMETRY], &args);
-            executor
-                .execute_wkb_wkb_void(|a, b| {
-                    assert_eq!((a.unwrap().memsize(), b.unwrap().memsize()), expected);
-                    Ok(())
-                })
-                .unwrap();
+            for swap in [false, true] {
+                let mut args = [line_arg.clone(), peer.clone()];
+                if swap {
+                    args.swap(0, 1);
+                }
+                let executor = TgGeomExecutor::new(&[WKB_GEOMETRY, WKB_GEOMETRY], &args);
+                let mut sizes = Vec::new();
+                executor
+                    .execute_wkb_wkb_void(|a, b| {
+                        sizes.push(if swap { b } else { a }.unwrap().memsize());
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(sizes, expected);
+            }
         }
     }
 

@@ -48,6 +48,21 @@ fn criterion_benchmark(c: &mut Criterion) {
             ArrayArray(Polygon(vertices), Point),
         );
     }
+    for args in [
+        ArrayArray(LineString(48), LineString(10)),
+        ArrayArray(LineString(48), Polygon(48)),
+        ArrayArray(Polygon(48), LineString(48)),
+        ArrayArray(Polygon(48), Polygon(48)),
+    ] {
+        benchmark::scalar(c, &f, "tg", "st_intersects", args);
+    }
+    benchmark::scalar(
+        c,
+        &f,
+        "tg",
+        "st_contains",
+        ArrayArray(Polygon(48), Polygon(48)),
+    );
 }
 
 criterion_group!(benches, criterion_benchmark);

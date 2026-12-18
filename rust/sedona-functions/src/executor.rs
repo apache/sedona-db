@@ -91,7 +91,7 @@ pub(crate) fn bounder_for_arg_type(
 /// one side or the other (e.g., for binary predicates).
 ///
 /// A critical optimization is iterating over two arguments where one argument is a
-/// scalar. In this case, [GeometryFactory::try_from_scalar_wkb] is called exactly once on the
+/// scalar. In this case, [GeometryFactory::try_from_wkb] is called at most once on the
 /// scalar side (e.g., whatever parsing needs to occur for the scalar only occurs once).
 pub struct GenericExecutor<'a, 'b, Factory0, Factory1> {
     pub arg_types: &'a [SedonaType],
@@ -174,22 +174,20 @@ impl<'a, 'b, Factory0: GeometryFactory, Factory1: GeometryFactory>
                 func,
             ),
             (ColumnarValue::Array(array), ColumnarValue::Scalar(scalar_value)) => {
-                let wkb1 = scalar_value.scalar_from_factory(&self.factory1)?;
-                array.iter_with_factory(
-                    &self.factory0,
-                    &self.arg_types[0],
-                    self.num_iterations(),
-                    |wkb0| func(wkb0, wkb1.as_ref()),
-                )
+                let peer = scalar_value.scalar_as_wkb_bytes()?;
+                let wkb1 = self.factory1.try_from_maybe_wkb(peer)?;
+                array.iter_as_wkb_bytes(&self.arg_types[0], self.num_iterations(), |item| {
+                    let geom = self.factory0.try_from_array_wkb(item, peer)?;
+                    func(geom.as_ref(), wkb1.as_ref())
+                })
             }
             (ColumnarValue::Scalar(scalar_value), ColumnarValue::Array(array)) => {
-                let wkb0 = scalar_value.scalar_from_factory(&self.factory0)?;
-                array.iter_with_factory(
-                    &self.factory1,
-                    &self.arg_types[1],
-                    self.num_iterations(),
-                    |wkb1| func(wkb0.as_ref(), wkb1),
-                )
+                let peer = scalar_value.scalar_as_wkb_bytes()?;
+                let wkb0 = self.factory0.try_from_maybe_wkb(peer)?;
+                array.iter_as_wkb_bytes(&self.arg_types[1], self.num_iterations(), |item| {
+                    let geom = self.factory1.try_from_array_wkb(item, peer)?;
+                    func(wkb0.as_ref(), geom.as_ref())
+                })
             }
             (ColumnarValue::Scalar(scalar_value0), ColumnarValue::Scalar(scalar_value1)) => {
                 let wkb0 = scalar_value0.scalar_from_factory(&self.factory0)?;
@@ -253,11 +251,12 @@ pub trait GeometryFactory: Default {
     /// Parse bytes of WKB or EWKB into [GeometryFactory::Geom]
     fn try_from_wkb<'a>(&self, wkb_bytes: &'a [u8]) -> Result<Self::Geom<'a>>;
 
-    /// Parse a scalar argument once so the executor can reuse it across rows.
-    /// Factories can prepare the geometry for repeated predicate evaluation here.
-    fn try_from_scalar_wkb<'a>(
+    /// Parse one array element for a binary operation. Factories may use the
+    /// other operand to decide whether to prepare this geometry.
+    fn try_from_array_wkb<'a>(
         &self,
         wkb_bytes: Option<&'a [u8]>,
+        _peer: Option<&[u8]>,
     ) -> Result<Option<Self::Geom<'a>>> {
         self.try_from_maybe_wkb(wkb_bytes)
     }
@@ -492,7 +491,7 @@ trait ScalarGeo {
     fn scalar_as_wkb_bytes(&self) -> Result<Option<&[u8]>>;
 
     fn scalar_from_factory<T: GeometryFactory>(&self, factory: &T) -> Result<Option<T::Geom<'_>>> {
-        factory.try_from_scalar_wkb(self.scalar_as_wkb_bytes()?)
+        factory.try_from_maybe_wkb(self.scalar_as_wkb_bytes()?)
     }
 }
 
@@ -673,8 +672,8 @@ fn iter_wkb_wkb_binary<
     mut func: F,
 ) -> Result<()> {
     for (item0, item1) in zip(iterable0, iterable1) {
-        let wkb0 = factory0.try_from_maybe_wkb(item0)?;
-        let wkb1 = factory1.try_from_maybe_wkb(item1)?;
+        let wkb0 = factory0.try_from_array_wkb(item0, item1)?;
+        let wkb1 = factory1.try_from_array_wkb(item1, item0)?;
         func(wkb0.as_ref(), wkb1.as_ref())?;
     }
 
