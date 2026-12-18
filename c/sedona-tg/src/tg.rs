@@ -768,6 +768,33 @@ mod test {
         let longer = "LINESTRING (0 0, 200000001 199999999)";
         test_predicate::<Touches>("LINESTRING (0 0, 100000000 99999999)", longer, true);
         test_predicate::<Touches>("LINESTRING (100000000 99999999, 0 0)", longer, true);
+        test_predicate::<Touches>("MULTILINESTRING ((0 0, 100000000 99999999))", longer, true);
+        // Endpoint is nearly on `longer` (cross product -1) so the lines cross in their interiors
+        test_predicate::<Touches>(
+            "LINESTRING (100000000 99999999, 150000000 149999999)",
+            longer,
+            false,
+        );
+        test_predicate::<Touches>(
+            "MULTILINESTRING ((100000000 99999999, 150000000 149999999))",
+            longer,
+            false,
+        );
+        // Decimal endpoint (1, 0.1) lies slightly above (0, 0)-(5, 0.5) in binary64, so
+        // the lines only meet at (0, 0).
+        let decimal_a = "LINESTRING (0 0, 5 0.5)";
+        let decimal_b = "LINESTRING (0 0, 1 1, 1 0.1)";
+        test_predicate::<Touches>(decimal_a, decimal_b, true);
+        test_predicate::<Touches>(decimal_b, decimal_a, true);
+        test_predicate::<Touches>("MULTILINESTRING ((0 0, 5 0.5))", decimal_b, true);
+        test_predicate::<Touches>(decimal_b, "MULTILINESTRING ((0 0, 5 0.5))", true);
+
+        // Shared junction in a MultiLineString cancels by Mod-2 rule (not a boundary)
+        let joined_multi = "MULTILINESTRING ((0 0, 1 0), (1 0, 2 0))";
+        test_predicate::<Touches>(joined_multi, "LINESTRING (1 -1, 1 1)", false);
+        test_predicate::<Touches>("LINESTRING (1 -1, 1 1)", joined_multi, false);
+        test_predicate::<Touches>(joined_multi, "LINESTRING (1 0, 1 1)", true);
+        test_predicate::<Touches>("LINESTRING (1 0, 1 1)", joined_multi, true);
     }
 
     // WKB builders for multi geometries with empty members, which WKT can't
@@ -1421,5 +1448,194 @@ mod test {
                 assert!(tg_segment_intersects_segment(seg_ba, cross));
             }
         }
+    }
+
+    #[test]
+    fn closed_linestring_has_no_boundary() {
+        let closed_square = "LINESTRING (0 0, 1 0, 1 1, 0 1, 0 0)";
+
+        // Point on the closing vertex is in the interior, not on a boundary
+        for pt in ["POINT (0 0)", "POINT (1 0)", "POINT (0.5 0)"] {
+            test_predicate::<Touches>(pt, closed_square, false);
+            test_predicate::<Touches>(closed_square, pt, false);
+            test_predicate::<Within>(pt, closed_square, true);
+            test_predicate::<Contains>(closed_square, pt, true);
+            test_predicate::<CoveredBy>(pt, closed_square, true);
+            test_predicate::<Covers>(closed_square, pt, true);
+            test_predicate::<Intersects>(pt, closed_square, true);
+            test_predicate::<Disjoint>(pt, closed_square, false);
+        }
+
+        // Open line crossing or meeting the closing vertex in its interior does not touch
+        for line in [
+            "LINESTRING (-1 1, 1 -1)",
+            "LINESTRING (-1 0, 0 0, 0 -1)",
+            "LINESTRING (-1 1, 1 -1, 1 0)",
+            "LINESTRING (0 0, 1 0)",
+        ] {
+            test_predicate::<Touches>(line, closed_square, false);
+            test_predicate::<Touches>(closed_square, line, false);
+            test_predicate::<Intersects>(line, closed_square, true);
+        }
+
+        // Open line whose own boundary meets the closed line DOES touch
+        for line in [
+            "LINESTRING (-1 0, 0 0)",
+            "LINESTRING (0 0, -1 -1)",
+            "LINESTRING (1 0, 2 0)",
+            "LINESTRING (0.5 0, 0.5 -1)",
+            "LINESTRING (0 0, -1 0, -1 1, 0 1)",
+            "LINESTRING (0 0, 0 0, -1 0)",
+            "LINESTRING (-1 0, 0 0, 0 0)",
+            "LINESTRING (0 0, -1 0, -1 1, 0 0, 0 -1)",
+        ] {
+            test_predicate::<Touches>(line, closed_square, true);
+            test_predicate::<Touches>(closed_square, line, true);
+        }
+
+        // Open line whose interior segment passes through its own boundary endpoint
+        test_predicate::<Touches>(
+            "LINESTRING (0 0, 0 1, -1 -1, 1 1)",
+            "LINESTRING (0 0, 1 0, 1 -1, 0 -1, 0 0)",
+            true,
+        );
+        test_predicate::<Touches>(
+            "LINESTRING (0 0, 1 0, 1 -1, 0 -1, 0 0)",
+            "LINESTRING (0 0, 0 1, -1 -1, 1 1)",
+            true,
+        );
+        test_predicate::<Touches>(
+            "LINESTRING (0 0, 1 0, 0.5 0)",
+            "LINESTRING (0.5 -1, 0.5 1)",
+            true,
+        );
+        test_predicate::<Touches>(
+            "LINESTRING (0.5 -1, 0.5 1)",
+            "LINESTRING (0 0, 1 0, 0.5 0)",
+            true,
+        );
+
+        // Closed line with repeated closing vertex still touched by open line
+        let repeated_closed = "LINESTRING (0 0, 0 0, 1 0, 1 1, 0 1, 0 0)";
+        test_predicate::<Touches>("LINESTRING (-1 0, 0 0)", repeated_closed, true);
+        test_predicate::<Touches>(repeated_closed, "LINESTRING (-1 0, 0 0)", true);
+
+        // Two closed lines can never touch (neither has a boundary)
+        for other_closed in [
+            "LINESTRING (0 0, -1 0, -1 -1, 0 -1, 0 0)",
+            "LINESTRING (1 0, 2 0, 2 1, 1 1, 1 0)",
+        ] {
+            test_predicate::<Touches>(closed_square, other_closed, false);
+            test_predicate::<Touches>(other_closed, closed_square, false);
+            test_predicate::<Intersects>(closed_square, other_closed, true);
+        }
+
+        // Degenerate 3-point out-and-back closed line
+        let out_and_back = "LINESTRING (0 0, 1 0, 0 0)";
+        for pt in ["POINT (0 0)", "POINT (1 0)"] {
+            test_predicate::<Touches>(pt, out_and_back, false);
+            test_predicate::<Touches>(out_and_back, pt, false);
+            test_predicate::<Within>(pt, out_and_back, true);
+            test_predicate::<Contains>(out_and_back, pt, true);
+        }
+        test_predicate::<Touches>("LINESTRING (-1 0, 0 0)", out_and_back, true);
+        test_predicate::<Touches>(out_and_back, "LINESTRING (-1 0, 0 0)", true);
+        test_predicate::<Touches>("LINESTRING (0 -1, 0 1)", out_and_back, false);
+        test_predicate::<Touches>("LINESTRING (1 -1, 1 1)", out_and_back, false);
+
+        // Degenerate 2-point and 3-point zero-length closed lines
+        let zero_len_2 = "LINESTRING (0 0, 0 0)";
+        let zero_len_3 = "LINESTRING (0 0, 0 0, 0 0)";
+        for zero_len in [zero_len_2, zero_len_3] {
+            test_predicate::<Touches>("POINT (0 0)", zero_len, false);
+            test_predicate::<Touches>(zero_len, "POINT (0 0)", false);
+            test_predicate::<Within>("POINT (0 0)", zero_len, true);
+            test_predicate::<Contains>(zero_len, "POINT (0 0)", true);
+            test_predicate::<Equals>("POINT (0 0)", zero_len, true);
+            test_predicate::<Equals>(zero_len, "POINT (0 0)", true);
+        }
+        test_predicate::<Touches>("LINESTRING (0 0, 1 0)", zero_len_2, true);
+        test_predicate::<Touches>(zero_len_2, "LINESTRING (0 0, 1 0)", true);
+        test_predicate::<Contains>("LINESTRING (0 0, 1 0)", zero_len_2, false);
+        test_predicate::<Within>(zero_len_2, "LINESTRING (0 0, 1 0)", false);
+        test_predicate::<Contains>("LINESTRING (-1 0, 1 0)", zero_len_2, true);
+        test_predicate::<Contains>(closed_square, zero_len_2, true);
+        test_predicate::<Within>(zero_len_2, closed_square, true);
+        test_predicate::<Touches>("LINESTRING (-1 0, 1 0)", zero_len_2, false);
+        test_predicate::<Touches>(zero_len_2, "LINESTRING (-1 0, 1 0)", false);
+        test_predicate::<Touches>(closed_square, zero_len_2, false);
+        test_predicate::<Touches>(zero_len_2, closed_square, false);
+        test_predicate::<Touches>(zero_len_2, zero_len_2, false);
+
+        // Open lines still have boundary at their endpoints
+        for open_line in [
+            "LINESTRING (0 0, 1 0)",
+            "LINESTRING (0 0, 0 0, 1 0)",
+            "LINESTRING (0 0, 1 0, 1 1, 0 0, -1 0)",
+        ] {
+            test_predicate::<Touches>("POINT (0 0)", open_line, true);
+            test_predicate::<Touches>(open_line, "POINT (0 0)", true);
+            test_predicate::<Within>("POINT (0 0)", open_line, false);
+            test_predicate::<Contains>(open_line, "POINT (0 0)", false);
+            test_predicate::<CoveredBy>("POINT (0 0)", open_line, true);
+            test_predicate::<Covers>(open_line, "POINT (0 0)", true);
+        }
+        test_predicate::<Touches>("LINESTRING (-1 1, 1 -1)", "LINESTRING (0 0, 1 0)", true);
+
+        // MultiPoint, MultiLineString, and GeometryCollection with closed lines
+        test_predicate::<Touches>("MULTIPOINT ((0 0))", closed_square, false);
+        test_predicate::<Touches>(closed_square, "MULTIPOINT ((0 0))", false);
+        test_predicate::<Within>("MULTIPOINT ((0 0))", closed_square, true);
+        test_predicate::<Contains>(closed_square, "MULTIPOINT ((0 0))", true);
+        test_predicate::<Within>("MULTIPOINT ((0 0), (0.5 0))", closed_square, true);
+        test_predicate::<Contains>(closed_square, "MULTIPOINT ((0 0), (0.5 0))", true);
+
+        let multi_closed = "MULTILINESTRING ((0 0, 1 0, 1 1, 0 1, 0 0))";
+        test_predicate::<Touches>("POINT (0 0)", multi_closed, false);
+        test_predicate::<Within>("POINT (0 0)", multi_closed, true);
+        test_predicate::<Contains>(multi_closed, "POINT (0 0)", true);
+        test_predicate::<Touches>("LINESTRING (-1 1, 1 -1)", multi_closed, false);
+
+        // Non-interacting MultiLineString & GeometryCollection with a closed component
+        let multi_closed_disjoint = "MULTILINESTRING ((0 0, 1 0, 1 1, 0 1, 0 0), (5 5, 6 5))";
+        test_predicate::<Touches>("POINT (0 0)", multi_closed_disjoint, false);
+        test_predicate::<Within>("POINT (0 0)", multi_closed_disjoint, true);
+        test_predicate::<Contains>(multi_closed_disjoint, "POINT (0 0)", true);
+
+        let gc_closed_disjoint =
+            "GEOMETRYCOLLECTION (POINT (5 5), LINESTRING (0 0, 1 0, 1 1, 0 1, 0 0))";
+        test_predicate::<Touches>("POINT (0 0)", gc_closed_disjoint, false);
+        test_predicate::<Within>("POINT (0 0)", gc_closed_disjoint, true);
+        test_predicate::<Contains>(gc_closed_disjoint, "POINT (0 0)", true);
+
+        // Closed + open component meeting at (0 0): Mod-2 multiplicity is 1 (boundary)
+        let multi_closed_plus_open = "MULTILINESTRING ((0 0, 1 0, 1 1, 0 1, 0 0), (0 0, -1 0))";
+        test_predicate::<Within>("POINT (0 0)", multi_closed_plus_open, false);
+        test_predicate::<Contains>(multi_closed_plus_open, "POINT (0 0)", false);
+
+        let gc_closed = "GEOMETRYCOLLECTION (POINT (0 0), LINESTRING (0 0, 1 0, 1 1, 0 1, 0 0))";
+        test_predicate::<Within>("POINT (0 0)", gc_closed, true);
+        test_predicate::<Contains>(gc_closed, "POINT (0 0)", true);
+
+        // Indexed closed line (>= 32 vertices triggers TG_NATURAL index)
+        let mut pts = Vec::with_capacity(41);
+        for i in 0..10 {
+            pts.push(format!("{i} 0"));
+        }
+        for i in 0..10 {
+            pts.push(format!("10 {i}"));
+        }
+        for i in (1..=10).rev() {
+            pts.push(format!("{i} 10"));
+        }
+        for i in (0..=10).rev() {
+            pts.push(format!("0 {i}"));
+        }
+        let indexed_closed = format!("LINESTRING ({})", pts.join(", "));
+        test_predicate::<Touches>("POINT (0 0)", &indexed_closed, false);
+        test_predicate::<Within>("POINT (0 0)", &indexed_closed, true);
+        test_predicate::<Contains>(&indexed_closed, "POINT (0 0)", true);
+        test_predicate::<Touches>("LINESTRING (-1 1, 1 -1)", &indexed_closed, false);
+        test_predicate::<Touches>("LINESTRING (-1 0, 0 0)", &indexed_closed, true);
     }
 }

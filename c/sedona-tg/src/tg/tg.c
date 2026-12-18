@@ -1258,14 +1258,12 @@ bool tg_point_intersects_line(struct tg_point point,
     return tg_line_intersects_point(line, point);
 }
 
+static bool line_boundary_intersection(const struct tg_line *line,
+    struct tg_segment a, struct tg_segment b);
+
 bool tg_point_touches_line(struct tg_point point, const struct tg_line *line) {
-    int nsegs = tg_line_num_segments(line);
-    if (nsegs == 0) {
-        return false;
-    }
-    struct tg_segment s0 = tg_line_segment_at(line, 0);
-    struct tg_segment sN = tg_line_segment_at(line, nsegs-1);
-    return pteq(point, s0.a) || pteq(point, sN.b);
+    struct tg_segment singleton = { point, point };
+    return line_boundary_intersection(line, singleton, singleton);
 }
 
 /// Tests whether a point fully contains a polygon.
@@ -3619,16 +3617,8 @@ bool tg_line_covers_point(const struct tg_line *line, struct tg_point point) {
 }
 
 bool tg_line_contains_point(const struct tg_line *line, struct tg_point point) {
-    if (!tg_line_covers_point(line, point)) {
-        return false;
-    }
-    int nsegs = tg_line_num_segments(line);
-    if (pteq(point, tg_line_segment_at(line, 0).a) ||
-        pteq(point, tg_line_segment_at(line, nsegs-1).b))
-    {
-        return false;
-    }
-    return true;
+    return tg_line_covers_point(line, point) &&
+        !tg_point_touches_line(point, line);
 }
 
 /// Tests whether a line intersects a point
@@ -3782,90 +3772,40 @@ bool tg_line_covers_line(const struct tg_line *a, const struct tg_line *b) {
 bool tg_line_contains_line(const struct tg_line *line,
     const struct tg_line *other)
 {
-    return tg_line_covers_line(line, other);
-}
-
-enum segment_intersects_kind {
-    SI_INTERSECTS,
-    SI_TOUCHES,
-};
-
-struct segment_intersects_iter_ctx {
-    bool yes;
-    int ansegs;
-    int bnsegs;
-    enum segment_intersects_kind kind;
-};
-
-static bool segment_touches0(struct tg_segment seg,
-    struct tg_point a, struct tg_point b)
-{
-    if (!tg_segment_covers_point(seg, a)) {
+    if (!tg_line_covers_line(line, other)) {
         return false;
     }
-    if (orient(seg.a, seg.b, b) != 0) {
-        return true;
+    struct tg_rect rect = tg_line_rect(other);
+    if (pteq(rect.min, rect.max)) {
+        return !tg_point_touches_line(rect.min, line);
     }
-    // A zero-length segment {a, b} has no direction to overlap with.
-    bool overlaps = !pteq(a, b) && tg_segment_covers_point(seg, b);
-    struct tg_rect ab = tg_segment_rect((struct tg_segment){ a, b });
-    if (pteq(seg.a, a)) {
-        return !tg_rect_covers_point(ab, seg.b) && !overlaps;
-    }
-    if (pteq(seg.b, a)) {
-        return !tg_rect_covers_point(ab, seg.a) && !overlaps;
-    }
-    return false;
+    return true;
 }
 
-static bool any_touching(struct tg_segment a, int aidx, int ansegs,
-    struct tg_segment b, int bidx, int bnsegs)
-{
-    return (aidx == 0 && segment_touches0(b, a.a, a.b)) ||
-           (aidx == ansegs-1 && segment_touches0(b, a.b, a.a)) ||
-           (bidx == 0 && segment_touches0(a, b.a, b.b)) ||
-           (bidx == bnsegs-1 && segment_touches0(a, b.b, b.a));
-}
-
-static bool segment_intersects_iter(struct tg_segment a, int aidx,
+static bool line_intersects_iter(struct tg_segment a, int aidx,
     struct tg_segment b, int bidx, void *udata)
 {
-    struct segment_intersects_iter_ctx *ctx = udata;
-    switch (ctx->kind) {
-    case SI_INTERSECTS:
-        ctx->yes = true;
-        break;
-    case SI_TOUCHES:
-        if (any_touching(a, aidx, ctx->ansegs, b, bidx, ctx->bnsegs)) {
-            ctx->yes = true;
-            return true;
-        }
-        ctx->yes = false;
-        break;
-    }
+    (void)a;
+    (void)aidx;
+    (void)b;
+    (void)bidx;
+    *(bool *)udata = true;
     return false;
-}
-
-static bool line_intersects_line(const struct tg_line *a,
-    const struct tg_line *b, enum segment_intersects_kind kind)
-{
-    struct segment_intersects_iter_ctx ctx = {
-        .kind = kind,
-        .ansegs = tg_line_num_segments(a),
-        .bnsegs = tg_line_num_segments(b),
-     };
-    tg_line_line_search(a, b, segment_intersects_iter, &ctx);
-    return ctx.yes;
 }
 
 /// Tests whether a line intersects another line
 /// @see LineFuncs
 bool tg_line_intersects_line(const struct tg_line *a, const struct tg_line *b) {
-    return line_intersects_line(a, b, SI_INTERSECTS);
+    bool intersects = false;
+    tg_line_line_search(a, b, line_intersects_iter, &intersects);
+    return intersects;
 }
 
-bool tg_line_touches_line(const struct tg_line *a,const struct tg_line *b) {
-    return line_intersects_line(a, b, SI_TOUCHES);
+static bool line_touches_line(const struct tg_line *a,
+    const struct tg_line *b);
+
+bool tg_line_touches_line(const struct tg_line *a, const struct tg_line *b) {
+    return line_touches_line(a, b);
 }
 
 /// Tests whether a line fully contains a polygon
@@ -7150,12 +7090,11 @@ static bool multiline_touches_iter(struct tg_segment a, int aidx,
     // Two distinct shared endpoints imply a positive-length overlap. A finite
     // set of boundary points cannot remove its interior/interior intersection.
     struct tg_point endpoints[] = { a.a, a.b, b.a, b.b };
+    struct tg_segment opposites[] = { b, b, a, a };
     struct tg_point shared = { 0 };
     bool found = false;
     for (int i = 0; i < 4; i++) {
-        if (tg_segment_covers_point(a, endpoints[i]) &&
-            tg_segment_covers_point(b, endpoints[i]))
-        {
+        if (tg_segment_covers_point(opposites[i], endpoints[i])) {
             if (found && !pteq(shared, endpoints[i])) {
                 ctx->interior = true;
                 return false;
@@ -7166,13 +7105,27 @@ static bool multiline_touches_iter(struct tg_segment a, int aidx,
     }
     // The intersection is a single point, possibly in both segment interiors.
     // It must belong to the boundary of at least one whole operand.
-    if (!multiline_boundary_intersection(ctx->a, a, b) &&
-        !multiline_boundary_intersection(ctx->b, a, b))
-    {
+    bool boundary = found
+        ? (multiline_boundary_point(ctx->a, shared) ||
+           multiline_boundary_point(ctx->b, shared))
+        : (multiline_boundary_intersection(ctx->a, a, b) ||
+           multiline_boundary_intersection(ctx->b, a, b));
+    if (!boundary) {
         ctx->interior = true;
         return false;
     }
     return true;
+}
+
+static bool line_touches_line(const struct tg_line *a,
+    const struct tg_line *b)
+{
+    struct multiline_touches_iter_ctx ctx = {
+        .a = (const struct tg_geom*)a,
+        .b = (const struct tg_geom*)b,
+    };
+    tg_line_line_search(a, b, multiline_touches_iter, &ctx);
+    return ctx.intersects && !ctx.interior;
 }
 
 static bool multilinestring_touches_point(const struct tg_geom *geom,
