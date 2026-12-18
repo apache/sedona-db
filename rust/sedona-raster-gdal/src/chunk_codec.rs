@@ -143,10 +143,13 @@ impl ChunkCodec for GdalCodec {
         let mut reads = Vec::with_capacity(reqs.len());
         for (req_idx, req) in reqs.iter().enumerate() {
             let band = band_of(req)?;
+            // The checksum is part of the key: rows that name one file
+            // with different checksums each have theirs checked.
             let key = (
                 req.chunk.uri,
                 req.chunk.offset,
                 req.chunk.size,
+                req.chunk.checksum,
                 req.chunk.inline,
             );
             let file = *file_of.entry(key).or_insert_with(|| {
@@ -227,6 +230,7 @@ mod tests {
     use std::sync::Arc;
 
     use datafusion_execution::object_store::DefaultObjectStoreRegistry;
+    use object_store::ObjectStoreExt;
     use sedona_gdal::raster::types::Buffer as GdalBuffer;
     use sedona_raster::chunk::{BandChunk, gdal_codecs};
     use sedona_raster::io_budget::RasterIoBudget;
@@ -338,6 +342,66 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("UInt8"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn gdal_codec_checks_each_checksum_of_a_file_it_fetches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tile.tif").to_string_lossy().to_string();
+        let write_tif = |dest: &str, value: u8| {
+            with_gdal(|gdal| {
+                let driver = gdal.get_driver_by_name("GTiff").unwrap();
+                let dataset = driver.create_with_band_type::<u8>(dest, 2, 2, 1).unwrap();
+                let mut buffer = GdalBuffer::new((2, 2), vec![value; 4]);
+                dataset
+                    .rasterband(1)
+                    .unwrap()
+                    .write((0, 0), (2, 2), &mut buffer)
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        };
+        write_tif(&path, 11);
+        let io = ChunkIo::new(
+            Arc::new(DefaultObjectStoreRegistry::new()),
+            RasterIoBudget::new(1),
+        );
+        let (store, object) = io.store(&path).unwrap();
+        let etag = store.head(&object).await.unwrap().e_tag.unwrap();
+        let stale = format!("ETAG:{etag}");
+        // Replace the file (a new inode, so a new etag).
+        let replacement = dir.path().join("new.tif").to_string_lossy().to_string();
+        write_tif(&replacement, 99);
+        std::fs::rename(&replacement, &path).unwrap();
+
+        let full = ViewEntries::identity_for_shape(&[2, 2]);
+        let codecs = gdal_codecs(1);
+        let unchecked = ChunkLoadRequest {
+            chunk: BandChunk::whole_object(&path),
+            codecs: &codecs,
+            dim_names: &["y", "x"],
+            source_shape: &[2, 2],
+            view: &full,
+            data_type: BandDataType::UInt8,
+            fill_value: None,
+        };
+        let checked = ChunkLoadRequest {
+            chunk: BandChunk {
+                checksum: Some(&stale),
+                ..BandChunk::whole_object(&path)
+            },
+            ..unchecked
+        };
+        // The unchecked row comes first; the stale row is still checked.
+        let err = GdalCodec::new()
+            .load(&[&unchecked, &checked], &io)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has changed since it was referenced"), "{err}");
+        let results = GdalCodec::new().load(&[&unchecked], &io).await.unwrap();
+        assert_eq!(results[0].bytes.as_slice(), &[99; 4]);
     }
 
     #[tokio::test]

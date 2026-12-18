@@ -69,7 +69,11 @@ pub struct BandChunk<'a> {
     /// Byte range length.
     pub size: Option<i64>,
     /// `ETAG:<etag>` when the producer already has one. Fetches send the
-    /// etag as `If-Match`.
+    /// etag as `If-Match`, and stores compare it as an exact string, so
+    /// write it exactly as the store's GET or HEAD returns it, quotes
+    /// included (a listing's etag may differ in form). A local file's etag
+    /// is derived from its inode, modification time and size, so a copy of
+    /// the file no longer matches it.
     pub checksum: Option<&'a str>,
     /// The chunk's encoded bytes, used instead of fetching `uri`.
     pub inline: Option<&'a [u8]>,
