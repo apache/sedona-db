@@ -793,4 +793,146 @@ mod test {
         let collection = wkb_collection(7, &[line.clone(), empty_polygon]);
         test_predicate_wkb::<Contains>(&line, &collection, true);
     }
+
+    #[test]
+    fn nan_coordinate_point_does_not_match_finite_geometries() {
+        let p_nan_0 = wkb_point(f64::NAN, 0.0);
+        let p_1_nan = wkb_point(1.0, f64::NAN);
+        let p_5_0 = wkb_point(5.0, 0.0);
+        let p_0_0 = wkb_point(0.0, 0.0);
+        let p_1_2 = wkb_point(1.0, 2.0);
+        let p_5_1 = wkb_point(5.0, 1.0);
+        let line = wkb_line(2, &[(0.0, 0.0), (10.0, 0.0)]);
+        let poly = wkb_polygon(&[
+            (0.0, -1.0),
+            (10.0, -1.0),
+            (10.0, 1.0),
+            (0.0, 1.0),
+            (0.0, -1.0),
+        ]);
+        let multipoint = wkb_collection(4, &[p_5_0.clone(), p_0_0.clone()]);
+
+        for (lhs, rhs) in [
+            (&p_nan_0, &p_5_0),
+            (&p_5_0, &p_nan_0),
+            (&p_nan_0, &p_0_0),
+            (&p_1_nan, &p_1_2),
+            (&p_1_2, &p_1_nan),
+            (&p_nan_0, &p_5_1),
+            (&p_nan_0, &line),
+            (&line, &p_nan_0),
+            (&p_nan_0, &poly),
+            (&poly, &p_nan_0),
+            (&p_nan_0, &multipoint),
+            (&multipoint, &p_nan_0),
+        ] {
+            test_predicate_wkb::<Equals>(lhs, rhs, false);
+            test_predicate_wkb::<Intersects>(lhs, rhs, false);
+            test_predicate_wkb::<Disjoint>(lhs, rhs, true);
+            test_predicate_wkb::<Contains>(lhs, rhs, false);
+            test_predicate_wkb::<Covers>(lhs, rhs, false);
+            test_predicate_wkb::<Within>(lhs, rhs, false);
+            test_predicate_wkb::<CoveredBy>(lhs, rhs, false);
+            test_predicate_wkb::<Touches>(lhs, rhs, false);
+        }
+
+        // POINT Z with one NaN coordinate
+        let mut p_nan_0_z = wkb_header(1001);
+        p_nan_0_z.extend(f64::NAN.to_le_bytes());
+        p_nan_0_z.extend(0.0_f64.to_le_bytes());
+        p_nan_0_z.extend(1.0_f64.to_le_bytes());
+        let mut p_5_0_z = wkb_header(1001);
+        p_5_0_z.extend(5.0_f64.to_le_bytes());
+        p_5_0_z.extend(0.0_f64.to_le_bytes());
+        p_5_0_z.extend(1.0_f64.to_le_bytes());
+        test_predicate_wkb::<Equals>(&p_nan_0_z, &p_5_0_z, false);
+        test_predicate_wkb::<Intersects>(&p_nan_0_z, &p_5_0_z, false);
+        test_predicate_wkb::<Disjoint>(&p_nan_0_z, &p_5_0_z, true);
+
+        // Two all-NaN empty points remain equal and disjoint
+        let empty_a = wkb_point(f64::NAN, f64::NAN);
+        let empty_b = wkb_point(f64::NAN, f64::NAN);
+        test_predicate_wkb::<Equals>(&empty_a, &empty_b, true);
+        test_predicate_wkb::<Intersects>(&empty_a, &empty_b, false);
+        test_predicate_wkb::<Disjoint>(&empty_a, &empty_b, true);
+
+        // MultiPoints containing a mix of finite and half-NaN points must keep finite matches
+        let mp_finite_first = wkb_collection(4, &[p_5_0.clone(), p_nan_0.clone()]);
+        let mp_nan_first = wkb_collection(4, &[p_nan_0.clone(), p_5_0.clone()]);
+        let mp_only_nan = wkb_collection(4, std::slice::from_ref(&p_nan_0));
+        for (lhs, rhs) in [
+            (&mp_finite_first, &p_5_0),
+            (&p_5_0, &mp_finite_first),
+            (&mp_nan_first, &p_5_0),
+            (&p_5_0, &mp_nan_first),
+        ] {
+            test_predicate_wkb::<Intersects>(lhs, rhs, true);
+            test_predicate_wkb::<Disjoint>(lhs, rhs, false);
+        }
+        for (lhs, rhs) in [(&mp_only_nan, &p_5_0), (&p_5_0, &mp_only_nan)] {
+            test_predicate_wkb::<Intersects>(lhs, rhs, false);
+            test_predicate_wkb::<Disjoint>(lhs, rhs, true);
+            test_predicate_wkb::<Equals>(lhs, rhs, false);
+        }
+
+        // LineString with a NaN vertex must terminate and not be covered by a finite line
+        let line_nan_start = wkb_line(2, &[(f64::NAN, 0.0), (5.0, 0.0)]);
+        let line_nan_mid = wkb_line(2, &[(0.0, 0.0), (f64::NAN, 0.0), (5.0, 0.0)]);
+        for nan_line in [&line_nan_start, &line_nan_mid] {
+            test_predicate_wkb::<Covers>(&line, nan_line, false);
+            test_predicate_wkb::<Contains>(&line, nan_line, false);
+            test_predicate_wkb::<CoveredBy>(nan_line, &line, false);
+            test_predicate_wkb::<Within>(nan_line, &line, false);
+        }
+
+        // Direct tg_raycast checks for horizontal/vertical segments with half-NaN query points
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct TgPoint {
+            x: f64,
+            y: f64,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct TgSegment {
+            a: TgPoint,
+            b: TgPoint,
+        }
+        unsafe extern "C" {
+            fn tg_raycast(seg: TgSegment, p: TgPoint) -> std::ffi::c_int;
+        }
+        const TG_OUT: std::ffi::c_int = 0;
+
+        unsafe {
+            let horiz = TgSegment {
+                a: TgPoint { x: 0.0, y: 0.0 },
+                b: TgPoint { x: 10.0, y: 0.0 },
+            };
+            assert_eq!(
+                tg_raycast(
+                    horiz,
+                    TgPoint {
+                        x: f64::NAN,
+                        y: 0.0
+                    }
+                ),
+                TG_OUT
+            );
+
+            let vert = TgSegment {
+                a: TgPoint { x: 1.0, y: 0.0 },
+                b: TgPoint { x: 1.0, y: 10.0 },
+            };
+            assert_eq!(
+                tg_raycast(
+                    vert,
+                    TgPoint {
+                        x: 1.0,
+                        y: f64::NAN
+                    }
+                ),
+                TG_OUT
+            );
+        }
+    }
 }
