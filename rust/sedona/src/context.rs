@@ -439,7 +439,7 @@ impl SedonaContext {
         // opens and the loader's pixel reads are capped together.
         //
         // `install` sizes the budget and the cache from
-        // `sedona.raster.io_concurrency` and `sedona.raster.cache_max_bytes`
+        // `sedona.raster.gdal_open_concurrency` and `sedona.raster.cache_max_bytes`
         // and hands both to the runtime as the session's `RasterResources`:
         // `SET` resizes them through it as it happens. Each query reads its
         // options from the snapshot taken when it was planned, and none of
@@ -616,7 +616,7 @@ impl SedonaContext {
     /// The session's budget of blocking raster file operations in flight:
     /// the GDAL loader's pixel reads and `RS_FromPath`'s header opens both
     /// take a permit from it per file. Its limit follows
-    /// `sedona.raster.io_concurrency`, resized by each `SET`.
+    /// `sedona.raster.gdal_open_concurrency`, resized by each `SET`.
     /// Exposed for observability ([`in_use`](RasterIoBudget::in_use),
     /// [`peak_in_use`](RasterIoBudget::peak_in_use)).
     pub fn raster_io_budget(&self) -> &RasterIoBudget {
@@ -2506,7 +2506,7 @@ mod tests {
         let budget = ctx.raster_io_budget().clone();
         assert_eq!(
             budget.limit(),
-            sedona_common::option::DEFAULT_RASTER_IO_CONCURRENCY
+            sedona_common::option::DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY
         );
         let state = ctx.ctx.state();
         let extension = state
@@ -2524,13 +2524,13 @@ mod tests {
         };
 
         // SET resizes the budget that RS_FromPath opens files under.
-        run("SET sedona.raster.io_concurrency = 3".to_string()).await;
+        run("SET sedona.raster.gdal_open_concurrency = 3".to_string()).await;
         run(format!("SELECT RS_Width(RS_FromPath('{path}'))")).await;
         assert_eq!(budget.limit(), 3);
         assert!(budget.peak_in_use() >= 1);
 
         // And the one the GDAL loader reads pixels under for RS_EnsureLoaded.
-        run("SET sedona.raster.io_concurrency = 5".to_string()).await;
+        run("SET sedona.raster.gdal_open_concurrency = 5".to_string()).await;
         run(format!("SELECT RS_EnsureLoaded(RS_FromPath('{path}'))")).await;
         assert_eq!(budget.limit(), 5);
         assert_eq!(budget.in_use(), 0);
@@ -2652,7 +2652,7 @@ mod tests {
             .await
             .unwrap();
         for sql in [
-            "SET sedona.raster.io_concurrency = 2",
+            "SET sedona.raster.gdal_open_concurrency = 2",
             "SET sedona.raster.cache_max_bytes = 0",
         ] {
             ctx.ctx.sql(sql).await.unwrap().collect().await.unwrap();

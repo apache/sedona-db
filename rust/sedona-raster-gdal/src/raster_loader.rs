@@ -39,7 +39,7 @@
 //! partition at once, and the budget is what the storage sees in total, not
 //! per partition. A session gives its loader the session's budget, which
 //! `RS_FromPath`'s file opens draw on as well, so the cap is on pixel reads
-//! and header opens together (`sedona.raster.io_concurrency`).
+//! and header opens together (`sedona.raster.gdal_open_concurrency`).
 //!
 //! Each blocking task waits for its permit on its own thread; the call never
 //! waits for the budget as a future (the budget has no async acquire; see
@@ -174,7 +174,7 @@ impl Default for GdalLoader {
 
 impl GdalLoader {
     /// A loader with a budget of its own, of
-    /// [`DEFAULT_RASTER_IO_CONCURRENCY`](sedona_raster::io_budget::DEFAULT_RASTER_IO_CONCURRENCY).
+    /// [`DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY`](sedona_raster::io_budget::DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY).
     /// A session uses [`Self::with_budget`] instead.
     pub fn new() -> Self {
         Self {
@@ -276,20 +276,6 @@ pub(crate) struct OwnedGdalLoadRequest {
     result_source_shape: Vec<i64>,
     result_view: ViewEntries,
 }
-
-/// One file's reads for [`GdalLoader::load_files`]: the requests (tagged
-/// with their index in the call's results) that read the file, all with
-/// the same `path`, and an optional `prepare` step.
-pub(crate) struct FileJob {
-    pub(crate) reqs: Vec<(usize, OwnedGdalLoadRequest)>,
-    /// Runs on the file's blocking thread before it waits for the I/O
-    /// budget, for work the file needs before it can be opened (such as
-    /// creating it in `/vsimem/`). What it returns is dropped once the
-    /// file's read has returned, however it ends.
-    pub(crate) prepare: Option<FilePrepare>,
-}
-
-pub(crate) type FilePrepare = Box<dyn FnOnce() -> DFResult<Box<dyn std::any::Any + Send>> + Send>;
 
 /// The layout half of a read: the band's dims, shape, view and pixel type.
 pub(crate) struct ReadShape<'a> {
@@ -424,10 +410,21 @@ impl GdalLoader {
         })
     }
 
-    pub(crate) async fn load_all(
+    async fn load_all(
         &self,
         reqs: Vec<OwnedGdalLoadRequest>,
     ) -> Result<Vec<RasterLoadResult>, ArrowError> {
+        // Cancellation plumbing: the guard lives in this async fn's
+        // frame. On normal completion `_guard` drops after every task has
+        // returned, flipping the flag on finished work (no-op). When the
+        // outer future is dropped mid-await, or when a file fails and the
+        // call returns early, the guard drops and flips the flag; each
+        // blocking task still running observes it at its next strip
+        // boundary, and each still waiting for budget when it gets a permit,
+        // and returns a cancellation error.
+        let cancel: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+        let _guard = CancelOnDrop(Arc::clone(&cancel));
+
         // Group requests by file, keeping first-appearance order, so that a
         // file named once per band is opened once, by one thread.
         let num_reqs = reqs.len();
@@ -440,38 +437,6 @@ impl GdalLoader {
             });
             files[idx].push((req_idx, req));
         }
-        let jobs = files.into_iter().map(|reqs| {
-            Ok(FileJob {
-                reqs,
-                prepare: None,
-            })
-        });
-        self.load_files(futures::stream::iter(jobs), num_reqs).await
-    }
-
-    /// Read files as `files` yields them, one blocking task per file, into
-    /// `num_reqs` results placed by each request's index. A file arriving
-    /// late delays only its own read. `files` is polled whenever this call
-    /// is, so work it does to produce a file (a fetch) keeps going while
-    /// earlier files are read; an error from it fails the call.
-    pub(crate) async fn load_files<S>(
-        &self,
-        files: S,
-        num_reqs: usize,
-    ) -> Result<Vec<RasterLoadResult>, ArrowError>
-    where
-        S: futures::Stream<Item = Result<FileJob, ArrowError>>,
-    {
-        // Cancellation plumbing: the guard lives in this async fn's
-        // frame. On normal completion `_guard` drops after every task has
-        // returned, flipping the flag on finished work (no-op). When the
-        // outer future is dropped mid-await, or when a file fails and the
-        // call returns early, the guard drops and flips the flag; each
-        // blocking task still running observes it at its next strip
-        // boundary, and each still waiting for budget when it gets a permit,
-        // and returns a cancellation error.
-        let cancel: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
-        let _guard = CancelOnDrop(Arc::clone(&cancel));
 
         // Each file is read by its own blocking task, which waits for its
         // permit of the shared I/O budget on its own thread and holds it
@@ -482,48 +447,27 @@ impl GdalLoader {
         // a slot it would never take. A task is spawned only once the
         // previous one has its permit, so a call keeps at most one thread
         // waiting for the budget, and as many reading as the budget lets it.
-        // Files that arrive meanwhile wait in `ready`.
         //
         // Each file's buffers go into their requests' slots as the file
-        // finishes. Results are taken in spawn order, so a failing call
+        // finishes. Results are taken in file order, so a failing call
         // reports the failure of its first failing file, whatever order the
         // reads end in. Returning early drops the rest: a task that has not
         // started is aborted with its `SpawnedTask`, reads in flight stop at
         // their next strip, and a task still waiting returns as soon as it
         // gets a permit, without opening anything.
-        let mut files = std::pin::pin!(files);
-        let mut files_done = false;
-        let mut ready: std::collections::VecDeque<FileJob> = Default::default();
+        let mut files = files.into_iter();
         let mut reads = FuturesOrdered::new();
         let mut waiting: Option<oneshot::Receiver<()>> = None;
         let mut results: Vec<Option<RasterLoadResult>> = vec![None; num_reqs];
         loop {
             if waiting.is_none()
-                && let Some(FileJob { reqs, prepare }) = ready.pop_front()
+                && let Some(file_reqs) = files.next()
             {
                 let (got_permit, permit_signal) = oneshot::channel();
                 let budget = self.budget.clone();
                 let io = Arc::clone(&self.io);
                 let cancel = Arc::clone(&cancel);
                 reads.push_back(SpawnedTask::spawn_blocking(move || {
-                    // A call dropped before this task began needs no copy.
-                    if cancel.load(Ordering::Acquire) {
-                        let _ = got_permit.send(());
-                        return Err(cancelled_err(0, 0));
-                    }
-                    // Dropped when this returns, after the read.
-                    let _prepared = match prepare {
-                        Some(prepare) => match prepare() {
-                            Ok(prepared) => Some(prepared),
-                            Err(e) => {
-                                // The next file may go: this one waits for
-                                // nothing more.
-                                let _ = got_permit.send(());
-                                return Err(e);
-                            }
-                        },
-                        None => None,
-                    };
                     let _permit = budget.acquire_blocking();
                     // The call may be gone; it no longer listens.
                     let _ = got_permit.send(());
@@ -531,36 +475,36 @@ impl GdalLoader {
                         return Err(cancelled_err(0, 0));
                     }
                     let _in_flight = io.enter();
-                    read_file(reqs, &cancel)
+                    read_file(file_reqs, &cancel)
                 }));
                 waiting = Some(permit_signal);
             }
-            if files_done && ready.is_empty() && reads.is_empty() && waiting.is_none() {
-                break;
-            }
             tokio::select! {
-                file = files.next(), if !files_done => match file {
-                    Some(file) => ready.push_back(file?),
-                    None => files_done = true,
-                },
-                read = reads.next(), if !reads.is_empty() => {
-                    let read = read
-                        .expect("guarded: reads is not empty")
-                        .map_err(|e| {
+                read = reads.next() => match read {
+                    Some(read) => {
+                        let read = read.map_err(|e| {
                             ArrowError::ExternalError(Box::new(
                                 sedona_common::sedona_internal_datafusion_err!(
                                     "GDAL raster loader task panicked: {e}"
                                 ),
                             ))
                         })?;
-                    for (req_idx, result) in
-                        read.map_err(|e| ArrowError::ExternalError(Box::new(e)))?
-                    {
-                        results[req_idx] = Some(result);
+                        for (req_idx, result) in
+                            read.map_err(|e| ArrowError::ExternalError(Box::new(e)))?
+                        {
+                            results[req_idx] = Some(result);
+                        }
                     }
-                }
-                // Resolves when the waiting task gets its permit, or ends
-                // without one (an error, or a panic).
+                    // Every task spawned so far has finished, so the one
+                    // that was waiting got its permit: start the next file,
+                    // if any.
+                    None => {
+                        if waiting.take().is_none() {
+                            break;
+                        }
+                    }
+                },
+                // Resolves when the waiting task gets its permit, or panics.
                 _ = async { waiting.as_mut().expect("guarded by the precondition").await },
                     if waiting.is_some() => waiting = None,
             }
@@ -618,7 +562,7 @@ fn native_window(view: &ViewEntries) -> Option<GdalWindow> {
 /// Read every requested band of one file, in request order, on the calling
 /// (blocking) thread. Returns each band's bytes tagged with its request
 /// index.
-fn read_file(
+pub(crate) fn read_file(
     reqs: Vec<(usize, OwnedGdalLoadRequest)>,
     cancel: &AtomicBool,
 ) -> DFResult<Vec<(usize, RasterLoadResult)>> {
@@ -739,7 +683,7 @@ mod tests {
     use super::*;
     use crate::gdal_common::with_gdal;
     use sedona_gdal::raster::types::Buffer as GdalBuffer;
-    use sedona_raster::io_budget::DEFAULT_RASTER_IO_CONCURRENCY;
+    use sedona_raster::io_budget::DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY;
     use sedona_raster::view_entries::{ViewEntries, ViewEntry};
     use sedona_schema::raster::BandDataType;
     use tempfile::TempDir;
@@ -896,77 +840,6 @@ mod tests {
         };
         let result = loader.load(&[&req]).await.unwrap();
         assert_eq!(result[0].bytes.len(), 6);
-    }
-
-    #[tokio::test]
-    async fn load_files_prepares_and_reads_files_out_of_order() {
-        // Each file exists only once its `prepare` has copied it into place,
-        // and is removed when the guard `prepare` returned is dropped.
-        struct RemoveOnDrop(std::path::PathBuf);
-        impl Drop for RemoveOnDrop {
-            fn drop(&mut self) {
-                // The failing call below may outlive the directory.
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        let tmp = TempDir::new().unwrap();
-        // Two sources of different sizes, so a swapped result shows.
-        let small = write_uint8_geotiff(&tmp, "small.tif"); // 3 x 2
-        let large = write_pattern_geotiff(&tmp, "large.tif", 4, 2);
-        let loader = GdalLoader::new();
-        let job = |name: &str, req_idx: usize| {
-            let (source, shape) = if req_idx == 0 {
-                (small.clone(), [2, 3])
-            } else {
-                (large.clone(), [2, 4])
-            };
-            let target = tmp.path().join(name);
-            let req = loader
-                .validate_one(&RasterLoadRequest {
-                    uri: target.to_str().unwrap(),
-                    dim_names: &["y", "x"],
-                    source_shape: &shape,
-                    view: &ViewEntries::identity_for_shape(&shape),
-                    data_type: BandDataType::UInt8,
-                })
-                .unwrap();
-            let prepare: FilePrepare = Box::new(move || {
-                // The failing call below may outlive the directory.
-                let _ = std::fs::copy(&source, &target);
-                Ok(Box::new(RemoveOnDrop(target)))
-            });
-            FileJob {
-                reqs: vec![(req_idx, req)],
-                prepare: Some(prepare),
-            }
-        };
-
-        // The second request's file arrives first; results go by index.
-        let files = futures::stream::iter([Ok(job("b.tif", 1)), Ok(job("a.tif", 0))]);
-        let results = loader.load_files(files, 2).await.unwrap();
-        assert_eq!(results[0].bytes.as_slice(), (0..6u8).collect::<Vec<_>>());
-        assert_eq!(results[1].bytes.as_slice(), (0..8u8).collect::<Vec<_>>());
-        assert!(!tmp.path().join("a.tif").exists());
-        assert!(!tmp.path().join("b.tif").exists());
-
-        // An error from the stream fails the call.
-        let files = futures::stream::iter([
-            Ok(job("c.tif", 0)),
-            Err(ArrowError::ComputeError("fetch failed".to_string())),
-        ]);
-        let err = loader.load_files(files, 2).await.unwrap_err();
-        assert!(err.to_string().contains("fetch failed"), "{err}");
-
-        // So does a failing `prepare`.
-        let failing = FileJob {
-            prepare: Some(Box::new(|| {
-                sedona_common::sedona_internal_err!("prepare failed")
-            })),
-            ..job("d.tif", 0)
-        };
-        let files = futures::stream::iter([Ok(failing)]);
-        let err = loader.load_files(files, 1).await.unwrap_err();
-        assert!(err.to_string().contains("prepare failed"), "{err}");
     }
 
     #[tokio::test]
@@ -1222,7 +1095,7 @@ mod tests {
     fn with_concurrency_clamps_to_at_least_one() {
         assert_eq!(
             GdalLoader::new().concurrency(),
-            DEFAULT_RASTER_IO_CONCURRENCY
+            DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY
         );
         assert_eq!(GdalLoader::new().with_concurrency(0).concurrency(), 1);
         assert_eq!(GdalLoader::new().with_concurrency(3).concurrency(), 3);
@@ -1262,7 +1135,7 @@ mod tests {
 
         // Serial and fanned-out must agree, and both must preserve request
         // order, including two bands of one file split around other files.
-        for concurrency in [1, DEFAULT_RASTER_IO_CONCURRENCY] {
+        for concurrency in [1, DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY] {
             let loader = GdalLoader::new().with_concurrency(concurrency);
             let results = loader
                 .load(&[&req_c2, &req_a, &req_b, &req_c1, &req_a])
@@ -1343,7 +1216,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut uris = write_many_geotiffs(&tmp, 12);
         uris.insert(5, "/nonexistent/path/to/file.tif#band=1".to_string());
-        for concurrency in [1, 4, DEFAULT_RASTER_IO_CONCURRENCY] {
+        for concurrency in [1, 4, DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY] {
             let loader = GdalLoader::new().with_concurrency(concurrency);
             let err = load_uris(&loader, &uris).await.unwrap_err();
             assert!(
@@ -1431,7 +1304,7 @@ mod tests {
                 .with_io_budget(budget.clone())
                 .install(&mut config.extensions);
             config
-                .set("sedona.raster.io_concurrency", &limit.to_string())
+                .set("sedona.raster.gdal_open_concurrency", &limit.to_string())
                 .unwrap();
             let config = Arc::new(config);
             let kernel = Arc::new(RsFromPath::default());
@@ -1516,7 +1389,9 @@ mod tests {
         RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
             .with_io_budget(budget.clone())
             .install(&mut config.extensions);
-        config.set("sedona.raster.io_concurrency", "1").unwrap();
+        config
+            .set("sedona.raster.gdal_open_concurrency", "1")
+            .unwrap();
         assert_eq!(budget.limit(), 1);
         // Held elsewhere, so both the load and `RS_FromPath` have to wait.
         let held = budget.try_acquire().unwrap();

@@ -24,6 +24,7 @@ pub mod chunk_cache;
 pub mod chunk_codec;
 pub mod display;
 pub mod error;
+pub mod fetch_limits;
 pub mod geo_transform;
 pub mod io_budget;
 pub mod raster_loader;

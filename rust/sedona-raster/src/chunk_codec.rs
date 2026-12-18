@@ -39,14 +39,14 @@ use arrow_schema::ArrowError;
 use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion_execution::object_store::ObjectStoreRegistry;
-use futures::{StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use object_store::path::Path as ObjectPath;
-use object_store::{GetOptions, ObjectStore};
+use object_store::{GetOptions, GetResult, ObjectStore};
 use sedona_schema::raster::BandDataType;
 use url::Url;
 
 use crate::chunk::{BandChunk, ETAG_CHECKSUM_PREFIX, decode_chunk};
-use crate::io_budget::RasterIoBudget;
+use crate::fetch_limits::{ByteReservation, FetchLimits};
 use crate::raster_loader::RasterLoadResult;
 use crate::view_entries::ViewEntries;
 
@@ -99,20 +99,24 @@ pub trait ChunkCodec: Send + Sync + fmt::Debug {
 
 /// The session's means of reading objects, handed to every
 /// [`ChunkCodec`] call: its object stores, resolved by URL as DataFusion
-/// resolves table locations, and its budget of blocking raster I/O.
+/// resolves table locations, read under the session's [`FetchLimits`].
 #[derive(Clone)]
 pub struct ChunkIo {
     stores: Arc<dyn ObjectStoreRegistry>,
-    budget: RasterIoBudget,
+    limits: FetchLimits,
     max_fetch_bytes: u64,
 }
 
+/// How many chunks one call fetches ahead of the one it is decoding (see
+/// [`fetch_ahead`]).
+pub const READ_AHEAD: usize = 2;
+
 impl ChunkIo {
-    /// Read through `stores`; blocking readers share `budget`.
-    pub fn new(stores: Arc<dyn ObjectStoreRegistry>, budget: RasterIoBudget) -> Self {
+    /// Read through `stores` under `limits`.
+    pub fn new(stores: Arc<dyn ObjectStoreRegistry>, limits: FetchLimits) -> Self {
         Self {
             stores,
-            budget,
+            limits,
             max_fetch_bytes: MAX_CHUNK_FETCH_BYTES,
         }
     }
@@ -123,24 +127,16 @@ impl ChunkIo {
         self
     }
 
-    /// The budget a blocking reader takes a permit of per file it reads
-    /// (see [`crate::io_budget`]). [`Self::fetch`] reads asynchronously
-    /// and takes none: the budget has no async wait, by design.
-    pub fn budget(&self) -> &RasterIoBudget {
-        &self.budget
-    }
-
-    /// The most fetches one `load` call keeps in flight at once: the
-    /// budget's limit (`sedona.raster.io_concurrency`). It bounds the bytes
-    /// a call holds before decoding, not fetches across the session; each
-    /// partition's calls get their own.
-    pub fn fetch_concurrency(&self) -> usize {
-        self.budget.limit().max(1)
+    /// The limits every read through this takes part in.
+    pub fn limits(&self) -> &FetchLimits {
+        &self.limits
     }
 
     /// The session's store for `uri` and the object's path within it. A
     /// bare path is a local file. A URL with a query or a fragment is an
-    /// error: an object key's `?` or `#` must be percent-encoded.
+    /// error: an object key's `?` or `#` must be percent-encoded. Each read
+    /// through the store takes one of the session's request slots
+    /// ([`FetchLimits::limit_store`]).
     pub fn store(&self, uri: &str) -> Result<(Arc<dyn ObjectStore>, ObjectPath), ArrowError> {
         let url = parse_uri(uri)?;
         if url.query().is_some() || url.fragment().is_some() {
@@ -155,7 +151,7 @@ impl ChunkIo {
             .map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
         let path = ObjectPath::from_url_path(url.path())
             .map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
-        Ok((store, path))
+        Ok((self.limits.limit_store(store), path))
     }
 
     /// The chunk's encoded bytes: its `inline` bytes, or the `offset` and
@@ -164,71 +160,267 @@ impl ChunkIo {
     /// before any bytes are read. A chunk whose `checksum` is `ETAG:<etag>`
     /// is read only if the object still has that etag (`If-Match`), so an
     /// object replaced at the same uri is an error rather than other bytes.
-    pub async fn fetch(&self, chunk: &BandChunk<'_>) -> Result<Bytes, ArrowError> {
+    ///
+    /// A read reserves its bytes from the session's buffer budget before
+    /// reading the body (a range before it is requested, a whole object
+    /// once its size is known) and holds them in the returned
+    /// [`FetchedChunk`]: drop it once its bytes are decoded. The request
+    /// runs in its own task, so it finishes, and gives its request slot
+    /// back, whether or not this future is polled; dropping this future
+    /// stops it. Inline bytes reserve nothing.
+    pub async fn fetch(&self, chunk: &BandChunk<'_>) -> Result<FetchedChunk, ArrowError> {
         chunk
             .validate()
             .map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?;
         if let Some(inline) = chunk.inline {
-            return Ok(Bytes::copy_from_slice(inline));
+            return Ok(FetchedChunk {
+                bytes: Bytes::copy_from_slice(inline),
+                reservation: None,
+            });
         }
         let uri = chunk
             .uri
             .expect("validated: a chunk without inline bytes has a uri");
         let (store, path) = self.store(uri)?;
-        let range = byte_range(chunk);
-        let too_large = |size: u64| {
-            ArrowError::InvalidArgumentError(format!(
-                "chunk '{uri}' is {size} bytes, more than the {} a chunk may be \
-                 fetched with; reference a byte range of it instead",
-                self.max_fetch_bytes
-            ))
+        let read = ObjectRead {
+            uri: uri.to_string(),
+            range: byte_range(chunk),
+            etag: chunk
+                .checksum
+                .and_then(|checksum| checksum.strip_prefix(ETAG_CHECKSUM_PREFIX))
+                .map(str::to_string),
+            max_fetch_bytes: self.max_fetch_bytes,
         };
-        if let Some(range) = &range
+        if let Some(range) = &read.range
             && range.end - range.start > self.max_fetch_bytes
         {
-            return Err(too_large(range.end - range.start));
+            return Err(read.too_large(range.end - range.start));
         }
-        let etag = chunk
-            .checksum
-            .and_then(|checksum| checksum.strip_prefix(ETAG_CHECKSUM_PREFIX));
-        let options = GetOptions::default()
-            .with_if_match(etag)
-            .with_range(range.clone());
-        let read = match store.get_opts(&path, options).await {
-            Ok(result) if range.is_none() && result.meta.size > self.max_fetch_bytes => {
-                return Err(too_large(result.meta.size));
-            }
-            Ok(result) => result.bytes().await,
-            Err(e) => Err(e),
-        };
-        let bytes = read.map_err(|e| match (e, etag) {
-            (object_store::Error::Precondition { .. }, Some(etag)) => {
-                ArrowError::InvalidArgumentError(format!(
-                    "chunk '{uri}' has changed since it was referenced: its etag \
-                     is no longer '{etag}'"
-                ))
-            }
-            (e, _) => ArrowError::ExternalError(Box::new(e)),
-        })?;
-        if let Some(range) = range
-            && bytes.len() as u64 != range.end - range.start
-        {
-            return Err(ArrowError::InvalidArgumentError(format!(
-                "chunk range {range:?} of '{uri}' returned {} bytes; the object ends \
-                 before the range does",
-                bytes.len()
-            )));
-        }
-        Ok(bytes)
+        let limits = self.limits.clone();
+        AbortOnDrop(tokio::spawn(
+            async move { read.run(store, path, limits).await },
+        ))
+        .await
+        .map_err(|e| ArrowError::ExternalError(Box::new(e)))?
     }
 }
 
 impl fmt::Debug for ChunkIo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChunkIo")
-            .field("budget", &self.budget)
+            .field("limits", &self.limits)
             .finish_non_exhaustive()
     }
+}
+
+/// A chunk's fetched bytes and the part of the session's buffer budget
+/// they hold, returned when this is dropped.
+#[derive(Debug)]
+pub struct FetchedChunk {
+    bytes: Bytes,
+    reservation: Option<ByteReservation>,
+}
+
+impl FetchedChunk {
+    /// The fetched bytes.
+    pub fn bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+
+    /// How many bytes of the session's buffer budget this holds.
+    pub fn reserved_bytes(&self) -> usize {
+        self.reservation.as_ref().map_or(0, ByteReservation::bytes)
+    }
+
+    /// Take the bytes out, keeping the reservation, for a reader that copies
+    /// them somewhere they stay until it is done (GDAL's memory).
+    pub fn take_bytes(&mut self) -> Bytes {
+        std::mem::take(&mut self.bytes)
+    }
+}
+
+impl std::ops::Deref for FetchedChunk {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// One object read, moved into the task that runs it.
+struct ObjectRead {
+    uri: String,
+    range: Option<Range<u64>>,
+    etag: Option<String>,
+    max_fetch_bytes: u64,
+}
+
+impl ObjectRead {
+    async fn run(
+        self,
+        store: Arc<dyn ObjectStore>,
+        path: ObjectPath,
+        limits: FetchLimits,
+    ) -> Result<FetchedChunk, ArrowError> {
+        // A range's size is known up front, so its bytes are reserved before
+        // a request slot is taken.
+        let reserved = match &self.range {
+            Some(range) => Some(limits.reserve_bytes(range.end - range.start).await),
+            None => None,
+        };
+        let options = GetOptions::default()
+            .with_if_match(self.etag.clone())
+            .with_range(self.range.clone());
+        let result = store
+            .get_opts(&path, options)
+            .await
+            .map_err(|e| self.read_error(e))?;
+        let (result, reservation) = match reserved {
+            Some(reservation) => (result, reservation),
+            None if result.meta.size > self.max_fetch_bytes => {
+                return Err(self.too_large(result.meta.size));
+            }
+            // A whole object's size is known once its headers arrive. Its
+            // bytes are reserved before its body is read, without waiting
+            // while the response holds a request slot (see
+            // `crate::fetch_limits`).
+            None => match limits.try_reserve_bytes(result.meta.size) {
+                Some(reservation) => (result, reservation),
+                None => self.read_again(store, &path, result, &limits).await?,
+            },
+        };
+        let bytes = result.bytes().await.map_err(|e| self.read_error(e))?;
+        if let Some(range) = &self.range
+            && bytes.len() as u64 != range.end - range.start
+        {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "chunk range {range:?} of '{}' returned {} bytes; the object ends \
+                 before the range does",
+                self.uri,
+                bytes.len()
+            )));
+        }
+        Ok(FetchedChunk {
+            bytes,
+            reservation: Some(reservation),
+        })
+    }
+
+    /// A whole object whose bytes could not be reserved when `first`
+    /// arrived: give up `first` and its request slot, wait for the bytes,
+    /// then read the same version of the object (its etag, or failing that
+    /// its modification time) as a range of the size `first` reported.
+    async fn read_again(
+        &self,
+        store: Arc<dyn ObjectStore>,
+        path: &ObjectPath,
+        first: GetResult,
+        limits: &FetchLimits,
+    ) -> Result<(GetResult, ByteReservation), ArrowError> {
+        let size = first.meta.size;
+        let version = self.etag.clone().or_else(|| first.meta.e_tag.clone());
+        let modified = first.meta.last_modified;
+        drop(first);
+        let reservation = limits.reserve_bytes(size).await;
+        let mut options = GetOptions::default()
+            .with_if_match(version.clone())
+            .with_range(Some(0..size));
+        if version.is_none() {
+            options.if_unmodified_since = Some(modified);
+        }
+        let result = store.get_opts(path, options).await.map_err(|e| match e {
+            object_store::Error::Precondition { .. } if self.etag.is_none() => {
+                ArrowError::InvalidArgumentError(format!(
+                    "chunk '{}' changed while it was being read",
+                    self.uri
+                ))
+            }
+            e => self.read_error(e),
+        })?;
+        if result.meta.size != size {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "chunk '{}' changed while it was being read",
+                self.uri
+            )));
+        }
+        Ok((result, reservation))
+    }
+
+    fn too_large(&self, size: u64) -> ArrowError {
+        ArrowError::InvalidArgumentError(format!(
+            "chunk '{}' is {size} bytes, more than the {} a chunk may be \
+             fetched with; reference a byte range of it instead",
+            self.uri, self.max_fetch_bytes
+        ))
+    }
+
+    fn read_error(&self, e: object_store::Error) -> ArrowError {
+        match (e, &self.etag) {
+            (object_store::Error::Precondition { .. }, Some(etag)) => {
+                ArrowError::InvalidArgumentError(format!(
+                    "chunk '{}' has changed since it was referenced: its etag \
+                     is no longer '{etag}'",
+                    self.uri
+                ))
+            }
+            (e, _) => ArrowError::ExternalError(Box::new(e)),
+        }
+    }
+}
+
+/// A spawned task, aborted when this is dropped.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Future for AbortOnDrop<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Fetch `chunks`, at most [`READ_AHEAD`] ahead of the one the caller is
+/// working on, yielding each with its index in `chunks` as it arrives,
+/// whatever the order. The caller decodes one chunk at a time between
+/// polls and drops it when done.
+///
+/// While the caller decodes, the fetches already started go on (each runs
+/// in its own task); new ones start when the caller next polls. So a call
+/// holds at most `READ_AHEAD + 1` chunks' reservations: the one being
+/// decoded and those fetched or in flight behind it. Keeping each call's
+/// read-ahead short leaves the session's buffer budget to be shared
+/// between calls, so one partition cannot hold it all while others have
+/// nothing to decode.
+pub fn fetch_ahead<'a>(
+    io: &'a ChunkIo,
+    chunks: Vec<BandChunk<'a>>,
+) -> impl Stream<Item = Result<(usize, FetchedChunk), ArrowError>> + 'a {
+    // Futures do nothing until polled, so building them all up front
+    // starts no fetch early.
+    let fetches: Vec<_> = chunks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, chunk)| fetch_indexed(io, idx, chunk))
+        .collect();
+    futures::stream::iter(fetches).buffer_unordered(READ_AHEAD + 1)
+}
+
+/// `chunk`'s fetch tagged with its index.
+async fn fetch_indexed(
+    io: &ChunkIo,
+    idx: usize,
+    chunk: BandChunk<'_>,
+) -> Result<(usize, FetchedChunk), ArrowError> {
+    io.fetch(&chunk).await.map(|fetched| (idx, fetched))
 }
 
 /// The `offset..offset + size` range of a validated chunk, if it has one.
@@ -283,49 +475,43 @@ impl ChunkCodec for StandardCodecs {
         reqs: &[&ChunkLoadRequest<'_>],
         io: &ChunkIo,
     ) -> Result<Vec<RasterLoadResult>, ArrowError> {
-        // At most `fetch_concurrency` chunks are fetched or decoding at
-        // once. Decoding (decompression) runs on the blocking pool. A load
-        // gives its slot back as soon as it finishes, whatever order the
-        // loads finish in, so a slow fetch holds only its own slot; results
-        // are placed by request index. Futures do nothing until polled, so
-        // building them all up front starts no work early.
-        let loads: Vec<_> = reqs
-            .iter()
-            .enumerate()
-            .map(|(idx, req)| indexed(idx, fetch_and_decode(req, io)))
-            .collect();
-        let mut finished = futures::stream::iter(loads).buffer_unordered(io.fetch_concurrency());
+        // Chunks are fetched a few ahead (`fetch_ahead`) and decoded one at
+        // a time on the blocking pool, in the order they arrive; results
+        // are placed by request index. A chunk's reservation goes once it
+        // is decoded.
+        let chunks: Vec<BandChunk<'_>> = reqs.iter().map(|req| req.chunk).collect();
+        let mut fetched = std::pin::pin!(fetch_ahead(io, chunks));
         let mut results: Vec<Option<RasterLoadResult>> = reqs.iter().map(|_| None).collect();
-        while let Some((idx, result)) = finished.try_next().await? {
-            results[idx] = Some(result);
+        while let Some((idx, chunk)) = fetched.try_next().await? {
+            results[idx] = Some(decode(reqs[idx], chunk).await?);
         }
         Ok(results
             .into_iter()
-            .map(|result| result.expect("every load finished or the call returned its error"))
+            .map(|result| result.expect("every chunk was fetched or the call returned its error"))
             .collect())
     }
 }
 
-/// `load`'s result tagged with its request index.
-async fn indexed<T>(
-    idx: usize,
-    load: impl Future<Output = Result<T, ArrowError>>,
-) -> Result<(usize, T), ArrowError> {
-    load.await.map(|result| (idx, result))
-}
-
-/// Fetch one request's chunk and decode it on the blocking pool.
-async fn fetch_and_decode(
+/// Decode one request's fetched chunk on the blocking pool, then let its
+/// reservation go.
+async fn decode(
     req: &ChunkLoadRequest<'_>,
-    io: &ChunkIo,
+    chunk: FetchedChunk,
 ) -> Result<RasterLoadResult, ArrowError> {
-    let bytes = io.fetch(&req.chunk).await?;
     let codecs = req.codecs.to_string();
     let shape = req.source_shape.to_vec();
     let data_type = req.data_type;
     let fill_value = req.fill_value.map(<[u8]>::to_vec);
     let decoded = tokio::task::spawn_blocking(move || {
-        decode_chunk(&codecs, &bytes, &shape, data_type, fill_value.as_deref())
+        let decoded = decode_chunk(
+            &codecs,
+            chunk.bytes(),
+            &shape,
+            data_type,
+            fill_value.as_deref(),
+        );
+        drop(chunk);
+        decoded
     })
     .await
     .map_err(|e| ArrowError::ExternalError(Box::new(e)))?
@@ -354,7 +540,7 @@ mod tests {
         let file_url = Url::from_file_path(path).unwrap().to_string();
         let io = ChunkIo::new(
             Arc::new(DefaultObjectStoreRegistry::new()),
-            RasterIoBudget::default(),
+            FetchLimits::default(),
         );
 
         for uri in [path, file_url.as_str()] {
@@ -441,7 +627,7 @@ mod tests {
         let path = path.to_str().unwrap();
         let io = ChunkIo::new(
             Arc::new(DefaultObjectStoreRegistry::new()),
-            RasterIoBudget::new(1),
+            FetchLimits::new(1, 1 << 20),
         );
         let (store, object) = io.store(path).unwrap();
         let etag = store.head(&object).await.unwrap().e_tag.unwrap();
@@ -484,8 +670,8 @@ mod tests {
         let path = path.to_str().unwrap();
         let io = ChunkIo::new(
             Arc::new(DefaultObjectStoreRegistry::new()),
-            // One fetch in flight at a time; results still come back in order.
-            RasterIoBudget::new(1),
+            // One request in flight at a time; results still come back in order.
+            FetchLimits::new(1, 1 << 20),
         );
         let codecs = r#"[{"name":"bytes","configuration":{"endian":"little"}}]"#;
         let view = ViewEntries::identity_for_shape(&[2, 2]);
@@ -528,11 +714,29 @@ mod tests {
     }
 
     /// An in-memory store whose GET of `slow` waits until `last` has been
-    /// requested.
+    /// requested, and whose GETs of `held/...` wait until released.
     #[derive(Debug)]
     struct GatedStore {
         inner: object_store::memory::InMemory,
         last_requested: tokio::sync::Notify,
+        released: tokio::sync::Semaphore,
+        delay: std::time::Duration,
+    }
+
+    impl GatedStore {
+        fn new() -> Self {
+            Self {
+                inner: object_store::memory::InMemory::new(),
+                last_requested: tokio::sync::Notify::new(),
+                released: tokio::sync::Semaphore::new(0),
+                delay: std::time::Duration::ZERO,
+            }
+        }
+
+        fn release(&self) {
+            self.released
+                .add_permits(tokio::sync::Semaphore::MAX_PERMITS / 2);
+        }
     }
 
     impl fmt::Display for GatedStore {
@@ -568,8 +772,12 @@ mod tests {
             match location.as_ref() {
                 "slow" => self.last_requested.notified().await,
                 "last" => self.last_requested.notify_one(),
+                held if held.starts_with("held/") => {
+                    let _ = self.released.acquire().await.unwrap();
+                }
                 _ => {}
             }
+            tokio::time::sleep(self.delay).await;
             self.inner.get_opts(location, options).await
         }
 
@@ -605,49 +813,304 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn standard_codecs_do_not_hold_finished_loads_behind_a_slow_one() {
-        let store = Arc::new(GatedStore {
-            inner: object_store::memory::InMemory::new(),
-            last_requested: tokio::sync::Notify::new(),
-        });
-        for (name, value) in [("slow", 1u8), ("fast", 2), ("last", 3)] {
+    const BYTES_CODECS: &str = r#"[{"name":"bytes","configuration":{"endian":"little"}}]"#;
+
+    /// `store` at memory://gated, read under `limits`.
+    fn gated_io(store: Arc<GatedStore>, limits: FetchLimits) -> ChunkIo {
+        let registry = DefaultObjectStoreRegistry::new();
+        registry.register_store(&Url::parse("memory://gated").unwrap(), store);
+        ChunkIo::new(Arc::new(registry), limits)
+    }
+
+    /// Write a `size`-byte object at each of `names`, every byte `value`.
+    async fn put_all(store: &GatedStore, names: &[String], size: usize) {
+        for (value, name) in names.iter().enumerate() {
             store
-                .put(&ObjectPath::from(name), vec![value].into())
+                .put(
+                    &ObjectPath::from(name.as_str()),
+                    vec![value as u8; size].into(),
+                )
                 .await
                 .unwrap();
         }
-        let registry = DefaultObjectStoreRegistry::new();
-        registry.register_store(&Url::parse("memory://gated").unwrap(), store);
-        // Two loads at a time. `slow` finishes only once `last` has been
-        // requested, which needs the slot `fast` gives back on finishing.
-        let io = ChunkIo::new(Arc::new(registry), RasterIoBudget::new(2));
-        let codecs = r#"[{"name":"bytes","configuration":{"endian":"little"}}]"#;
+    }
+
+    /// `UInt8` requests for all of each of `uris`, a `shape[0]`-byte range,
+    /// so each reserves its bytes before it is requested.
+    fn byte_requests<'a>(
+        uris: &'a [String],
+        shape: &'a [i64],
+        view: &'a ViewEntries,
+    ) -> Vec<ChunkLoadRequest<'a>> {
+        uris.iter()
+            .map(|uri| ChunkLoadRequest {
+                chunk: BandChunk {
+                    uri: Some(uri),
+                    offset: Some(0),
+                    size: Some(shape[0]),
+                    ..Default::default()
+                },
+                codecs: BYTES_CODECS,
+                dim_names: &["x"],
+                source_shape: shape,
+                view,
+                data_type: BandDataType::UInt8,
+                fill_value: None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn standard_codecs_do_not_hold_finished_loads_behind_a_slow_one() {
+        let store = Arc::new(GatedStore::new());
+        let names: Vec<String> = ["slow", "fast", "mid", "last"].map(String::from).into();
+        put_all(&store, &names, 1).await;
+        // `slow` finishes only once `last` has been requested, which needs
+        // the read-ahead room `fast` gives back once it is decoded.
+        let io = gated_io(store, FetchLimits::default());
+        let uris: Vec<String> = names
+            .iter()
+            .map(|n| format!("memory://gated/{n}"))
+            .collect();
         let view = ViewEntries::identity_for_shape(&[1]);
-        let request = |uri| ChunkLoadRequest {
-            chunk: BandChunk::whole_object(uri),
-            codecs,
-            dim_names: &["x"],
-            source_shape: &[1],
-            view: &view,
-            data_type: BandDataType::UInt8,
-            fill_value: None,
-        };
-        let (slow, fast, last) = (
-            request("memory://gated/slow"),
-            request("memory://gated/fast"),
-            request("memory://gated/last"),
-        );
+        let reqs = byte_requests(&uris, &[1], &view);
+        let reqs: Vec<_> = reqs.iter().collect();
 
         let results = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            StandardCodecs.load(&[&slow, &fast, &last], &io),
+            StandardCodecs.load(&reqs, &io),
         )
         .await
-        .expect("a finished load gave its slot back")
+        .expect("a decoded chunk gave its read-ahead room back")
         .unwrap();
         let bytes: Vec<&[u8]> = results.iter().map(|r| r.bytes.as_slice()).collect();
-        assert_eq!(bytes, [[1u8].as_slice(), &[2], &[3]]);
+        assert_eq!(bytes, [[0u8].as_slice(), &[1], &[2], &[3]]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_loads_share_the_session_limits() {
+        // 32 objects of 1 KiB, loaded by 8 calls of 4 at once, under 3
+        // requests and 5 KiB of the session's buffer.
+        let mut store = GatedStore::new();
+        store.delay = std::time::Duration::from_millis(5);
+        let store = Arc::new(store);
+        let names: Vec<String> = (0..32).map(|i| format!("tile{i}")).collect();
+        put_all(&store, &names, 1024).await;
+        let limits = FetchLimits::new(3, 5 * 1024);
+        let io = gated_io(store, limits.clone());
+        let uris: Vec<String> = names
+            .iter()
+            .map(|n| format!("memory://gated/{n}"))
+            .collect();
+        let view = ViewEntries::identity_for_shape(&[1024]);
+        let reqs = byte_requests(&uris, &[1024], &view);
+
+        let calls = reqs.chunks(4).map(|batch| {
+            let batch: Vec<_> = batch.iter().collect();
+            let io = io.clone();
+            async move { StandardCodecs.load(&batch, &io).await }
+        });
+        let results = futures::future::try_join_all(calls).await.unwrap();
+        for (i, result) in results.iter().flatten().enumerate() {
+            assert_eq!(result.bytes.as_slice(), vec![i as u8; 1024]);
+        }
+        // The calls together wanted more of both, and got only these.
+        assert_eq!(limits.peak_requests(), 3);
+        assert_eq!(limits.peak_reserved_bytes(), 5 * 1024);
+        // Every reservation was returned once its chunk was decoded.
+        assert_eq!(limits.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn one_call_reads_only_a_few_chunks_ahead() {
+        let store = Arc::new(GatedStore::new());
+        let names: Vec<String> = (0..20).map(|i| format!("tile{i}")).collect();
+        put_all(&store, &names, 100).await;
+        let limits = FetchLimits::new(64, 1 << 20);
+        let io = gated_io(store, limits.clone());
+        let uris: Vec<String> = names
+            .iter()
+            .map(|n| format!("memory://gated/{n}"))
+            .collect();
+        let view = ViewEntries::identity_for_shape(&[100]);
+        let reqs = byte_requests(&uris, &[100], &view);
+        let reqs: Vec<_> = reqs.iter().collect();
+
+        StandardCodecs.load(&reqs, &io).await.unwrap();
+        // The chunk being decoded and READ_AHEAD behind it, however much
+        // of the budget is free.
+        assert!(
+            limits.peak_reserved_bytes() <= (READ_AHEAD + 1) * 100,
+            "{}",
+            limits.peak_reserved_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn loads_that_together_want_more_than_the_budget_both_finish() {
+        // Each call alone fits in the budget of 2 chunks a few times over in
+        // read-ahead; together they want 6 chunks' bytes at once.
+        let store = Arc::new(GatedStore::new());
+        let names: Vec<String> = (0..12).map(|i| format!("tile{i}")).collect();
+        put_all(&store, &names, 100).await;
+        let limits = FetchLimits::new(64, 200);
+        let io = gated_io(store, limits.clone());
+        let uris: Vec<String> = names
+            .iter()
+            .map(|n| format!("memory://gated/{n}"))
+            .collect();
+        let view = ViewEntries::identity_for_shape(&[100]);
+        let reqs = byte_requests(&uris, &[100], &view);
+        let (first, second): (Vec<_>, Vec<_>) =
+            reqs.iter().enumerate().partition(|(i, _)| i % 2 == 0);
+        let first: Vec<_> = first.into_iter().map(|(_, r)| r).collect();
+        let second: Vec<_> = second.into_iter().map(|(_, r)| r).collect();
+
+        let (a, b) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            futures::future::join(
+                StandardCodecs.load(&first, &io),
+                StandardCodecs.load(&second, &io),
+            ),
+        )
+        .await
+        .expect("neither call waits forever on the other's reservations");
+        assert_eq!(a.unwrap().len(), 6);
+        assert_eq!(b.unwrap().len(), 6);
+        assert_eq!(limits.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_call_still_gets_bytes_while_another_holds_a_long_batch_and_cancelling_returns_them()
+    {
+        // The long call's reads hang. It may take only READ_AHEAD + 1 of the
+        // budget's 4 chunks, so a second call still gets one.
+        let store = Arc::new(GatedStore::new());
+        let held: Vec<String> = (0..10).map(|i| format!("held/{i}")).collect();
+        put_all(&store, &held, 100).await;
+        put_all(&store, &["free".to_string()], 100).await;
+        let limits = FetchLimits::new(64, 400);
+        let io = gated_io(Arc::clone(&store), limits.clone());
+        let view = ViewEntries::identity_for_shape(&[100]);
+        let held_uris: Vec<String> = held.iter().map(|n| format!("memory://gated/{n}")).collect();
+        let held_reqs = byte_requests(&held_uris, &[100], &view);
+        let held_reqs: Vec<_> = held_reqs.iter().collect();
+        let free_uri = ["memory://gated/free".to_string()];
+        let free_reqs = byte_requests(&free_uri, &[100], &view);
+
+        let mut long = Box::pin(StandardCodecs.load(&held_reqs, &io));
+        // Let the long call start its reads.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), long.as_mut())
+                .await
+                .is_err()
+        );
+        let short = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            StandardCodecs.load(&[&free_reqs[0]], &io),
+        )
+        .await
+        .expect("the long call left room in the budget")
+        .unwrap();
+        assert_eq!(short[0].bytes.as_slice(), [0u8; 100]);
+
+        // Dropping the long call stops its reads and returns their slots and
+        // reservations, even though the store never answered them.
+        drop(long);
+        for _ in 0..100 {
+            if limits.in_flight_requests() == 0 && limits.reserved_bytes() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(limits.in_flight_requests(), 0);
+        assert_eq!(limits.reserved_bytes(), 0);
+        store.release();
+    }
+
+    /// Whether `future` is still pending after a short while.
+    async fn pending<T>(future: impl Future<Output = T>) -> bool {
+        tokio::time::timeout(std::time::Duration::from_millis(50), future)
+            .await
+            .is_err()
+    }
+
+    #[tokio::test]
+    async fn a_whole_object_waits_for_bytes_without_holding_a_request_slot() {
+        // One request slot, 100 bytes, 50 held elsewhere. A 40-byte range
+        // reserves its bytes and queues for the slot behind a 60-byte whole
+        // object, which learns its size only once it has the slot and then
+        // cannot reserve it. Waiting with its response open would hold the
+        // slot the range needs, while the range holds bytes it needs.
+        let store = Arc::new(GatedStore::new());
+        for (name, value, size) in [("blocker", 0u8, 1), ("whole", 7, 60), ("part", 8, 40)] {
+            store
+                .put(&ObjectPath::from(name), vec![value; size].into())
+                .await
+                .unwrap();
+        }
+        let limits = FetchLimits::new(1, 100);
+        let io = gated_io(store, limits.clone());
+        let held = limits.reserve_bytes(50).await;
+        let (blocker_store, blocker_path) = io.store("memory://gated/blocker").unwrap();
+        let blocker = blocker_store.get(&blocker_path).await.unwrap();
+
+        let whole_chunk = BandChunk::whole_object("memory://gated/whole");
+        let mut whole = Box::pin(io.fetch(&whole_chunk));
+        assert!(pending(whole.as_mut()).await, "queued for the slot");
+        let part_chunk = BandChunk {
+            uri: Some("memory://gated/part"),
+            offset: Some(0),
+            size: Some(40),
+            ..Default::default()
+        };
+        let mut part = Box::pin(io.fetch(&part_chunk));
+        assert!(
+            pending(part.as_mut()).await,
+            "reserved, queued for the slot"
+        );
+        assert_eq!(limits.reserved_bytes(), 90);
+
+        drop(blocker);
+        let part = tokio::time::timeout(std::time::Duration::from_secs(10), part)
+            .await
+            .expect("the whole object gave its request slot back")
+            .unwrap();
+        assert_eq!(&part[..], [8u8; 40]);
+        drop((part, held));
+        let whole = tokio::time::timeout(std::time::Duration::from_secs(10), whole)
+            .await
+            .expect("the whole object gets its bytes once they are free")
+            .unwrap();
+        assert_eq!(&whole[..], [7u8; 60]);
+        assert_eq!(whole.reserved_bytes(), 60);
+    }
+
+    #[tokio::test]
+    async fn a_whole_object_read_again_fails_if_it_changed_meanwhile() {
+        let store = Arc::new(GatedStore::new());
+        store
+            .put(&ObjectPath::from("whole"), vec![1u8; 60].into())
+            .await
+            .unwrap();
+        let limits = FetchLimits::new(4, 100);
+        let io = gated_io(Arc::clone(&store), limits.clone());
+        let held = limits.reserve_bytes(50).await;
+        let whole = BandChunk::whole_object("memory://gated/whole");
+        let mut whole = Box::pin(io.fetch(&whole));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), whole.as_mut())
+                .await
+                .is_err()
+        );
+        // Replaced while the read waited for its bytes.
+        store
+            .put(&ObjectPath::from("whole"), vec![2u8; 60].into())
+            .await
+            .unwrap();
+        drop(held);
+        let err = whole.await.unwrap_err().to_string();
+        assert!(err.contains("changed"), "{err}");
     }
 
     #[derive(Debug)]

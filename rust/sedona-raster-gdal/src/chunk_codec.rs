@@ -31,19 +31,19 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arrow_schema::ArrowError;
 use async_trait::async_trait;
 use datafusion_common::DataFusionError;
-use futures::StreamExt;
+use datafusion_common_runtime::SpawnedTask;
+use futures::TryStreamExt;
 use sedona_raster::chunk::{GDAL_CODEC, parse_codecs};
-use sedona_raster::chunk_codec::{ChunkCodec, ChunkIo, ChunkLoadRequest};
+use sedona_raster::chunk_codec::{ChunkCodec, ChunkIo, ChunkLoadRequest, fetch_ahead};
 use sedona_raster::raster_loader::RasterLoadResult;
-use tokio::sync::Semaphore;
 
 use crate::gdal_common::with_gdal;
-use crate::raster_loader::{FileJob, FilePrepare, GdalLoader, ReadShape};
+use crate::raster_loader::{CancelOnDrop, GdalLoader, ReadShape, read_file};
 
 /// Loads `sedona.gdal` bands. See the [module docs](self).
 #[derive(Debug, Default)]
@@ -173,54 +173,64 @@ impl ChunkCodec for GdalCodec {
             )?));
         }
 
-        // Each file is fetched, then created in GDAL's memory and read on
-        // its own blocking thread as soon as it arrives, so a slow fetch
-        // delays only its own file. `load_files` keeps at most one thread of
-        // this call waiting for the I/O budget. A file holds a permit of
-        // `held` from before its fetch until its read has returned and its
-        // `/vsimem/` copy is unlinked, so the call holds at most
-        // `fetch_concurrency` files' bytes, fetched or being read.
-        // At most one permit per file: the setting may be far larger than
-        // any batch (or than a semaphore can hold).
-        let fetch_concurrency = io.fetch_concurrency().min(chunks.len().max(1));
-        let held = Arc::new(Semaphore::new(fetch_concurrency));
-        let mut files = Vec::with_capacity(chunks.len());
-        for ((chunk, path), member_idxs) in chunks.into_iter().zip(paths).zip(members) {
-            let file_reqs: Vec<_> = member_idxs
-                .into_iter()
-                .map(|i| (i, reads[i].take().expect("each request reads one file")))
-                .collect();
-            let held = Arc::clone(&held);
-            files.push(async move {
-                let permit = held
-                    .acquire_owned()
-                    .await
-                    .map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
-                let bytes = io.fetch(&chunk).await?;
-                // Copying the bytes into GDAL's memory blocks, so it runs on
-                // the file's blocking thread. The bytes go once copied; the
-                // `/vsimem/` file and the permit go when the read returns.
-                let prepare: FilePrepare = Box::new(move || {
-                    with_gdal(|gdal| {
-                        gdal.create_mem_file(&path, &bytes)
-                            .map_err(|e| DataFusionError::External(Box::new(e)))
-                    })?;
-                    drop(bytes);
-                    Ok(Box::new((MemFiles(vec![path]), permit)))
-                });
-                Ok(FileJob {
-                    reqs: file_reqs,
-                    prepare: Some(prepare),
-                })
+        // Files are fetched a few ahead (`fetch_ahead`) and read one at a
+        // time on the blocking pool, in the order they arrive: each is
+        // copied into GDAL's memory, its windows read, and its copy
+        // unlinked. Its reservation of the session's buffer goes once that
+        // is done. GDAL opens nothing outside memory here, so no permit of
+        // the GDAL I/O budget is taken.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancel));
+        let mut file_reqs: Vec<_> = members
+            .into_iter()
+            .map(|member_idxs| {
+                member_idxs
+                    .into_iter()
+                    .map(|i| (i, reads[i].take().expect("each request reads one file")))
+                    .collect::<Vec<_>>()
+            })
+            .map(Some)
+            .collect();
+        let mut paths: Vec<Option<String>> = paths.into_iter().map(Some).collect();
+        let mut results: Vec<Option<RasterLoadResult>> = reqs.iter().map(|_| None).collect();
+        let mut fetched = std::pin::pin!(fetch_ahead(io, chunks));
+        while let Some((file, mut chunk)) = fetched.try_next().await? {
+            let path = paths[file].take().expect("each file is fetched once");
+            let file_reqs = file_reqs[file].take().expect("each file is fetched once");
+            let cancel = Arc::clone(&cancel);
+            let read = SpawnedTask::spawn_blocking(move || {
+                let bytes = chunk.take_bytes();
+                with_gdal(|gdal| {
+                    gdal.create_mem_file(&path, &bytes)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))
+                })?;
+                // GDAL holds its own copy, unlinked when this returns.
+                drop(bytes);
+                let _mem_file = MemFiles(vec![path]);
+                let read = read_file(file_reqs, &cancel);
+                // The reservation goes with the copy it accounts for.
+                drop(_mem_file);
+                drop(chunk);
+                read
             });
+            let read = read
+                .await
+                .map_err(|e| {
+                    ArrowError::ExternalError(Box::new(
+                        sedona_common::sedona_internal_datafusion_err!(
+                            "GDAL chunk codec task panicked: {e}"
+                        ),
+                    ))
+                })?
+                .map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
+            for (req_idx, result) in read {
+                results[req_idx] = Some(result);
+            }
         }
-        GdalLoader::new()
-            .with_budget(io.budget().clone())
-            .load_files(
-                futures::stream::iter(files).buffer_unordered(fetch_concurrency),
-                reqs.len(),
-            )
-            .await
+        Ok(results
+            .into_iter()
+            .map(|result| result.expect("every file was read or the call returned its error"))
+            .collect())
     }
 }
 
@@ -233,7 +243,7 @@ mod tests {
     use object_store::ObjectStoreExt;
     use sedona_gdal::raster::types::Buffer as GdalBuffer;
     use sedona_raster::chunk::{BandChunk, gdal_codecs};
-    use sedona_raster::io_budget::RasterIoBudget;
+    use sedona_raster::fetch_limits::FetchLimits;
     use sedona_raster::view_entries::{ViewEntries, ViewEntry};
     use sedona_schema::raster::BandDataType;
 
@@ -266,8 +276,8 @@ mod tests {
         let file_bytes = std::fs::read(&path).unwrap();
         let io = ChunkIo::new(
             Arc::new(DefaultObjectStoreRegistry::new()),
-            // One file in flight at a time.
-            RasterIoBudget::new(1),
+            // One request in flight at a time.
+            FetchLimits::new(1, 1 << 20),
         );
 
         let full = ViewEntries::identity_for_shape(&[8, 8]);
@@ -323,6 +333,10 @@ mod tests {
         assert_eq!(results[1].bytes.as_slice(), &[20, 21, 28, 29, 36, 37]);
         assert_eq!(results[1].source_shape, vec![3, 2]);
         assert!(results[1].view.is_identity(&[3, 2]));
+        // The fetched file's bytes were reserved until it was read, and the
+        // inline one reserved nothing.
+        assert_eq!(io.limits().peak_reserved_bytes(), file_bytes.len());
+        assert_eq!(io.limits().reserved_bytes(), 0);
 
         // Reading a band the file does not have, or a pixel type it does
         // not hold, fails.
@@ -365,7 +379,7 @@ mod tests {
         write_tif(&path, 11);
         let io = ChunkIo::new(
             Arc::new(DefaultObjectStoreRegistry::new()),
-            RasterIoBudget::new(1),
+            FetchLimits::new(1, 1 << 20),
         );
         let (store, object) = io.store(&path).unwrap();
         let etag = store.head(&object).await.unwrap().e_tag.unwrap();
@@ -408,7 +422,7 @@ mod tests {
     async fn gdal_codec_rejects_codecs_it_does_not_own() {
         let io = ChunkIo::new(
             Arc::new(DefaultObjectStoreRegistry::new()),
-            RasterIoBudget::default(),
+            FetchLimits::default(),
         );
         let full = ViewEntries::identity_for_shape(&[1, 1]);
         for (codecs, expected) in [
