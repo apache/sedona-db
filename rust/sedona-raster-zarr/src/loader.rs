@@ -1674,7 +1674,7 @@ mod tests {
         use datafusion_execution::object_store::DefaultObjectStoreRegistry;
         use sedona_raster::array::RasterStructArray;
         use sedona_raster::chunk_codec::{ChunkCodec, ChunkIo, ChunkLoadRequest, StandardCodecs};
-        use sedona_raster::io_budget::RasterIoBudget;
+        use sedona_raster::fetch_limits::FetchLimits;
         use sedona_raster::traits::RasterRef;
         use zarrs::array::ArraySubset;
         use zarrs::group::GroupBuilder;
@@ -1742,7 +1742,7 @@ mod tests {
         let uri = format!("file://{}", store_path.display());
         let io = ChunkIo::new(
             Arc::new(DefaultObjectStoreRegistry::new()),
-            RasterIoBudget::default(),
+            FetchLimits::default(),
         );
         for (name, chunk_shape, sharded) in [
             ("sharded", [2usize, 2], true),

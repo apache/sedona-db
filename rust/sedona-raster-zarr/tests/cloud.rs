@@ -30,7 +30,7 @@ use datafusion_execution::object_store::{DefaultObjectStoreRegistry, ObjectStore
 use object_store::ObjectStore;
 use sedona_raster::array::RasterStructArray;
 use sedona_raster::chunk_codec::{ChunkCodec, ChunkIo, ChunkLoadRequest, StandardCodecs};
-use sedona_raster::io_budget::RasterIoBudget;
+use sedona_raster::fetch_limits::FetchLimits;
 use sedona_raster::traits::RasterRef;
 use sedona_raster_zarr::{ZarrChunkReader, object_store_for_uri, open_storage_from_uri};
 use tokio::task::JoinHandle;
@@ -122,7 +122,7 @@ async fn load_first_band(array: &StructArray, uri: &str, store: Arc<dyn ObjectSt
     let dim_names = band.dim_names();
     let stores = DefaultObjectStoreRegistry::new();
     stores.register_store(&url::Url::parse(uri).unwrap(), store);
-    let io = ChunkIo::new(Arc::new(stores), RasterIoBudget::default());
+    let io = ChunkIo::new(Arc::new(stores), FetchLimits::default());
     let request = ChunkLoadRequest {
         chunk: band.chunk().unwrap(),
         codecs: band.codecs().unwrap(),
