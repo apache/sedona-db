@@ -40,6 +40,37 @@ use zarrs::metadata::v3::MetadataV3;
 
 use crate::error::RasterError;
 
+/// Codec name for bands read through GDAL. `chunk.uri` is the file; the
+/// configuration carries `band` (1-based, default 1).
+pub const GDAL_CODEC: &str = "sedona.gdal";
+
+/// The `codecs` JSON of a band read through GDAL: band `band` (1-based) of
+/// its chunk's file. The one spelling every producer writes, so equal bands
+/// get equal cache keys.
+pub fn gdal_codecs(band: i64) -> String {
+    let mut configuration = Map::new();
+    configuration.insert("band".to_string(), Value::from(band));
+    Codec::new(GDAL_CODEC, configuration).to_list_json()
+}
+
+/// Codec name for a band read out of a whole Zarr store: `chunk.uri` is
+/// the store root and the configuration's `array` the array's path in it.
+/// Only for container reads; a band holding one Zarr chunk carries the
+/// chunk's byte range and the array's own codecs instead.
+pub const ZARR_CODEC: &str = "sedona.zarr";
+
+/// The `codecs` JSON of a band read out of a whole Zarr store: the array
+/// at `array` (its path from the store root). The one spelling every
+/// producer writes, so equal bands get equal cache keys.
+pub fn zarr_codecs(array: &str) -> String {
+    let mut configuration = Map::new();
+    configuration.insert("array".to_string(), Value::from(array));
+    Codec::new(ZARR_CODEC, configuration).to_list_json()
+}
+
+/// Prefix of a [`BandChunk::checksum`] that holds the object's etag.
+pub const ETAG_CHECKSUM_PREFIX: &str = "ETAG:";
+
 /// A band's one chunk reference: the fields of Iceberg V4's `file` type,
 /// borrowed from the band row. `content_type` is not exposed: it is always
 /// null, since the band's `codecs` alone decide decoding.
@@ -52,7 +83,12 @@ pub struct BandChunk<'a> {
     pub offset: Option<i64>,
     /// Byte range length.
     pub size: Option<i64>,
-    /// `ETAG:<etag>` when the producer already has one.
+    /// `ETAG:<etag>` when the producer already has one. Fetches send the
+    /// etag as `If-Match`, and stores compare it as an exact string, so
+    /// write it exactly as the store's GET or HEAD returns it, quotes
+    /// included (a listing's etag may differ in form). A local file's etag
+    /// is derived from its inode, modification time and size, so a copy of
+    /// the file no longer matches it.
     pub checksum: Option<&'a str>,
     /// The chunk's encoded bytes, used instead of fetching `uri`.
     pub inline: Option<&'a [u8]>,
@@ -468,6 +504,22 @@ mod tests {
         assert_eq!(codec.config_i64("level").unwrap(), Some(2));
         assert_eq!(codec.config_i64("missing").unwrap(), None);
         assert!(codec.config_str("level").is_err());
+    }
+
+    #[test]
+    fn gdal_codecs_is_the_one_spelling() {
+        assert_eq!(
+            gdal_codecs(2),
+            r#"[{"configuration":{"band":2},"name":"sedona.gdal"}]"#
+        );
+    }
+
+    #[test]
+    fn zarr_codecs_is_the_one_spelling() {
+        assert_eq!(
+            zarr_codecs("group/B01"),
+            r#"[{"configuration":{"array":"group/B01"},"name":"sedona.zarr"}]"#
+        );
     }
 
     #[test]

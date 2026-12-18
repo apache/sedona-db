@@ -39,7 +39,7 @@
 //! partition at once, and the budget is what the storage sees in total, not
 //! per partition. A session gives its loader the session's budget, which
 //! `RS_FromPath`'s file opens draw on as well, so the cap is on pixel reads
-//! and header opens together (`sedona.raster.io_concurrency`).
+//! and header opens together (`sedona.raster.gdal_open_concurrency`).
 //!
 //! Each blocking task waits for its permit on its own thread; the call never
 //! waits for the budget as a future (the budget has no async acquire; see
@@ -174,7 +174,7 @@ impl Default for GdalLoader {
 
 impl GdalLoader {
     /// A loader with a budget of its own, of
-    /// [`DEFAULT_RASTER_IO_CONCURRENCY`](sedona_raster::io_budget::DEFAULT_RASTER_IO_CONCURRENCY).
+    /// [`DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY`](sedona_raster::io_budget::DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY).
     /// A session uses [`Self::with_budget`] instead.
     pub fn new() -> Self {
         Self {
@@ -263,7 +263,7 @@ struct GdalWindow {
     height: usize,
 }
 
-struct OwnedGdalLoadRequest {
+pub(crate) struct OwnedGdalLoadRequest {
     uri: String,
     /// `uri` without its `#band=N` fragment: the file to open.
     path: String,
@@ -277,9 +277,41 @@ struct OwnedGdalLoadRequest {
     result_view: ViewEntries,
 }
 
+/// The layout half of a read: the band's dims, shape, view and pixel type.
+pub(crate) struct ReadShape<'a> {
+    pub(crate) dim_names: &'a [&'a str],
+    pub(crate) source_shape: &'a [i64],
+    pub(crate) view: &'a ViewEntries,
+    pub(crate) data_type: BandDataType,
+}
+
+impl<'a> ReadShape<'a> {
+    fn of(req: &'a RasterLoadRequest<'a>) -> Self {
+        Self {
+            dim_names: req.dim_names,
+            source_shape: req.source_shape,
+            view: req.view,
+            data_type: req.data_type,
+        }
+    }
+}
+
 impl GdalLoader {
     /// Validate one request and return the information we'll queue onto the worker
     fn validate_one(&self, req: &RasterLoadRequest) -> Result<OwnedGdalLoadRequest, ArrowError> {
+        let (path, band) = split_outdb_band_fragment(req.uri)
+            .map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
+        Self::validate_read(req.uri, path, band as usize, &ReadShape::of(req))
+    }
+
+    /// Check one read of `band` (1-based) of the file GDAL opens at `path`
+    /// and work out the window to read. `uri` names the band in errors.
+    pub(crate) fn validate_read(
+        uri: &str,
+        path: String,
+        band: usize,
+        req: &ReadShape<'_>,
+    ) -> Result<OwnedGdalLoadRequest, ArrowError> {
         // Validate request shape synchronously, before spawning a blocking
         // task — these are programming errors, no point queueing them
         // onto a worker.
@@ -365,13 +397,10 @@ impl GdalLoader {
             )));
         }
 
-        let (path, band) = split_outdb_band_fragment(req.uri)
-            .map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
-
         Ok(OwnedGdalLoadRequest {
-            uri: req.uri.to_string(),
+            uri: uri.to_string(),
             path,
-            band: band as usize,
+            band,
             window,
             expected_bytes: expected_bytes_u64 as usize,
             byte_size,
@@ -533,7 +562,7 @@ fn native_window(view: &ViewEntries) -> Option<GdalWindow> {
 /// Read every requested band of one file, in request order, on the calling
 /// (blocking) thread. Returns each band's bytes tagged with its request
 /// index.
-fn read_file(
+pub(crate) fn read_file(
     reqs: Vec<(usize, OwnedGdalLoadRequest)>,
     cancel: &AtomicBool,
 ) -> DFResult<Vec<(usize, RasterLoadResult)>> {
@@ -654,7 +683,7 @@ mod tests {
     use super::*;
     use crate::gdal_common::with_gdal;
     use sedona_gdal::raster::types::Buffer as GdalBuffer;
-    use sedona_raster::io_budget::DEFAULT_RASTER_IO_CONCURRENCY;
+    use sedona_raster::io_budget::DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY;
     use sedona_raster::view_entries::{ViewEntries, ViewEntry};
     use sedona_schema::raster::BandDataType;
     use tempfile::TempDir;
@@ -1066,7 +1095,7 @@ mod tests {
     fn with_concurrency_clamps_to_at_least_one() {
         assert_eq!(
             GdalLoader::new().concurrency(),
-            DEFAULT_RASTER_IO_CONCURRENCY
+            DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY
         );
         assert_eq!(GdalLoader::new().with_concurrency(0).concurrency(), 1);
         assert_eq!(GdalLoader::new().with_concurrency(3).concurrency(), 3);
@@ -1106,7 +1135,7 @@ mod tests {
 
         // Serial and fanned-out must agree, and both must preserve request
         // order, including two bands of one file split around other files.
-        for concurrency in [1, DEFAULT_RASTER_IO_CONCURRENCY] {
+        for concurrency in [1, DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY] {
             let loader = GdalLoader::new().with_concurrency(concurrency);
             let results = loader
                 .load(&[&req_c2, &req_a, &req_b, &req_c1, &req_a])
@@ -1187,7 +1216,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut uris = write_many_geotiffs(&tmp, 12);
         uris.insert(5, "/nonexistent/path/to/file.tif#band=1".to_string());
-        for concurrency in [1, 4, DEFAULT_RASTER_IO_CONCURRENCY] {
+        for concurrency in [1, 4, DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY] {
             let loader = GdalLoader::new().with_concurrency(concurrency);
             let err = load_uris(&loader, &uris).await.unwrap_err();
             assert!(
@@ -1275,7 +1304,7 @@ mod tests {
                 .with_io_budget(budget.clone())
                 .install(&mut config.extensions);
             config
-                .set("sedona.raster.io_concurrency", &limit.to_string())
+                .set("sedona.raster.gdal_open_concurrency", &limit.to_string())
                 .unwrap();
             let config = Arc::new(config);
             let kernel = Arc::new(RsFromPath::default());
@@ -1360,7 +1389,9 @@ mod tests {
         RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
             .with_io_budget(budget.clone())
             .install(&mut config.extensions);
-        config.set("sedona.raster.io_concurrency", "1").unwrap();
+        config
+            .set("sedona.raster.gdal_open_concurrency", "1")
+            .unwrap();
         assert_eq!(budget.limit(), 1);
         // Held elsewhere, so both the load and `RS_FromPath` have to wait.
         let held = budget.try_acquire().unwrap();

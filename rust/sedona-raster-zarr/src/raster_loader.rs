@@ -62,6 +62,7 @@ use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
 use lru::LruCache;
 use object_store::ObjectStore;
+use object_store::path::Path as ObjectPath;
 use sedona_common::sedona_internal_datafusion_err;
 use sedona_raster::band_builder::MAX_BAND_DATA_LEN;
 use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoadRequest, RasterLoadResult};
@@ -73,13 +74,13 @@ use zarrs::array::{
 };
 use zarrs::storage::byte_range::{ByteRange, ByteRangeIterator};
 use zarrs::storage::{
-    AsyncMaybeBytesIterator, AsyncReadableStorage, AsyncReadableStorageTraits, MaybeBytes,
-    StorageError, StoreKey,
+    AsyncMaybeBytesIterator, AsyncReadableListableStorage, AsyncReadableStorage,
+    AsyncReadableStorageTraits, MaybeBytes, StorageError, StoreKey,
 };
 
 use crate::dtype::zarr_to_band_data_type;
 use crate::source_uri::{
-    object_store_for_uri, open_storage_from_uri, parse_zarr_anchor, store_client_key,
+    object_store_for_uri, parse_zarr_anchor, storage_at, store_client_key, store_prefix,
 };
 
 /// Format key the loader registers under. Keep in sync with
@@ -520,7 +521,12 @@ struct ArrayHandle {
 }
 
 /// `(store URI, array path)`: what identifies an opened array.
-type ArrayKey = (String, String);
+/// An opened array's identity: the store client (by address), the path
+/// prefix within it, and the array path. Keyed on the client rather than
+/// the URI so a store re-registered under the same URI gets a fresh open,
+/// and two spellings of one store share it. The address cannot be reused
+/// while the key is live: a cached handle's storage holds the client.
+type ArrayKey = (usize, String, String);
 
 /// Taken by the calls racing to open one array, so that one of them does.
 type OpenGate = Arc<tokio::sync::Mutex<()>>;
@@ -596,19 +602,34 @@ impl HandleCache {
     /// The `ObjectStore` client for `store_uri`, built on first use.
     fn store(&self, store_uri: &str) -> Result<Arc<dyn ObjectStore>, ArrowError> {
         let key = store_client_key(store_uri)?;
-        if let Some(store) = lock(&self.stores).get(&key) {
+        // Built under the lock: every load resolves its stores before the
+        // per-array open gate, so concurrent cold loads would each build one.
+        let mut stores = lock(&self.stores);
+        if let Some(store) = stores.get(&key) {
             self.store_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(store.clone());
         }
         let store = object_store_for_uri(store_uri)?;
         self.store_misses.fetch_add(1, Ordering::Relaxed);
-        Ok(lock(&self.stores).entry(key).or_insert(store).clone())
+        stores.insert(key, store.clone());
+        Ok(store)
     }
 
     /// The opened array at `array_path` in `store_uri`, reusing an
     /// unexpired handle from an earlier call or from a concurrent one.
-    async fn array(&self, store_uri: &str, array_path: &str) -> Result<SharedArray, ArrowError> {
-        let key: ArrayKey = (store_uri.to_string(), array_path.to_string());
+    /// `store` and `prefix` are the store's client and its root within it;
+    /// `store_uri` is only for messages.
+    async fn array(
+        &self,
+        store_uri: &str,
+        (store, prefix): (Arc<dyn ObjectStore>, ObjectPath),
+        array_path: &str,
+    ) -> Result<SharedArray, ArrowError> {
+        let key: ArrayKey = (
+            Arc::as_ptr(&store) as *const () as usize,
+            prefix.to_string(),
+            array_path.to_string(),
+        );
         if let Some(array) = self.cached(&key) {
             return Ok(array);
         }
@@ -629,7 +650,13 @@ impl HandleCache {
         if let Some(array) = self.cached(&key) {
             return Ok(array);
         }
-        self.open(store_uri, array_path).await
+        self.open(
+            store_uri,
+            storage_at(store, &prefix),
+            array_path,
+            key.clone(),
+        )
+        .await
     }
 
     /// The unexpired handle for `key`, counted as a hit.
@@ -646,8 +673,13 @@ impl HandleCache {
     }
 
     /// Open the array and cache its handle, counted as a miss.
-    async fn open(&self, store_uri: &str, array_path: &str) -> Result<SharedArray, ArrowError> {
-        let storage = open_storage_from_uri(store_uri, self.store(store_uri)?)?;
+    async fn open(
+        &self,
+        store_uri: &str,
+        storage: AsyncReadableListableStorage,
+        array_path: &str,
+        key: ArrayKey,
+    ) -> Result<SharedArray, ArrowError> {
         let storage: AsyncReadableStorage = Arc::new(BudgetedStorage {
             inner: storage,
             budget: self.budget.clone(),
@@ -660,7 +692,7 @@ impl HandleCache {
         self.array_misses.fetch_add(1, Ordering::Relaxed);
         let array: SharedArray = Arc::new(OpenedArray::new(array));
         lock(&self.arrays).put(
-            (store_uri.to_string(), array_path.to_string()),
+            key,
             ArrayHandle {
                 array: array.clone(),
                 opened_at: Instant::now(),
@@ -779,14 +811,46 @@ impl AsyncRasterLoader for ZarrLoader {
     }
 
     async fn load(&self, reqs: &[&RasterLoadRequest]) -> Result<Vec<RasterLoadResult>, ArrowError> {
+        let resolve =
+            |store_uri: &str| Ok((self.handles.store(store_uri)?, store_prefix(store_uri)?));
+        self.load_with(reqs, &resolve).await
+    }
+}
+
+/// Resolves a store URI to its client and the store's root within it, from
+/// which array paths resolve.
+pub(crate) type ResolveStore<'a> =
+    &'a (dyn Fn(&str) -> Result<(Arc<dyn ObjectStore>, ObjectPath), ArrowError> + Send + Sync);
+
+impl ZarrLoader {
+    /// [`AsyncRasterLoader::load`], opening each store's storage with
+    /// `resolve` (the loader's own stores, or the session's).
+    pub(crate) async fn load_with(
+        &self,
+        reqs: &[&RasterLoadRequest<'_>],
+        resolve: ResolveStore<'_>,
+    ) -> Result<Vec<RasterLoadResult>, ArrowError> {
         let plan = AnchorPlan::build(reqs.iter().map(|req| req.uri))?;
+
+        // Each distinct store is resolved once, before any array is opened,
+        // so every array of a store in this batch reads through one client
+        // even if the store is replaced while the batch is opening arrays.
+        let stores = plan
+            .stores
+            .iter()
+            .map(|store_uri| resolve(store_uri))
+            .collect::<Result<Vec<_>, ArrowError>>()?;
 
         // One opened array per distinct array in the batch. The open is a
         // metadata round trip, so it is paid once per batch here and, via
         // the handle cache, usually not even that across batches.
         let mut arrays: Vec<SharedArray> = Vec::with_capacity(plan.arrays.len());
         for (store, array_path) in &plan.arrays {
-            arrays.push(self.handles.array(&plan.stores[*store], array_path).await?);
+            arrays.push(
+                self.handles
+                    .array(&plan.stores[*store], stores[*store].clone(), array_path)
+                    .await?,
+            );
         }
 
         // Validate and reduce requests to distinct physical reads. The read
@@ -1665,7 +1729,9 @@ mod tests {
 
         for i in 0..16 {
             let path = format!("/array{i}");
-            let mut opening = Box::pin(cache.array("file:///review.zarr", &path));
+            let uri = "file:///review.zarr";
+            let resolved = (cache.store(uri).unwrap(), store_prefix(uri).unwrap());
+            let mut opening = Box::pin(cache.array(uri, resolved, &path));
             assert!(futures::poll!(&mut opening).is_pending());
             drop(opening);
         }
@@ -2124,17 +2190,20 @@ mod tests {
         let uris = two_array_uris(&store_uri);
         let loader = ZarrLoader::new();
 
+        // Both arrays of the batch read through one lookup of their store.
         let first = load_two_arrays(&loader, &uris).await;
         assert_eq!(
             loader.handle_stats(),
             HandleStats {
-                store_hits: 1,
+                store_hits: 0,
                 store_misses: 1,
                 array_hits: 0,
                 array_misses: 2,
             }
         );
 
+        // A batch of cached arrays still looks up their store once: the
+        // cache is keyed on the store client.
         let second = load_two_arrays(&loader, &uris).await;
         assert_eq!(
             loader.handle_stats(),
@@ -2179,7 +2248,7 @@ mod tests {
         assert_eq!(
             loader.handle_stats(),
             HandleStats {
-                store_hits: 3,
+                store_hits: 1,
                 store_misses: 1,
                 array_hits: 0,
                 array_misses: 4,
@@ -2201,7 +2270,7 @@ mod tests {
         assert_eq!(
             loader.handle_stats(),
             HandleStats {
-                store_hits: 3,
+                store_hits: 1,
                 store_misses: 1,
                 array_hits: 0,
                 array_misses: 4,
