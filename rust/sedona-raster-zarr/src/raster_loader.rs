@@ -832,6 +832,15 @@ impl ZarrLoader {
     ) -> Result<Vec<RasterLoadResult>, ArrowError> {
         let plan = AnchorPlan::build(reqs.iter().map(|req| req.uri))?;
 
+        // Each distinct store is resolved once, before any array is opened,
+        // so every array of a store in this batch reads through one client
+        // even if the store is replaced while the batch is opening arrays.
+        let stores = plan
+            .stores
+            .iter()
+            .map(|store_uri| resolve(store_uri))
+            .collect::<Result<Vec<_>, ArrowError>>()?;
+
         // One opened array per distinct array in the batch. The open is a
         // metadata round trip, so it is paid once per batch here and, via
         // the handle cache, usually not even that across batches.
@@ -839,11 +848,7 @@ impl ZarrLoader {
         for (store, array_path) in &plan.arrays {
             arrays.push(
                 self.handles
-                    .array(
-                        &plan.stores[*store],
-                        resolve(&plan.stores[*store])?,
-                        array_path,
-                    )
+                    .array(&plan.stores[*store], stores[*store].clone(), array_path)
                     .await?,
             );
         }
@@ -2185,24 +2190,25 @@ mod tests {
         let uris = two_array_uris(&store_uri);
         let loader = ZarrLoader::new();
 
+        // Both arrays of the batch read through one lookup of their store.
         let first = load_two_arrays(&loader, &uris).await;
         assert_eq!(
             loader.handle_stats(),
             HandleStats {
-                store_hits: 1,
+                store_hits: 0,
                 store_misses: 1,
                 array_hits: 0,
                 array_misses: 2,
             }
         );
 
-        // A cached array still looks up its store: the cache is keyed on
-        // the store client.
+        // A batch of cached arrays still looks up their store once: the
+        // cache is keyed on the store client.
         let second = load_two_arrays(&loader, &uris).await;
         assert_eq!(
             loader.handle_stats(),
             HandleStats {
-                store_hits: 3,
+                store_hits: 1,
                 store_misses: 1,
                 array_hits: 2,
                 array_misses: 2,
@@ -2225,7 +2231,7 @@ mod tests {
         let other_uris = two_array_uris(&build_two_array_zarr(&other));
         load_two_arrays(&loader, &other_uris).await;
         assert_eq!(loader.handle_stats().store_misses, 1);
-        assert_eq!(loader.handle_stats().store_hits, 7);
+        assert_eq!(loader.handle_stats().store_hits, 3);
         assert_eq!(loader.handle_stats().array_misses, 4);
     }
 
@@ -2242,7 +2248,7 @@ mod tests {
         assert_eq!(
             loader.handle_stats(),
             HandleStats {
-                store_hits: 3,
+                store_hits: 1,
                 store_misses: 1,
                 array_hits: 0,
                 array_misses: 4,
@@ -2264,7 +2270,7 @@ mod tests {
         assert_eq!(
             loader.handle_stats(),
             HandleStats {
-                store_hits: 3,
+                store_hits: 1,
                 store_misses: 1,
                 array_hits: 0,
                 array_misses: 4,

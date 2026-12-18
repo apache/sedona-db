@@ -415,8 +415,8 @@ def test_fuzz_ensure_loaded_mixed_zarr_geotiff_indb(tmp_path, seed):
 
     # Handle reuse inside the Zarr loader: every distinct array that was
     # loaded is opened exactly once, the single `file://` store client is
-    # built once and looked up again for every later array lookup (the
-    # opened array is keyed on that client), and chunks of one array are
+    # built once and looked up at most once per array lookup (once per
+    # batch, before its arrays are opened), and chunks of one array are
     # spread over many slices, so later slices reuse the opened array.
     loaded_arrays = set()
     for key, nullify in zip(rows["key"].to_pylist(), rows["nullify"].to_pylist()):
@@ -428,6 +428,6 @@ def test_fuzz_ensure_loaded_mixed_zarr_geotiff_indb(tmp_path, seed):
     assert stats["store_misses"] == 1, stats
     assert (
         stats["store_hits"] + stats["store_misses"]
-        == stats["array_hits"] + stats["array_misses"]
+        <= stats["array_hits"] + stats["array_misses"]
     ), stats
     assert stats["array_hits"] > 0, stats
