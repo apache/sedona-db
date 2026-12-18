@@ -91,7 +91,7 @@ pub(crate) fn bounder_for_arg_type(
 /// one side or the other (e.g., for binary predicates).
 ///
 /// A critical optimization is iterating over two arguments where one argument is a
-/// scalar. In this case, [GeometryFactory::try_from_wkb] is called exactly once on the
+/// scalar. In this case, [GeometryFactory::try_from_scalar_wkb] is called exactly once on the
 /// scalar side (e.g., whatever parsing needs to occur for the scalar only occurs once).
 pub struct GenericExecutor<'a, 'b, Factory0, Factory1> {
     pub arg_types: &'a [SedonaType],
@@ -252,6 +252,15 @@ pub trait GeometryFactory: Default {
 
     /// Parse bytes of WKB or EWKB into [GeometryFactory::Geom]
     fn try_from_wkb<'a>(&self, wkb_bytes: &'a [u8]) -> Result<Self::Geom<'a>>;
+
+    /// Parse a scalar argument once so the executor can reuse it across rows.
+    /// Factories can prepare the geometry for repeated predicate evaluation here.
+    fn try_from_scalar_wkb<'a>(
+        &self,
+        wkb_bytes: Option<&'a [u8]>,
+    ) -> Result<Option<Self::Geom<'a>>> {
+        self.try_from_maybe_wkb(wkb_bytes)
+    }
 
     /// Helper that calls [GeometryFactory::try_from_wkb] on an
     /// `Option<>`.
@@ -483,7 +492,7 @@ trait ScalarGeo {
     fn scalar_as_wkb_bytes(&self) -> Result<Option<&[u8]>>;
 
     fn scalar_from_factory<T: GeometryFactory>(&self, factory: &T) -> Result<Option<T::Geom<'_>>> {
-        factory.try_from_maybe_wkb(self.scalar_as_wkb_bytes()?)
+        factory.try_from_scalar_wkb(self.scalar_as_wkb_bytes()?)
     }
 }
 

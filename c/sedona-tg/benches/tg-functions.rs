@@ -39,7 +39,15 @@ fn criterion_benchmark(c: &mut Criterion) {
         ArrayScalar(Point, Polygon(500)),
     );
 
-    benchmark::scalar(c, &f, "tg", "st_intersects", ArrayArray(Polygon(10), Point));
+    for vertices in [10, 48, 100] {
+        benchmark::scalar(
+            c,
+            &f,
+            "tg",
+            "st_intersects",
+            ArrayArray(Polygon(vertices), Point),
+        );
+    }
 }
 
 criterion_group!(benches, criterion_benchmark);
