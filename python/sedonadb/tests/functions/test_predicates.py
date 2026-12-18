@@ -369,6 +369,22 @@ def test_st_intersects(eng, geom1, geom2, expected):
             "POINT (1 0)",
             False,
         ),
+        # Mixed-dimension GeometryCollections (apache/sedona-db#1383)
+        (
+            "LINESTRING (0 0, 2 2)",
+            "GEOMETRYCOLLECTION (POINT (1 1), LINESTRING (0 0, 1 0))",
+            False,
+        ),
+        (
+            "POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))",
+            "GEOMETRYCOLLECTION (POINT (1 1), LINESTRING (0 0, 1 0))",
+            False,
+        ),
+        (
+            "POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1))",
+            "GEOMETRYCOLLECTION (POINT (1 1), LINESTRING (0 0, 1 0))",
+            True,
+        ),
         # Identical geometries are not considered touching
         ("POINT (0 0)", "POINT (0 0)", False),
         (

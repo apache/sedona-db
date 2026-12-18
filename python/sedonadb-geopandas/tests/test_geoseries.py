@@ -1809,10 +1809,6 @@ def test_dwithin_accepts_numpy_thresholds(threshold):
     assert got == gs.dwithin(shapely.Point(0, 0), threshold).tolist()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="engine misclassifies collections mixing dimensions (apache/sedona-db#1383)",
-)
 def test_touches_with_a_mixed_dimension_collection():
     # The line lies on the polygon's boundary but the point is inside it, so
     # the interiors intersect and the two do not touch.

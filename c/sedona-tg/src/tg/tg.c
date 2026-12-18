@@ -7071,8 +7071,6 @@ static bool multilinestring_touches_multilinestring(const struct tg_geom *geom,
 
 struct geometrycollection_touches_ctx {
     const struct tg_geom *other;
-    int collection_dim;
-    int other_dim;
     bool touches;
     bool interior_intersects;
 };
@@ -7087,7 +7085,7 @@ static bool geometrycollection_touches_other_iter(const struct tg_geom *geom,
 {
     struct geometrycollection_touches_child_ctx *child_ctx = udata;
     struct geometrycollection_touches_ctx *ctx = child_ctx->ctx;
-    if (!tg_geom_is_empty(geom) && tg_geom_de9im_dims(geom) >= ctx->other_dim) {
+    if (!tg_geom_is_empty(geom)) {
         if (tg_geom_touches(child_ctx->child, geom)) {
             ctx->touches = true;
         } else if (tg_geom_intersects(child_ctx->child, geom)) {
@@ -7102,9 +7100,7 @@ static bool geometrycollection_touches_iter(const struct tg_geom *geom,
     void *udata)
 {
     struct geometrycollection_touches_ctx *ctx = udata;
-    if (!tg_geom_is_empty(geom) &&
-        tg_geom_de9im_dims(geom) >= ctx->collection_dim)
-    {
+    if (!tg_geom_is_empty(geom)) {
         struct geometrycollection_touches_child_ctx child_ctx = {
             .ctx = ctx,
             .child = geom,
@@ -7121,8 +7117,6 @@ static bool geometrycollection_touches_geom(const struct tg_geom *geom,
 {
     struct geometrycollection_touches_ctx ctx = {
         .other = other,
-        .collection_dim = tg_geom_de9im_dims(geom),
-        .other_dim = tg_geom_de9im_dims(other),
     };
     geom_foreach(geom, false, geometrycollection_touches_iter, &ctx);
     return ctx.touches && !ctx.interior_intersects;

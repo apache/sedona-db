@@ -119,9 +119,7 @@ Binary geometry operations (`intersects`, `within`, `distance`,
 `intersection`, ...) take either a single Shapely geometry, which takes the
 column's CRS, or a `GeoSeries` from the same frame (or a `GeoDataFrame`, for
 its active geometry column), matched row by row as with
-GeoPandas' `align=False`; there is no index to align on. `touches` inherits
-an engine issue with geometry collections that mix dimensions
-(apache/sedona-db#1383).
+GeoPandas' `align=False`; there is no index to align on.
 
 `cx[xmin:xmax, ymin:ymax]` keeps the geometries that intersect the box, as in
 GeoPandas (a box in coordinates, for geography too), but an open side has no

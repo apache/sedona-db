@@ -653,6 +653,89 @@ mod test {
     }
 
     #[test]
+    fn touches_mixed_dimension_collection() {
+        let gc = "GEOMETRYCOLLECTION (POINT (1 1), LINESTRING (0 0, 1 0))";
+        let nested_gc =
+            "GEOMETRYCOLLECTION (GEOMETRYCOLLECTION (POINT (1 1)), LINESTRING (0 0, 1 0))";
+        let line_crossing_point = "LINESTRING (0 0, 2 2)";
+        let poly_containing_point = "POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))";
+        let poly_touching_point = "POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1))";
+
+        // Issue #1383 cases in both argument orders, including nested collection
+        for collection in [gc, nested_gc] {
+            for (other, expected) in [
+                (line_crossing_point, false),
+                (poly_containing_point, false),
+                (poly_touching_point, true),
+            ] {
+                test_predicate::<Touches>(collection, other, expected);
+                test_predicate::<Touches>(other, collection, expected);
+            }
+        }
+
+        // Mixed-dimension GeometryCollection vs GeometryCollection in both orders
+        let gc_point_and_far_poly =
+            "GEOMETRYCOLLECTION (POINT (1 1), POLYGON ((5 5, 6 5, 6 6, 5 6, 5 5)))";
+        let gc_far_point_and_touching_poly =
+            "GEOMETRYCOLLECTION (POINT (5 5), POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1)))";
+        let gc_line_and_far_point = "GEOMETRYCOLLECTION (LINESTRING (0 0, 1 0), POINT (5 5))";
+        let gc_endpoint_and_far_poly =
+            "GEOMETRYCOLLECTION (POINT (0 0), POLYGON ((10 10, 11 10, 11 11, 10 11, 10 10)))";
+        for (lhs, rhs, expected) in [
+            (gc, gc_point_and_far_poly, false),
+            (gc, gc_far_point_and_touching_poly, true),
+            (gc_line_and_far_point, gc_endpoint_and_far_poly, true),
+        ] {
+            test_predicate::<Touches>(lhs, rhs, expected);
+            test_predicate::<Touches>(rhs, lhs, expected);
+        }
+
+        // MultiPoint + LineString where MultiPoint touches polygon and LineString is disjoint
+        let mp_and_line = "GEOMETRYCOLLECTION (MULTIPOINT ((0 0), (1 1)), LINESTRING (0 0, 1 0))";
+        test_predicate::<Touches>(mp_and_line, poly_touching_point, true);
+        test_predicate::<Touches>(poly_touching_point, mp_and_line, true);
+
+        // Polygon + LineString where the line extends past the polygon and only the line meets other
+        let poly_and_protruding_line =
+            "GEOMETRYCOLLECTION (POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0)), LINESTRING (1 1, 4 1))";
+        for (other, expected) in [
+            ("POLYGON ((4 0, 6 0, 6 2, 4 2, 4 0))", true),
+            ("POLYGON ((2.5 0, 5 0, 5 2, 2.5 2, 2.5 0))", false),
+            ("POINT (4 1)", true),
+            ("POINT (3 1)", false),
+        ] {
+            test_predicate::<Touches>(poly_and_protruding_line, other, expected);
+            test_predicate::<Touches>(other, poly_and_protruding_line, expected);
+        }
+
+        // Collection with an empty higher-dimension member
+        let point_and_empty_line = "GEOMETRYCOLLECTION (POINT (1 1), LINESTRING EMPTY)";
+        test_predicate::<Touches>(point_and_empty_line, poly_touching_point, true);
+        test_predicate::<Touches>(poly_touching_point, point_and_empty_line, true);
+
+        // Interacting components remain guarded as unsupported
+        for (lhs_wkt, rhs_wkt) in [
+            (
+                "GEOMETRYCOLLECTION (POINT (0 0), LINESTRING (0 0, 1 0))",
+                "POINT (0 0)",
+            ),
+            (
+                "GEOMETRYCOLLECTION (POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0)), LINESTRING (0 0, 2 0))",
+                "POINT (1 0)",
+            ),
+        ] {
+            let lhs = Geom::parse_wkt(lhs_wkt, IndexType::Natural).unwrap();
+            let rhs = Geom::parse_wkt(rhs_wkt, IndexType::Natural).unwrap();
+            for (a, b) in [(&lhs, &rhs), (&rhs, &lhs)] {
+                assert!(matches!(
+                    Touches::evaluate(a, b),
+                    Err(TgError::UnsupportedTouchesPredicate)
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn overlapping_lines_do_not_touch() {
         test_predicate::<Touches>("LINESTRING (0 0, 1 0)", "LINESTRING (0 0, 2 0)", false);
         test_predicate::<Touches>("LINESTRING (0 0, 2 0)", "LINESTRING (0 0, 1 0)", false);
