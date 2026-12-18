@@ -34,9 +34,11 @@ use datafusion_physical_plan::metrics::{
 use futures::StreamExt;
 use object_store::ObjectStore;
 use parquet::{
+    arrow::arrow_reader::{RowSelection, RowSelector},
     basic::LogicalType,
     file::{
-        metadata::{ParquetMetaData, RowGroupMetaData},
+        metadata::{PageIndexPolicy, ParquetMetaData, RowGroupMetaData},
+        page_index::{column_index::ColumnIndexMetaData, offset_index::OffsetIndexMetaData},
         statistics::Statistics,
     },
     geospatial::statistics::GeospatialStatistics,
@@ -71,6 +73,12 @@ pub(crate) struct GeoParquetFileOpenerMetrics {
     /// Note: row groups skipped during the file-level pruning step are not counted
     /// again here.
     row_groups_spatial_pruned: PruningMetrics,
+    /// How many data pages (or aligned row spans across bbox covering columns)
+    /// are pruned or matched by [`SpatialFilter`]
+    ///
+    /// Note: pages in row groups skipped during file-level or row-group-level
+    /// pruning are not counted again here.
+    pages_spatial_pruned: PruningMetrics,
 }
 
 impl GeoParquetFileOpenerMetrics {
@@ -91,9 +99,18 @@ impl GeoParquetFileOpenerMetrics {
                 pruning_metrics: row_groups_spatial_pruned.clone(),
             });
 
+        let pages_spatial_pruned = PruningMetrics::new();
+        MetricBuilder::new(execution_plan_global_metrics)
+            .with_type(MetricType::Summary)
+            .build(MetricValue::PruningMetrics {
+                name: "pages_spatial_pruned".into(),
+                pruning_metrics: pages_spatial_pruned.clone(),
+            });
+
         Self {
             files_ranges_spatial_pruned,
             row_groups_spatial_pruned,
+            pages_spatial_pruned,
         }
     }
 }
@@ -111,6 +128,7 @@ pub(crate) struct GeoParquetMorselizer {
     pub predicate: Option<Arc<dyn PhysicalExpr>>,
     pub file_schema: SchemaRef,
     pub enable_pruning: bool,
+    pub enable_page_index: bool,
     pub metrics: GeoParquetFileOpenerMetrics,
     pub options: TableGeoParquetOptions,
     pub metadata_cache: Option<Arc<FileMetadataCache>>,
@@ -134,6 +152,7 @@ impl Morselizer for GeoParquetMorselizer {
             predicate: self.predicate.clone(),
             file_schema: self.file_schema.clone(),
             enable_pruning: self.enable_pruning,
+            enable_page_index: self.enable_page_index,
             metrics: self.metrics.clone(),
             options: self.options.clone(),
             metadata_cache: self.metadata_cache.clone(),
@@ -150,6 +169,7 @@ struct GeoParquetMetadataPlanner {
     predicate: Option<Arc<dyn PhysicalExpr>>,
     file_schema: SchemaRef,
     enable_pruning: bool,
+    enable_page_index: bool,
     metrics: GeoParquetFileOpenerMetrics,
     options: TableGeoParquetOptions,
     metadata_cache: Option<Arc<FileMetadataCache>>,
@@ -170,9 +190,17 @@ impl MorselPlanner for GeoParquetMetadataPlanner {
             .take()
             .expect("GeoParquet planner may only be planned once");
         Ok(Some(MorselPlan::new().with_pending_planner(async move {
+            let page_index_policy = if !self.enable_page_index {
+                Some(PageIndexPolicy::Skip)
+            } else if self.enable_pruning && self.predicate.is_some() {
+                Some(PageIndexPolicy::Optional)
+            } else {
+                None
+            };
             let parquet_metadata = DFParquetMetadata::new(&self.object_store, &file.object_meta)
                 .with_metadata_size_hint(self.metadata_size_hint)
                 .with_file_metadata_cache(self.metadata_cache)
+                .with_page_index_policy(page_index_policy)
                 .fetch_metadata()
                 .await?;
             let mut access_plan = ParquetAccessPlan::new_all(parquet_metadata.num_row_groups());
@@ -195,20 +223,39 @@ impl MorselPlanner for GeoParquetMetadataPlanner {
                     metadata,
                     &self.metrics,
                 )?;
-                filter_access_plan_using_geoparquet_covering(
-                    &self.file_schema,
-                    &mut access_plan,
-                    &spatial_filter,
-                    metadata,
-                    &parquet_metadata,
-                    &self.metrics,
-                )?;
-                filter_access_plan_using_native_geostats(
-                    &mut access_plan,
-                    &spatial_filter,
-                    &parquet_metadata,
-                    &self.metrics,
-                )?;
+                if !access_plan.row_group_indexes().is_empty() {
+                    // The GeoParquetMetadata refers to bbox covering columns as e.g.
+                    // {"xmin": ["bbox", "xmin"]}, so resolve them once to flattened leaf indices.
+                    let covering_specs =
+                        parse_column_coverings(&self.file_schema, &parquet_metadata, metadata)?;
+                    let has_covering = covering_specs.iter().any(|spec| spec.is_some());
+                    if has_covering {
+                        filter_access_plan_using_geoparquet_covering(
+                            &self.file_schema,
+                            &mut access_plan,
+                            &spatial_filter,
+                            &covering_specs,
+                            &parquet_metadata,
+                            &self.metrics,
+                        )?;
+                    }
+                    filter_access_plan_using_native_geostats(
+                        &mut access_plan,
+                        &spatial_filter,
+                        &parquet_metadata,
+                        &self.metrics,
+                    )?;
+                    if self.enable_page_index && has_covering {
+                        filter_access_plan_using_geoparquet_covering_pages(
+                            &self.file_schema,
+                            &mut access_plan,
+                            &spatial_filter,
+                            &covering_specs,
+                            &parquet_metadata,
+                            &self.metrics,
+                        )?;
+                    }
+                }
             }
 
             let validation_columns = if self.options.validate {
@@ -421,7 +468,7 @@ fn filter_access_plan_using_geoparquet_covering(
     file_schema: &SchemaRef,
     access_plan: &mut ParquetAccessPlan,
     spatial_filter: &SpatialFilter,
-    metadata: &GeoParquetMetadata,
+    covering_specs: &[Option<[usize; 4]>],
     parquet_metadata: &ParquetMetaData,
     metrics: &GeoParquetFileOpenerMetrics,
 ) -> Result<()> {
@@ -432,22 +479,11 @@ fn filter_access_plan_using_geoparquet_covering(
         return Ok(());
     }
 
-    // The GeoParquetMetadata refers to bbox covering columns as e.g. {"xmin": ["bbox", "xmin"]},
-    // but we need flattened integer references to retrieve min/max statistics for each of these.
-    let covering_specs = parse_column_coverings(file_schema, parquet_metadata, metadata)?;
-
-    // If there are no covering specs, don't iterate through the row groups
-    // This has the side-effect of ensuring the row_groups_spatial_pruned matched count is not
-    // double counted except in the rare case where we prune based on both.
-    if covering_specs.iter().all(|spec| spec.is_none()) {
-        return Ok(());
-    }
-
     // Iterate through the row groups
     for i in row_group_indices_to_scan {
         // Generate row group statistics based on the covering statistics
         let row_group_column_geo_stats =
-            row_group_covering_geo_stats(parquet_metadata.row_group(i), &covering_specs);
+            row_group_covering_geo_stats(parquet_metadata.row_group(i), covering_specs);
         let row_group_geo_stats = TableGeoStatistics::try_from_stats_and_schema(
             &row_group_column_geo_stats,
             file_schema,
@@ -463,6 +499,307 @@ fn filter_access_plan_using_geoparquet_covering(
     }
 
     Ok(())
+}
+
+/// Filter pages within surviving row groups using GeoParquet bbox covering page indexes.
+///
+/// Each covering leaf column (`xmin`, `ymin`, `xmax`, `ymax`) may have independent
+/// page boundaries in Parquet. This partitions each row group at the union of all
+/// page boundaries across active covering columns so every evaluated row span is
+/// strictly contained within a single page of each leaf column. Any missing,
+/// mismatched, non-monotonic, null-page, non-finite, or inverted bound fails open
+/// (keeps the affected rows).
+fn filter_access_plan_using_geoparquet_covering_pages(
+    file_schema: &SchemaRef,
+    access_plan: &mut ParquetAccessPlan,
+    spatial_filter: &SpatialFilter,
+    covering_specs: &[Option<[usize; 4]>],
+    parquet_metadata: &ParquetMetaData,
+    metrics: &GeoParquetFileOpenerMetrics,
+) -> Result<()> {
+    if matches!(spatial_filter, SpatialFilter::Unknown) {
+        return Ok(());
+    }
+
+    let row_group_indices_to_scan = access_plan.row_group_indexes();
+    if row_group_indices_to_scan.is_empty() {
+        return Ok(());
+    }
+
+    let Some(all_column_indexes) = parquet_metadata.column_index() else {
+        return Ok(());
+    };
+    let Some(all_offset_indexes) = parquet_metadata.offset_index() else {
+        return Ok(());
+    };
+
+    for rg_idx in row_group_indices_to_scan {
+        let Some(rg_column_indexes) = all_column_indexes.get(rg_idx) else {
+            continue;
+        };
+        let Some(rg_offset_indexes) = all_offset_indexes.get(rg_idx) else {
+            continue;
+        };
+        let Ok(num_rows) = usize::try_from(parquet_metadata.row_group(rg_idx).num_rows()) else {
+            continue;
+        };
+        if num_rows == 0 {
+            continue;
+        }
+
+        // Collect validated per-leaf page bounds for each geometry column that has
+        // usable page indexes for all 4 bbox leaves in this row group.
+        let active_coverings: Vec<(&str, [Vec<PageBound>; 4])> = file_schema
+            .fields()
+            .iter()
+            .zip(covering_specs.iter())
+            .filter_map(|(field, maybe_indices)| {
+                let indices = (*maybe_indices)?;
+                let bounds = [
+                    covering_column_page_bounds(
+                        rg_column_indexes.get(indices[0])?,
+                        rg_offset_indexes.get(indices[0])?,
+                        num_rows,
+                    )?,
+                    covering_column_page_bounds(
+                        rg_column_indexes.get(indices[1])?,
+                        rg_offset_indexes.get(indices[1])?,
+                        num_rows,
+                    )?,
+                    covering_column_page_bounds(
+                        rg_column_indexes.get(indices[2])?,
+                        rg_offset_indexes.get(indices[2])?,
+                        num_rows,
+                    )?,
+                    covering_column_page_bounds(
+                        rg_column_indexes.get(indices[3])?,
+                        rg_offset_indexes.get(indices[3])?,
+                        num_rows,
+                    )?,
+                ];
+                Some((field.name().as_str(), bounds))
+            })
+            .collect();
+
+        if active_coverings.is_empty() {
+            continue;
+        }
+
+        let (selectors, matched_spans, pruned_spans, selected_rows) =
+            evaluate_covering_page_spans(spatial_filter, &active_coverings, num_rows)?;
+
+        metrics.pages_spatial_pruned.add_matched(matched_spans);
+        metrics.pages_spatial_pruned.add_pruned(pruned_spans);
+
+        if pruned_spans == 0 {
+            continue;
+        }
+        if selected_rows == 0 {
+            access_plan.skip(rg_idx);
+        } else {
+            access_plan.scan_selection(rg_idx, RowSelection::from(selectors));
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PageBound {
+    start_row: usize,
+    end_row: usize,
+    min_max: Option<(f64, f64)>,
+}
+
+/// Extract validated page row intervals and `(min, max)` bounds for one bbox leaf column.
+///
+/// Returns `None` if the column index is missing/unsupported, lengths disagree,
+/// or page offsets are empty, out of bounds, or not strictly increasing.
+fn covering_column_page_bounds(
+    column_index: &ColumnIndexMetaData,
+    offset_index: &OffsetIndexMetaData,
+    num_rows: usize,
+) -> Option<Vec<PageBound>> {
+    let locations = offset_index.page_locations();
+    let num_pages = locations.len();
+    if num_pages == 0 || num_rows == 0 {
+        return None;
+    }
+
+    // Validate page locations first so subsequent accesses are guaranteed in range
+    // and partition [0, num_rows) without gaps, overlaps, or split rows.
+    let mut starts = Vec::with_capacity(num_pages);
+    for (i, loc) in locations.iter().enumerate() {
+        let start = usize::try_from(loc.first_row_index).ok()?;
+        if i == 0 {
+            if start != 0 {
+                return None;
+            }
+        } else if start <= starts[i - 1] {
+            return None;
+        }
+        if start >= num_rows {
+            return None;
+        }
+        starts.push(start);
+    }
+
+    let mut bounds = Vec::with_capacity(num_pages);
+    match column_index {
+        ColumnIndexMetaData::FLOAT(idx) => {
+            if idx.num_pages() != num_pages as u64
+                || idx.min_values().len() != num_pages
+                || idx.max_values().len() != num_pages
+            {
+                return None;
+            }
+            for i in 0..num_pages {
+                let end_row = starts.get(i + 1).copied().unwrap_or(num_rows);
+                let min_max = if idx.is_null_page(i) {
+                    None
+                } else {
+                    valid_covering_min_max(idx.min_values()[i] as f64, idx.max_values()[i] as f64)
+                };
+                bounds.push(PageBound {
+                    start_row: starts[i],
+                    end_row,
+                    min_max,
+                });
+            }
+        }
+        ColumnIndexMetaData::DOUBLE(idx) => {
+            if idx.num_pages() != num_pages as u64
+                || idx.min_values().len() != num_pages
+                || idx.max_values().len() != num_pages
+            {
+                return None;
+            }
+            for i in 0..num_pages {
+                let end_row = starts.get(i + 1).copied().unwrap_or(num_rows);
+                let min_max = if idx.is_null_page(i) {
+                    None
+                } else {
+                    valid_covering_min_max(idx.min_values()[i], idx.max_values()[i])
+                };
+                bounds.push(PageBound {
+                    start_row: starts[i],
+                    end_row,
+                    min_max,
+                });
+            }
+        }
+        _ => return None,
+    }
+
+    Some(bounds)
+}
+
+fn valid_covering_min_max(lo: f64, hi: f64) -> Option<(f64, f64)> {
+    if lo.is_finite() && hi.is_finite() && lo <= hi {
+        Some((lo, hi))
+    } else {
+        None
+    }
+}
+
+fn bbox_from_covering_bounds(
+    xmin: Option<(f64, f64)>,
+    ymin: Option<(f64, f64)>,
+    xmax: Option<(f64, f64)>,
+    ymax: Option<(f64, f64)>,
+) -> Option<BoundingBox> {
+    let (xmin, ymin, xmax, ymax) = (xmin?, ymin?, xmax?, ymax?);
+    if xmin.0.is_finite()
+        && xmax.1.is_finite()
+        && ymin.0.is_finite()
+        && ymax.1.is_finite()
+        && xmin.0 <= xmax.1
+        && ymin.0 <= ymax.1
+    {
+        Some(BoundingBox::xy((xmin.0, xmax.1), (ymin.0, ymax.1)))
+    } else {
+        None
+    }
+}
+
+/// Partition `[0, num_rows)` across the union of all page boundaries of active
+/// covering columns, evaluate `spatial_filter` on each elementary row span, and
+/// return coalesced [`RowSelector`]s along with `(matched, pruned, selected_rows)`.
+fn evaluate_covering_page_spans(
+    spatial_filter: &SpatialFilter,
+    active_coverings: &[(&str, [Vec<PageBound>; 4])],
+    num_rows: usize,
+) -> Result<(Vec<RowSelector>, usize, usize, usize)> {
+    let mut boundaries: Vec<usize> = Vec::new();
+    for (_, leaves) in active_coverings {
+        for leaf in leaves {
+            for page in leaf {
+                boundaries.push(page.start_row);
+            }
+        }
+    }
+    boundaries.push(num_rows);
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut cursors: Vec<[usize; 4]> = vec![[0; 4]; active_coverings.len()];
+    let mut selectors: Vec<RowSelector> = Vec::new();
+    let mut matched_spans = 0usize;
+    let mut pruned_spans = 0usize;
+    let mut selected_rows = 0usize;
+
+    for span in boundaries.windows(2) {
+        let start = span[0];
+        let end = span[1];
+        let span_rows = end - start;
+
+        let mut stats_by_name = HashMap::with_capacity(active_coverings.len());
+        for (col_idx, (field_name, leaves)) in active_coverings.iter().enumerate() {
+            let mut leaf_bounds = [None; 4];
+            for k in 0..4 {
+                let leaf = &leaves[k];
+                let cursor = &mut cursors[col_idx][k];
+                while *cursor + 1 < leaf.len() && leaf[*cursor].end_row <= start {
+                    *cursor += 1;
+                }
+                leaf_bounds[k] = leaf[*cursor].min_max;
+            }
+            if let Some(bbox) = bbox_from_covering_bounds(
+                leaf_bounds[0],
+                leaf_bounds[1],
+                leaf_bounds[2],
+                leaf_bounds[3],
+            ) {
+                stats_by_name.insert(
+                    (*field_name).to_string(),
+                    GeoStatistics::unspecified().with_bbox(Some(bbox)),
+                );
+            }
+        }
+
+        let keep = spatial_filter.evaluate(&TableGeoStatistics::ByName(stats_by_name))?;
+        if keep {
+            matched_spans += 1;
+            selected_rows += span_rows;
+        } else {
+            pruned_spans += 1;
+        }
+
+        let skip = !keep;
+        if let Some(last) = selectors.last_mut()
+            && last.skip == skip
+        {
+            last.row_count += span_rows;
+        } else {
+            selectors.push(if skip {
+                RowSelector::skip(span_rows)
+            } else {
+                RowSelector::select(span_rows)
+            });
+        }
+    }
+
+    Ok((selectors, matched_spans, pruned_spans, selected_rows))
 }
 
 /// Filter an access plan using the Parquet GeoStatistics, if present
@@ -1777,5 +2114,494 @@ mod test {
             }"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn covering_page_spans_misaligned_and_null_and_invalid_bounds() {
+        let col_geom = Column::new("geom", 0);
+
+        // xmin has 2 wider pages ([0..20), [20..40)); ymin/xmax/ymax have 4 pages of 10 rows.
+        // Page 0 of xmin covers x in [0, 10], which spans both ymin/xmax/ymax pages [0..10) and [10..20).
+        let active_coverings = [(
+            "geom",
+            [
+                vec![
+                    PageBound {
+                        start_row: 0,
+                        end_row: 20,
+                        min_max: Some((0.0, 10.0)),
+                    },
+                    PageBound {
+                        start_row: 20,
+                        end_row: 40,
+                        min_max: Some((20.0, 30.0)),
+                    },
+                ],
+                vec![
+                    PageBound {
+                        start_row: 0,
+                        end_row: 10,
+                        min_max: Some((0.0, 0.0)),
+                    },
+                    PageBound {
+                        start_row: 10,
+                        end_row: 20,
+                        min_max: Some((10.0, 10.0)),
+                    },
+                    PageBound {
+                        start_row: 20,
+                        end_row: 30,
+                        min_max: Some((20.0, 20.0)),
+                    },
+                    PageBound {
+                        start_row: 30,
+                        end_row: 40,
+                        min_max: Some((30.0, 30.0)),
+                    },
+                ],
+                vec![
+                    PageBound {
+                        start_row: 0,
+                        end_row: 10,
+                        min_max: Some((1.0, 1.0)),
+                    },
+                    PageBound {
+                        start_row: 10,
+                        end_row: 20,
+                        min_max: Some((11.0, 11.0)),
+                    },
+                    PageBound {
+                        start_row: 20,
+                        end_row: 30,
+                        min_max: Some((21.0, 21.0)),
+                    },
+                    PageBound {
+                        start_row: 30,
+                        end_row: 40,
+                        min_max: Some((31.0, 31.0)),
+                    },
+                ],
+                vec![
+                    PageBound {
+                        start_row: 0,
+                        end_row: 10,
+                        min_max: Some((1.0, 1.0)),
+                    },
+                    PageBound {
+                        start_row: 10,
+                        end_row: 20,
+                        min_max: Some((11.0, 11.0)),
+                    },
+                    PageBound {
+                        start_row: 20,
+                        end_row: 30,
+                        min_max: Some((21.0, 21.0)),
+                    },
+                    PageBound {
+                        start_row: 30,
+                        end_row: 40,
+                        min_max: Some((31.0, 31.0)),
+                    },
+                ],
+            ],
+        )];
+
+        // Query x in [5, 6], y in [10.2, 10.8] must keep span [10..20) because xmin's
+        // wider page [0..20) overlaps x in [5, 6], while skipping [0..10) and [20..40).
+        let filter =
+            SpatialFilter::Intersects(col_geom.clone(), BoundingBox::xy((5.0, 6.0), (10.2, 10.8)));
+        let (selectors, matched, pruned, selected_rows) =
+            evaluate_covering_page_spans(&filter, &active_coverings, 40).unwrap();
+        assert_eq!(matched, 1);
+        assert_eq!(pruned, 3);
+        assert_eq!(selected_rows, 10);
+        assert_eq!(
+            selectors,
+            vec![
+                RowSelector::skip(10),
+                RowSelector::select(10),
+                RowSelector::skip(20),
+            ]
+        );
+
+        // OR predicate keeps both matching spans without coalescing across the skipped middle.
+        let or_filter = SpatialFilter::Or(
+            Box::new(SpatialFilter::Intersects(
+                col_geom.clone(),
+                BoundingBox::xy((0.2, 0.8), (0.2, 0.8)),
+            )),
+            Box::new(SpatialFilter::Intersects(
+                col_geom.clone(),
+                BoundingBox::xy((20.2, 20.8), (20.2, 20.8)),
+            )),
+        );
+        let (selectors, matched, pruned, selected_rows) =
+            evaluate_covering_page_spans(&or_filter, &active_coverings, 40).unwrap();
+        assert_eq!(matched, 2);
+        assert_eq!(pruned, 2);
+        assert_eq!(selected_rows, 20);
+        assert_eq!(
+            selectors,
+            vec![
+                RowSelector::select(10),
+                RowSelector::skip(10),
+                RowSelector::select(10),
+                RowSelector::skip(10),
+            ]
+        );
+
+        // ST_HasZ must never prune on 2D bbox covering pages.
+        let has_z = SpatialFilter::HasZ(col_geom);
+        let (_, matched, pruned, selected_rows) =
+            evaluate_covering_page_spans(&has_z, &active_coverings, 40).unwrap();
+        assert_eq!(matched, 4);
+        assert_eq!(pruned, 0);
+        assert_eq!(selected_rows, 40);
+
+        // Validate min/max and bbox sanity guards fail open on NaN, Inf, and inverted ranges.
+        assert_eq!(valid_covering_min_max(f64::NAN, 1.0), None);
+        assert_eq!(valid_covering_min_max(f64::NEG_INFINITY, 1.0), None);
+        assert_eq!(valid_covering_min_max(5.0, 2.0), None);
+        assert_eq!(valid_covering_min_max(1.0, 2.0), Some((1.0, 2.0)));
+        assert_eq!(
+            bbox_from_covering_bounds(
+                Some((10.0, 12.0)),
+                Some((0.0, 1.0)),
+                Some((2.0, 4.0)),
+                Some((2.0, 3.0)),
+            ),
+            None
+        );
+        assert_eq!(
+            bbox_from_covering_bounds(
+                Some((0.0, 1.0)),
+                Some((5.0, 6.0)),
+                Some((2.0, 3.0)),
+                Some((1.0, 2.0)),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn covering_page_spans_multi_column_and_covers_and_null_pages() {
+        let col_a = Column::new("geom_a", 0);
+        let col_b = Column::new("geom_b", 1);
+
+        type RangeOpt = Option<(f64, f64)>;
+        let mk_pages = |xs: [(RangeOpt, RangeOpt); 3]| {
+            let mk_col = |vals: [RangeOpt; 3]| {
+                vec![
+                    PageBound {
+                        start_row: 0,
+                        end_row: 10,
+                        min_max: vals[0],
+                    },
+                    PageBound {
+                        start_row: 10,
+                        end_row: 20,
+                        min_max: vals[1],
+                    },
+                    PageBound {
+                        start_row: 20,
+                        end_row: 30,
+                        min_max: vals[2],
+                    },
+                ]
+            };
+            [
+                mk_col([xs[0].0, xs[1].0, xs[2].0]),
+                mk_col([xs[0].1, xs[1].1, xs[2].1]),
+                mk_col([xs[0].0, xs[1].0, xs[2].0]),
+                mk_col([xs[0].1, xs[1].1, xs[2].1]),
+            ]
+        };
+
+        let active_coverings = [
+            (
+                "geom_a",
+                mk_pages([
+                    (None, None), // null page -> must fail open
+                    (Some((10.0, 12.0)), Some((10.0, 12.0))),
+                    (Some((30.0, 32.0)), Some((30.0, 32.0))),
+                ]),
+            ),
+            (
+                "geom_b",
+                mk_pages([
+                    (Some((100.0, 102.0)), Some((100.0, 102.0))),
+                    (Some((100.0, 102.0)), Some((100.0, 102.0))),
+                    (Some((10.0, 12.0)), Some((10.0, 12.0))),
+                ]),
+            ),
+        ];
+
+        // geom_a matches page 0 (unknown/null) and page 1; geom_b matches page 2 -> all kept.
+        let or_filter = SpatialFilter::Or(
+            Box::new(SpatialFilter::Intersects(
+                col_a.clone(),
+                BoundingBox::xy((10.5, 11.5), (10.5, 11.5)),
+            )),
+            Box::new(SpatialFilter::Intersects(
+                col_b,
+                BoundingBox::xy((10.5, 11.5), (10.5, 11.5)),
+            )),
+        );
+        let (_, matched, pruned, selected_rows) =
+            evaluate_covering_page_spans(&or_filter, &active_coverings, 30).unwrap();
+        assert_eq!((matched, pruned, selected_rows), (3, 0, 30));
+
+        // Planar Covers: page 1 ([10, 12]^2) covers [10.5, 11.5]^2, page 0 fails open (null), page 2 skipped.
+        let covers_filter = SpatialFilter::Covers(
+            col_a,
+            BoundingBox::xy((10.5, 11.5), (10.5, 11.5)),
+            sedona_geometry::types::Edges::Planar,
+        );
+        let (selectors, matched, pruned, selected_rows) =
+            evaluate_covering_page_spans(&covers_filter, &active_coverings, 30).unwrap();
+        assert_eq!((matched, pruned, selected_rows), (2, 1, 20));
+        assert_eq!(
+            selectors,
+            vec![RowSelector::select(20), RowSelector::skip(10)]
+        );
+    }
+
+    #[test]
+    fn covering_page_bounds_rejects_malformed_offsets() {
+        use parquet::file::page_index::offset_index::{OffsetIndexMetaData, PageLocation};
+
+        let make_offset = |first_rows: &[i64]| OffsetIndexMetaData {
+            page_locations: first_rows
+                .iter()
+                .map(|&first_row_index| PageLocation {
+                    offset: 0,
+                    compressed_page_size: 16,
+                    first_row_index,
+                })
+                .collect(),
+            unencoded_byte_array_data_bytes: None,
+        };
+
+        assert!(
+            covering_column_page_bounds(&ColumnIndexMetaData::NONE, &make_offset(&[0]), 10)
+                .is_none()
+        );
+        assert!(
+            covering_column_page_bounds(&ColumnIndexMetaData::NONE, &make_offset(&[]), 10)
+                .is_none()
+        );
+        assert!(
+            covering_column_page_bounds(&ColumnIndexMetaData::NONE, &make_offset(&[1, 5]), 10)
+                .is_none()
+        );
+        assert!(
+            covering_column_page_bounds(&ColumnIndexMetaData::NONE, &make_offset(&[0, 5, 5]), 10)
+                .is_none()
+        );
+        assert!(
+            covering_column_page_bounds(&ColumnIndexMetaData::NONE, &make_offset(&[-1, 5]), 10)
+                .is_none()
+        );
+        assert!(
+            covering_column_page_bounds(&ColumnIndexMetaData::NONE, &make_offset(&[0, 10]), 10)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn covering_pages_skip_all_and_preserve_existing_selection() {
+        let file_schema = file_schema_with_covering();
+        let covering_specs = [None, Some([2, 3, 4, 5]), None];
+
+        // Write a real Parquet file with 1 RG of 30 rows and 3 pages of 10 rows each.
+        let bbox_fields: arrow_schema::Fields = vec![
+            Field::new("xmin", DataType::Float64, true),
+            Field::new("ymin", DataType::Float64, true),
+            Field::new("xmax", DataType::Float64, true),
+            Field::new("ymax", DataType::Float64, true),
+        ]
+        .into();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("not_geo", DataType::Binary, true),
+            WKB_GEOMETRY.to_storage_field("some_geo", true).unwrap(),
+            Field::new("bbox", DataType::Struct(bbox_fields.clone()), true),
+        ]));
+        let not_geo: BinaryArray = vec![Some(&b"a"[..]); 30].into_iter().collect();
+        let geom: BinaryArray = vec![Some(&b"\x01"[..]); 30].into_iter().collect();
+        let xmins: Vec<f64> = (0..30).map(|i| (i / 10 * 10) as f64).collect();
+        let ymins: Vec<f64> = (0..30).map(|i| (i / 10 * 10) as f64).collect();
+        let xmaxs: Vec<f64> = (0..30).map(|i| (i / 10 * 10 + 1) as f64).collect();
+        let ymaxs: Vec<f64> = (0..30).map(|i| (i / 10 * 10 + 1) as f64).collect();
+        let bbox = arrow_array::StructArray::new(
+            bbox_fields,
+            vec![
+                Arc::new(arrow_array::Float64Array::from(xmins)) as ArrayRef,
+                Arc::new(arrow_array::Float64Array::from(ymins)) as ArrayRef,
+                Arc::new(arrow_array::Float64Array::from(xmaxs)) as ArrayRef,
+                Arc::new(arrow_array::Float64Array::from(ymaxs)) as ArrayRef,
+            ],
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(not_geo), Arc::new(geom), Arc::new(bbox)],
+        )
+        .unwrap();
+
+        let mut buf = Vec::new();
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_compression(parquet::basic::Compression::UNCOMPRESSED)
+            .set_statistics_enabled(parquet::file::properties::EnabledStatistics::Page)
+            .set_max_row_group_row_count(Some(100))
+            .set_data_page_row_count_limit(10)
+            .build();
+        {
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let parquet_metadata = parquet::file::metadata::ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .parse_and_finish(&bytes::Bytes::from(buf))
+            .unwrap();
+
+        // 1. Disjoint window inside the RG bbox -> skips entire row group.
+        let metrics = GeoParquetFileOpenerMetrics::new(&ExecutionPlanMetricsSet::new());
+        let mut plan = ParquetAccessPlan::new_all(1);
+        filter_access_plan_using_geoparquet_covering_pages(
+            &file_schema,
+            &mut plan,
+            &SpatialFilter::Intersects(
+                Column::new("some_geo", 1),
+                BoundingBox::xy((5.0, 6.0), (5.0, 6.0)),
+            ),
+            &covering_specs,
+            &parquet_metadata,
+            &metrics,
+        )
+        .unwrap();
+        assert!(plan.row_group_indexes().is_empty());
+        assert_eq!(metrics.pages_spatial_pruned.matched(), 0);
+        assert_eq!(metrics.pages_spatial_pruned.pruned(), 3);
+
+        // 2. Intersects with pre-existing RowSelection ([skip(5), select(25)]).
+        let metrics = GeoParquetFileOpenerMetrics::new(&ExecutionPlanMetricsSet::new());
+        let mut plan = ParquetAccessPlan::new_all(1);
+        plan.scan_selection(
+            0,
+            RowSelection::from(vec![RowSelector::skip(5), RowSelector::select(25)]),
+        );
+        filter_access_plan_using_geoparquet_covering_pages(
+            &file_schema,
+            &mut plan,
+            &SpatialFilter::Intersects(
+                Column::new("some_geo", 1),
+                BoundingBox::xy((10.2, 10.8), (10.2, 10.8)),
+            ),
+            &covering_specs,
+            &parquet_metadata,
+            &metrics,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.into_overall_row_selection(parquet_metadata.row_groups())
+                .unwrap(),
+            Some(RowSelection::from(vec![
+                RowSelector::skip(10),
+                RowSelector::select(10),
+                RowSelector::skip(10),
+            ]))
+        );
+        assert_eq!(metrics.pages_spatial_pruned.matched(), 1);
+        assert_eq!(metrics.pages_spatial_pruned.pruned(), 2);
+
+        // 3. Unknown spatial filter skips page evaluation and does not touch metrics.
+        let metrics = GeoParquetFileOpenerMetrics::new(&ExecutionPlanMetricsSet::new());
+        let mut plan = ParquetAccessPlan::new_all(1);
+        filter_access_plan_using_geoparquet_covering_pages(
+            &file_schema,
+            &mut plan,
+            &SpatialFilter::Unknown,
+            &covering_specs,
+            &parquet_metadata,
+            &metrics,
+        )
+        .unwrap();
+        assert_eq!(plan.row_group_indexes(), vec![0]);
+        assert_eq!(metrics.pages_spatial_pruned.matched(), 0);
+        assert_eq!(metrics.pages_spatial_pruned.pruned(), 0);
+
+        // 4. Metadata without page index fails open cleanly.
+        let no_page_index =
+            parquet::file::metadata::ParquetMetaDataBuilder::from(parquet_metadata.clone())
+                .set_column_index(None)
+                .build();
+        let metrics = GeoParquetFileOpenerMetrics::new(&ExecutionPlanMetricsSet::new());
+        let mut plan = ParquetAccessPlan::new_all(1);
+        filter_access_plan_using_geoparquet_covering_pages(
+            &file_schema,
+            &mut plan,
+            &SpatialFilter::Intersects(
+                Column::new("some_geo", 1),
+                BoundingBox::xy((5.0, 6.0), (5.0, 6.0)),
+            ),
+            &covering_specs,
+            &no_page_index,
+            &metrics,
+        )
+        .unwrap();
+        assert_eq!(plan.row_group_indexes(), vec![0]);
+        assert_eq!(metrics.pages_spatial_pruned.matched(), 0);
+        assert_eq!(metrics.pages_spatial_pruned.pruned(), 0);
+    }
+
+    #[test]
+    fn covering_page_bounds_rejects_mismatched_column_index() {
+        use parquet::file::page_index::offset_index::{OffsetIndexMetaData, PageLocation};
+
+        let make_offset = |first_rows: &[i64]| OffsetIndexMetaData {
+            page_locations: first_rows
+                .iter()
+                .map(|&first_row_index| PageLocation {
+                    offset: 0,
+                    compressed_page_size: 16,
+                    first_row_index,
+                })
+                .collect(),
+            unencoded_byte_array_data_bytes: None,
+        };
+
+        // Write a 2-page Double column to get a real ColumnIndexMetaData::DOUBLE with 2 pages.
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Float64, true)]));
+        let vals = arrow_array::Float64Array::from((0..20).map(|i| i as f64).collect::<Vec<_>>());
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(vals)]).unwrap();
+        let mut buf = Vec::new();
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_compression(parquet::basic::Compression::UNCOMPRESSED)
+            .set_statistics_enabled(parquet::file::properties::EnabledStatistics::Page)
+            .set_max_row_group_row_count(Some(100))
+            .set_data_page_row_count_limit(10)
+            .build();
+        {
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let parquet_metadata = parquet::file::metadata::ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .parse_and_finish(&bytes::Bytes::from(buf))
+            .unwrap();
+        let col_idx = &parquet_metadata.column_index().unwrap()[0][0];
+        let offset_idx = &parquet_metadata.offset_index().unwrap()[0][0];
+
+        assert_eq!(
+            covering_column_page_bounds(col_idx, offset_idx, 20)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(covering_column_page_bounds(col_idx, &make_offset(&[0, 5, 10]), 20).is_none());
     }
 }
