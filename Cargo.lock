@@ -6235,9 +6235,11 @@ dependencies = [
  "sedona-common",
  "sedona-schema",
  "sedona-testing",
+ "serde_json",
  "thiserror 2.0.20",
  "tokio",
  "twox-hash",
+ "zarrs",
 ]
 
 [[package]]

@@ -40,7 +40,9 @@ lru = { workspace = true }
 twox-hash = { workspace = true }
 sedona-common = { workspace = true }
 sedona-schema = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+zarrs = { workspace = true, features = ["blosc", "crc32c", "gzip", "sharding", "transpose", "zlib", "zstd"] }
 
 [dev-dependencies]
 sedona-testing = { workspace = true }
