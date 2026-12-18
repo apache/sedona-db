@@ -50,11 +50,14 @@ use datafusion::{
 };
 use datafusion::{dataframe::DataFrameWriteOptions, execution::memory_pool::MemoryLimit};
 use datafusion_common::config::{CsvOptions, JsonOptions};
-use datafusion_common::not_impl_err;
-use datafusion_common::TableReference;
+use datafusion_common::{not_impl_err, ParamValues, TableReference};
 use datafusion_expr::dml::InsertOp;
 use datafusion_expr::sqlparser::dialect::{dialect_from_str, Dialect};
-use datafusion_expr::{AggregateUDFImpl, LogicalPlanBuilder, ScalarUDF, ScalarUDFImpl, SortExpr};
+use datafusion_expr::{
+    AggregateUDFImpl, LogicalPlan, LogicalPlanBuilder, ScalarUDF, ScalarUDFImpl, SortExpr,
+    UNNAMED_TABLE,
+};
+use datafusion_physical_plan::ExecutionPlan;
 use parking_lot::Mutex;
 use sedona_catalog::SedonaCatalogList;
 use sedona_common::{sedona_internal_datafusion_err, SedonaOptions};
@@ -743,30 +746,46 @@ impl SedonaContext {
         Ok(())
     }
 
-    /// Creates a [`DataFrame`] from SQL query text that may contain one or more
-    /// statements
-    pub async fn multi_sql(&self, sql: &str) -> Result<Vec<DataFrame>> {
+    /// Execute a physical plan immediately and wrap its results in an in-memory
+    /// [`DataFrame`] so repeated collections do not re-execute side effects.
+    async fn collect_plan(&self, plan: Arc<dyn ExecutionPlan>) -> Result<DataFrame> {
+        let schema = plan.schema();
+        let batches = datafusion_physical_plan::collect(plan, self.ctx.task_ctx()).await?;
+        let table = MemTable::try_new(schema, vec![batches])?;
+        self.ctx.read_table(Arc::new(table))
+    }
+
+    fn parse_sql(&self, sql: &str) -> Result<VecDeque<Statement>> {
         let task_ctx = self.ctx.task_ctx();
         let dialect = &task_ctx.session_config().options().sql_parser.dialect;
         let dialect = ThreadSafeDialect::try_new(dialect)?;
 
-        let statements = dialect.parse(sql)?;
+        dialect.parse(sql)
+    }
+
+    async fn execute_statement(&self, statement: Statement) -> Result<DataFrame> {
+        let plan = create_plan_from_sql(self, statement.clone()).await?;
+        if let Some(plan) = resolve_sedona_catalog_ddl(self, &plan, &statement).await? {
+            // Like DataFusion's built-in DDL, finish catalog mutations before
+            // planning the next statement. Return results that can be collected
+            // repeatedly without executing the DDL again.
+            self.collect_plan(plan).await
+        } else {
+            let df = self.ctx.execute_logical_plan(plan).await?;
+            // Execute DML statements (INSERT, UPDATE, DELETE, TRUNCATE, MERGE)
+            // eagerly like DDL and SET so mutations complete during `.sql()` /
+            // `multi_sql()` and repeated collects do not re-run them.
+            execute_dml_if_bound(df).await
+        }
+    }
+
+    /// Creates a [`DataFrame`] from SQL query text that may contain one or more
+    /// statements
+    pub async fn multi_sql(&self, sql: &str) -> Result<Vec<DataFrame>> {
+        let statements = self.parse_sql(sql)?;
         let mut results = Vec::with_capacity(statements.len());
         for statement in statements {
-            let plan = create_plan_from_sql(self, statement.clone()).await?;
-            let df = if let Some(plan) = resolve_sedona_catalog_ddl(self, &plan, &statement).await?
-            {
-                // Like DataFusion's built-in DDL, finish catalog mutations before
-                // planning the next statement. Return results that can be collected
-                // repeatedly without executing the DDL again.
-                let schema = plan.schema();
-                let batches = datafusion_physical_plan::collect(plan, self.ctx.task_ctx()).await?;
-                let table = MemTable::try_new(schema, vec![batches])?;
-                self.ctx.read_table(Arc::new(table))?
-            } else {
-                self.ctx.execute_logical_plan(plan).await?
-            };
-            results.push(df);
+            results.push(self.execute_statement(statement).await?);
         }
 
         Ok(results)
@@ -774,12 +793,15 @@ impl SedonaContext {
 
     /// Creates a [`DataFrame`] from SQL query text containing a single statement
     pub async fn sql(&self, sql: &str) -> Result<DataFrame> {
-        let results = self.multi_sql(sql).await?;
-        if results.len() != 1 {
+        let mut statements = self.parse_sql(sql)?;
+        if statements.len() != 1 {
             return plan_err!("Expected single SQL statement");
         }
 
-        Ok(results[0].clone())
+        let statement = statements
+            .pop_front()
+            .ok_or_else(|| sedona_internal_datafusion_err!("Expected single SQL statement"))?;
+        self.execute_statement(statement).await
     }
 
     /// Creates a [`DataFrame`] for reading a Parquet file with Geo type support
@@ -982,6 +1004,42 @@ pub trait SedonaDataFrame {
     /// Write this DataFrame to newline-delimited JSON file(s), rejecting
     /// geometry columns (see [`Self::write_sedona_csv`]).
     async fn write_sedona_json(self, path: &str) -> Result<Vec<RecordBatch>>;
+
+    /// Bind parameter values to this DataFrame, executing bound DML plans eagerly.
+    ///
+    /// For non-DML plans (or plans that still contain unbound placeholders),
+    /// this behaves like [`DataFrame::with_param_values`]. For a DML plan whose
+    /// placeholders are all bound, the mutation executes once during binding
+    /// and the returned [`DataFrame`] wraps the resulting in-memory count
+    /// batches so repeated collections do not re-run the write.
+    async fn with_sedona_param_values(
+        self,
+        param_values: impl Into<ParamValues> + Send,
+    ) -> Result<DataFrame>;
+}
+
+/// Execute a fully bound DML [`DataFrame`] immediately and wrap its results in
+/// an in-memory [`DataFrame`] so repeated collections do not re-execute the
+/// mutation. Non-DML plans and DML plans with remaining unbound placeholders
+/// are returned unchanged.
+async fn execute_dml_if_bound(df: DataFrame) -> Result<DataFrame> {
+    if matches!(df.logical_plan(), LogicalPlan::Dml(_))
+        && df.logical_plan().get_parameter_names()?.is_empty()
+    {
+        let plan = df.create_physical_plan().await?;
+        let schema = plan.schema();
+        let task_ctx = Arc::new(df.task_ctx());
+        let batches = datafusion_physical_plan::collect(plan, task_ctx).await?;
+        let (state, _) = df.into_parts();
+        let table = MemTable::try_new(schema, vec![batches])?;
+        Ok(DataFrame::new(
+            state,
+            LogicalPlanBuilder::scan(UNNAMED_TABLE, provider_as_source(Arc::new(table)), None)?
+                .build()?,
+        ))
+    } else {
+        Ok(df)
+    }
 }
 
 #[async_trait]
@@ -1063,6 +1121,14 @@ impl SedonaDataFrame for DataFrame {
         reject_geometry_columns(self.schema().as_arrow(), "JSON")?;
         self.write_json(path, DataFrameWriteOptions::new(), None::<JsonOptions>)
             .await
+    }
+
+    async fn with_sedona_param_values(
+        self,
+        param_values: impl Into<ParamValues> + Send,
+    ) -> Result<DataFrame> {
+        let df = self.with_param_values(param_values)?;
+        execute_dml_if_bound(df).await
     }
 }
 
@@ -2651,5 +2717,677 @@ mod tests {
                 .ffi
                 .use_async
         );
+    }
+
+    #[tokio::test]
+    async fn dml_sql_executes_eagerly_and_collect_is_idempotent() -> Result<()> {
+        let ctx = SedonaContext::new();
+        ctx.sql("CREATE TABLE dml_test (id INT, val INT)").await?;
+
+        // INSERT executes during .sql() without collecting the returned DataFrame.
+        let insert_df = ctx
+            .sql("INSERT INTO dml_test VALUES (1, 10), (2, 20)")
+            .await?;
+        let rows = ctx
+            .sql("SELECT id, val FROM dml_test ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        #[rustfmt::skip]
+        assert_batches_eq!(
+            [
+                "+----+-----+",
+                "| id | val |",
+                "+----+-----+",
+                "| 1  | 10  |",
+                "| 2  | 20  |",
+                "+----+-----+",
+            ],
+            &rows
+        );
+
+        // Collecting the INSERT DataFrame repeatedly returns the row count
+        // without inserting rows again.
+        for batches in [
+            insert_df.clone().collect().await?,
+            insert_df.collect().await?,
+        ] {
+            #[rustfmt::skip]
+            assert_batches_eq!(
+                [
+                    "+-------+",
+                    "| count |",
+                    "+-------+",
+                    "| 2     |",
+                    "+-------+",
+                ],
+                &batches
+            );
+        }
+        let rows = ctx
+            .sql("SELECT id, val FROM dml_test ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        #[rustfmt::skip]
+        assert_batches_eq!(
+            [
+                "+----+-----+",
+                "| id | val |",
+                "+----+-----+",
+                "| 1  | 10  |",
+                "| 2  | 20  |",
+                "+----+-----+",
+            ],
+            &rows
+        );
+
+        // UPDATE executes during .sql() and repeated collects do not re-apply it.
+        let update_df = ctx
+            .sql("UPDATE dml_test SET val = val + 5 WHERE id = 2")
+            .await?;
+        let rows = ctx
+            .sql("SELECT id, val FROM dml_test ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        #[rustfmt::skip]
+        assert_batches_eq!(
+            [
+                "+----+-----+",
+                "| id | val |",
+                "+----+-----+",
+                "| 1  | 10  |",
+                "| 2  | 25  |",
+                "+----+-----+",
+            ],
+            &rows
+        );
+        for batches in [
+            update_df.clone().collect().await?,
+            update_df.collect().await?,
+        ] {
+            #[rustfmt::skip]
+            assert_batches_eq!(
+                [
+                    "+-------+",
+                    "| count |",
+                    "+-------+",
+                    "| 1     |",
+                    "+-------+",
+                ],
+                &batches
+            );
+        }
+        let rows = ctx
+            .sql("SELECT id, val FROM dml_test ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        #[rustfmt::skip]
+        assert_batches_eq!(
+            [
+                "+----+-----+",
+                "| id | val |",
+                "+----+-----+",
+                "| 1  | 10  |",
+                "| 2  | 25  |",
+                "+----+-----+",
+            ],
+            &rows
+        );
+
+        // DELETE executes during .sql() and repeated collects do not re-apply it.
+        let delete_df = ctx.sql("DELETE FROM dml_test WHERE id = 1").await?;
+        let rows = ctx
+            .sql("SELECT id, val FROM dml_test ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        #[rustfmt::skip]
+        assert_batches_eq!(
+            [
+                "+----+-----+",
+                "| id | val |",
+                "+----+-----+",
+                "| 2  | 25  |",
+                "+----+-----+",
+            ],
+            &rows
+        );
+        for batches in [
+            delete_df.clone().collect().await?,
+            delete_df.collect().await?,
+        ] {
+            #[rustfmt::skip]
+            assert_batches_eq!(
+                [
+                    "+-------+",
+                    "| count |",
+                    "+-------+",
+                    "| 1     |",
+                    "+-------+",
+                ],
+                &batches
+            );
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dml_multi_sql_executes_in_order_and_stops_on_error() -> Result<()> {
+        let ctx = SedonaContext::new();
+        let results = ctx
+            .multi_sql(
+                "CREATE TABLE multi_dml (id INT, val INT);
+                 INSERT INTO multi_dml VALUES (1, 10), (2, 20);
+                 UPDATE multi_dml SET val = 200 WHERE id = 2;
+                 DELETE FROM multi_dml WHERE id = 1;
+                 SELECT id, val FROM multi_dml ORDER BY id",
+            )
+            .await?;
+        assert_eq!(results.len(), 5);
+
+        // Collecting only the final SELECT must observe all preceding DML statements.
+        let rows = results[4].clone().collect().await?;
+        #[rustfmt::skip]
+        assert_batches_eq!(
+            [
+                "+----+-----+",
+                "| id | val |",
+                "+----+-----+",
+                "| 2  | 200 |",
+                "+----+-----+",
+            ],
+            &rows
+        );
+
+        // Collecting the DML DataFrames multiple times preserves counts without mutating.
+        for (df, expected_count) in [(&results[1], "2"), (&results[2], "1"), (&results[3], "1")] {
+            for batches in [df.clone().collect().await?, df.clone().collect().await?] {
+                assert_batches_eq!(
+                    [
+                        "+-------+",
+                        "| count |",
+                        "+-------+",
+                        &format!("| {expected_count:<5} |"),
+                        "+-------+",
+                    ],
+                    &batches
+                );
+            }
+        }
+        let rows = ctx
+            .sql("SELECT id, val FROM multi_dml ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        #[rustfmt::skip]
+        assert_batches_eq!(
+            [
+                "+----+-----+",
+                "| id | val |",
+                "+----+-----+",
+                "| 2  | 200 |",
+                "+----+-----+",
+            ],
+            &rows
+        );
+
+        // A DML execution error must fail in multi_sql() and prevent subsequent statements.
+        let err = ctx
+            .multi_sql(
+                "INSERT INTO multi_dml VALUES (3, 30);
+                 INSERT INTO multi_dml SELECT 4, 1 / 0;
+                 INSERT INTO multi_dml VALUES (5, 50)",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("divide by zero"),
+            "unexpected error: {err}"
+        );
+        let rows = ctx
+            .sql("SELECT id, val FROM multi_dml ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        #[rustfmt::skip]
+        assert_batches_eq!(
+            [
+                "+----+-----+",
+                "| id | val |",
+                "+----+-----+",
+                "| 2  | 200 |",
+                "| 3  | 30  |",
+                "+----+-----+",
+            ],
+            &rows
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sql_multi_statement_dml_errors_before_executing() -> Result<()> {
+        let ctx = SedonaContext::new();
+        ctx.sql("CREATE TABLE single_stmt_dml (id INT)").await?;
+
+        let err = ctx
+            .sql("INSERT INTO single_stmt_dml VALUES (2); INSERT INTO single_stmt_dml VALUES (3)")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Expected single SQL statement"),
+            "unexpected error: {err}"
+        );
+
+        let rows = ctx
+            .sql("SELECT id FROM single_stmt_dml")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explain_dml_stays_lazy_and_does_not_mutate() -> Result<()> {
+        let ctx = SedonaContext::new();
+        ctx.sql("CREATE TABLE explain_dml (id INT)").await?;
+
+        let explain_df = ctx
+            .sql("EXPLAIN INSERT INTO explain_dml VALUES (1)")
+            .await?;
+        let rows = ctx
+            .sql("SELECT id FROM explain_dml")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+
+        let explain_batches = explain_df.collect().await?;
+        let plan_text =
+            datafusion::arrow::util::pretty::pretty_format_batches(&explain_batches)?.to_string();
+        assert!(plan_text.contains("Dml"), "{plan_text}");
+
+        let rows = ctx
+            .sql("SELECT id FROM explain_dml")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepared_and_parameterized_dml_sql() -> Result<()> {
+        use datafusion_common::ScalarValue;
+
+        let ctx = SedonaContext::new();
+        ctx.sql("CREATE TABLE param_dml (id INT)").await?;
+
+        // PREPARE + EXECUTE of DML executes eagerly on EXECUTE.
+        let results = ctx
+            .multi_sql(
+                "PREPARE ins(INT) AS INSERT INTO param_dml VALUES ($1);
+                 EXECUTE ins(42)",
+            )
+            .await?;
+        assert_eq!(results.len(), 2);
+        let rows = ctx
+            .sql("SELECT id FROM param_dml ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        #[rustfmt::skip]
+        assert_batches_eq!(
+            [
+                "+----+",
+                "| id |",
+                "+----+",
+                "| 42 |",
+                "+----+",
+            ],
+            &rows
+        );
+        for batches in [
+            results[1].clone().collect().await?,
+            results[1].clone().collect().await?,
+        ] {
+            #[rustfmt::skip]
+            assert_batches_eq!(
+                [
+                    "+-------+",
+                    "| count |",
+                    "+-------+",
+                    "| 1     |",
+                    "+-------+",
+                ],
+                &batches
+            );
+        }
+
+        // Unbound placeholders remain lazy and reusable; binding executes DML once.
+        let df = ctx.sql("INSERT INTO param_dml VALUES ($1)").await?;
+        let rows = ctx
+            .sql("SELECT id FROM param_dml ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+
+        let bound = df
+            .clone()
+            .with_sedona_param_values(vec![ScalarValue::Int32(Some(99))])
+            .await?;
+        // Row 99 must be visible immediately after binding, before collecting `bound`.
+        let rows = ctx
+            .sql("SELECT id FROM param_dml ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        #[rustfmt::skip]
+        assert_batches_eq!(
+            [
+                "+----+",
+                "| id |",
+                "+----+",
+                "| 42 |",
+                "| 99 |",
+                "+----+",
+            ],
+            &rows
+        );
+
+        // Collecting the same bound result twice returns the same count without re-inserting.
+        for counts in [bound.clone().collect().await?, bound.collect().await?] {
+            #[rustfmt::skip]
+            assert_batches_eq!(
+                [
+                    "+-------+",
+                    "| count |",
+                    "+-------+",
+                    "| 1     |",
+                    "+-------+",
+                ],
+                &counts
+            );
+        }
+        let rows = ctx
+            .sql("SELECT id FROM param_dml ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        #[rustfmt::skip]
+        assert_batches_eq!(
+            [
+                "+----+",
+                "| id |",
+                "+----+",
+                "| 42 |",
+                "| 99 |",
+                "+----+",
+            ],
+            &rows
+        );
+
+        // The unbound DataFrame stays reusable for subsequent bindings.
+        let bound_second = df
+            .with_sedona_param_values(vec![ScalarValue::Int32(Some(100))])
+            .await?;
+        let rows = ctx
+            .sql("SELECT id FROM param_dml ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        #[rustfmt::skip]
+        assert_batches_eq!(
+            [
+                "+-----+",
+                "| id  |",
+                "+-----+",
+                "| 42  |",
+                "| 99  |",
+                "| 100 |",
+                "+-----+",
+            ],
+            &rows
+        );
+        let counts = bound_second.collect().await?;
+        #[rustfmt::skip]
+        assert_batches_eq!(
+            [
+                "+-------+",
+                "| count |",
+                "+-------+",
+                "| 1     |",
+                "+-------+",
+            ],
+            &counts
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn custom_table_provider_dml_executes_once_during_sql() -> Result<()> {
+        use arrow_array::UInt64Array;
+        use arrow_schema::SchemaRef;
+        use datafusion::catalog::Session;
+        use datafusion::datasource::TableType;
+        use datafusion::physical_expr::EquivalenceProperties;
+        use datafusion_common::tree_node::TreeNodeRecursion;
+        use datafusion_execution::TaskContext;
+        use datafusion_expr::Expr;
+        use datafusion_physical_plan::memory::MemoryStream;
+        use datafusion_physical_plan::{
+            DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties,
+            SendableRecordBatchStream,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingDmlExec {
+            executions: Arc<AtomicUsize>,
+            count_value: u64,
+            properties: Arc<PlanProperties>,
+        }
+
+        impl CountingDmlExec {
+            fn new(executions: Arc<AtomicUsize>, count_value: u64) -> Self {
+                let schema = Arc::new(Schema::new(vec![Field::new(
+                    "count",
+                    DataType::UInt64,
+                    false,
+                )]));
+                let properties = Arc::new(PlanProperties::new(
+                    EquivalenceProperties::new(schema),
+                    datafusion_physical_plan::Partitioning::UnknownPartitioning(1),
+                    datafusion_physical_plan::execution_plan::EmissionType::Incremental,
+                    datafusion_physical_plan::execution_plan::Boundedness::Bounded,
+                ));
+                Self {
+                    executions,
+                    count_value,
+                    properties,
+                }
+            }
+        }
+
+        impl DisplayAs for CountingDmlExec {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                write!(f, "CountingDmlExec")
+            }
+        }
+
+        impl ExecutionPlan for CountingDmlExec {
+            fn name(&self) -> &str {
+                "CountingDmlExec"
+            }
+
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.properties
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![]
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                if !children.is_empty() {
+                    return datafusion_common::internal_err!(
+                        "CountingDmlExec does not have children"
+                    );
+                }
+                Ok(self)
+            }
+
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+            ) -> Result<TreeNodeRecursion> {
+                Ok(TreeNodeRecursion::Continue)
+            }
+
+            fn execute(
+                &self,
+                _partition: usize,
+                _context: Arc<TaskContext>,
+            ) -> Result<SendableRecordBatchStream> {
+                self.executions.fetch_add(1, Ordering::SeqCst);
+                let schema = self.schema();
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(UInt64Array::from(vec![self.count_value]))],
+                )?;
+                Ok(Box::pin(MemoryStream::try_new(vec![batch], schema, None)?))
+            }
+        }
+
+        #[derive(Debug)]
+        struct CountingDmlTable {
+            schema: SchemaRef,
+            insert_runs: Arc<AtomicUsize>,
+            update_runs: Arc<AtomicUsize>,
+            delete_runs: Arc<AtomicUsize>,
+            truncate_runs: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl TableProvider for CountingDmlTable {
+            fn schema(&self) -> SchemaRef {
+                Arc::clone(&self.schema)
+            }
+
+            fn table_type(&self) -> TableType {
+                TableType::Base
+            }
+
+            async fn scan(
+                &self,
+                _state: &dyn Session,
+                projection: Option<&Vec<usize>>,
+                _filters: &[Expr],
+                _limit: Option<usize>,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                let schema = match projection {
+                    Some(indices) => Arc::new(self.schema.project(indices)?),
+                    None => Arc::clone(&self.schema),
+                };
+                Ok(Arc::new(datafusion_physical_plan::empty::EmptyExec::new(
+                    schema,
+                )))
+            }
+
+            async fn insert_into(
+                &self,
+                _state: &dyn Session,
+                _input: Arc<dyn ExecutionPlan>,
+                _insert_op: InsertOp,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                Ok(Arc::new(CountingDmlExec::new(
+                    Arc::clone(&self.insert_runs),
+                    10,
+                )))
+            }
+
+            async fn update(
+                &self,
+                _state: &dyn Session,
+                _assignments: Vec<(String, Expr)>,
+                _filters: Vec<Expr>,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                Ok(Arc::new(CountingDmlExec::new(
+                    Arc::clone(&self.update_runs),
+                    20,
+                )))
+            }
+
+            async fn delete_from(
+                &self,
+                _state: &dyn Session,
+                _filters: Vec<Expr>,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                Ok(Arc::new(CountingDmlExec::new(
+                    Arc::clone(&self.delete_runs),
+                    30,
+                )))
+            }
+
+            async fn truncate(&self, _state: &dyn Session) -> Result<Arc<dyn ExecutionPlan>> {
+                Ok(Arc::new(CountingDmlExec::new(
+                    Arc::clone(&self.truncate_runs),
+                    40,
+                )))
+            }
+        }
+
+        let ctx = SedonaContext::new();
+        let insert_runs = Arc::new(AtomicUsize::new(0));
+        let update_runs = Arc::new(AtomicUsize::new(0));
+        let delete_runs = Arc::new(AtomicUsize::new(0));
+        let truncate_runs = Arc::new(AtomicUsize::new(0));
+        let table = Arc::new(CountingDmlTable {
+            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)])),
+            insert_runs: Arc::clone(&insert_runs),
+            update_runs: Arc::clone(&update_runs),
+            delete_runs: Arc::clone(&delete_runs),
+            truncate_runs: Arc::clone(&truncate_runs),
+        });
+        ctx.ctx.register_table("custom_dml", table)?;
+
+        for (sql, counter, expected_count) in [
+            ("INSERT INTO custom_dml VALUES (1)", &insert_runs, 10u64),
+            ("UPDATE custom_dml SET id = 2", &update_runs, 20u64),
+            ("DELETE FROM custom_dml WHERE id = 2", &delete_runs, 30u64),
+            ("TRUNCATE TABLE custom_dml", &truncate_runs, 40u64),
+        ] {
+            let df = ctx.sql(sql).await?;
+            assert_eq!(counter.load(Ordering::SeqCst), 1, "{sql}");
+
+            for batches in [df.clone().collect().await?, df.collect().await?] {
+                assert_eq!(batches.len(), 1, "{sql}");
+                let counts = batches[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap();
+                assert_eq!(counts.value(0), expected_count, "{sql}");
+            }
+            assert_eq!(counter.load(Ordering::SeqCst), 1, "{sql} re-executed");
+        }
+
+        Ok(())
     }
 }

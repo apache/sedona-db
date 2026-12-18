@@ -213,6 +213,7 @@ mod tests {
         assert_array_equal(
             &tester.invoke_wkb_array(INPUTS.to_vec()).unwrap(),
             &expected,
+            &tester.return_type().unwrap(),
         );
     }
 
@@ -246,6 +247,7 @@ mod tests {
         assert_array_equal(
             &tester.invoke_wkb_array(INPUTS.to_vec()).unwrap(),
             &expected,
+            &tester.return_type().unwrap(),
         );
     }
 }

@@ -52,6 +52,53 @@ pub(crate) fn scan_pixels(
     buffer: &NdBuffer,
     mut visit: impl FnMut(i64, i64, &[u8]) -> ControlFlow<()>,
 ) -> Result<()> {
+    let Some(PixelLayout {
+        height,
+        width,
+        row_stride,
+        col_stride,
+        offset,
+        size,
+    }) = pixel_layout(func, buffer)?
+    else {
+        return Ok(());
+    };
+
+    // Every offset below lies within the range checked by pixel_layout.
+    for row in 0..height {
+        let row_start = offset + row * row_stride;
+        for col in 0..width {
+            let start = (row_start + col * col_stride) as usize;
+            if visit(col, row, &buffer.buffer[start..start + size as usize]).is_break() {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Count every position in a validated band, including repeated positions in broadcast views.
+pub(crate) fn pixel_count(func: &str, buffer: &NdBuffer) -> Result<usize> {
+    let Some(layout) = pixel_layout(func, buffer)? else {
+        return Ok(0);
+    };
+    usize::try_from(layout.height)
+        .ok()
+        .zip(usize::try_from(layout.width).ok())
+        .and_then(|(height, width)| height.checked_mul(width))
+        .ok_or_else(|| exec_datafusion_err!("{func}: pixel count overflow"))
+}
+
+struct PixelLayout {
+    height: i64,
+    width: i64,
+    row_stride: i64,
+    col_stride: i64,
+    offset: i64,
+    size: i64,
+}
+
+fn pixel_layout(func: &str, buffer: &NdBuffer) -> Result<Option<PixelLayout>> {
     let (Ok([height, width]), Ok([row_stride, col_stride])) = (
         <[i64; 2]>::try_from(buffer.shape.as_slice()),
         <[i64; 2]>::try_from(buffer.strides.as_slice()),
@@ -62,7 +109,7 @@ pub(crate) fn scan_pixels(
         return exec_err!("{func}: band buffer has a negative shape [{height}, {width}]");
     }
     if height == 0 || width == 0 {
-        return Ok(());
+        return Ok(None);
     }
 
     let size = buffer.data_type.byte_size() as i64;
@@ -84,17 +131,14 @@ pub(crate) fn scan_pixels(
         return exec_err!("{func}: band view reaches outside its buffer");
     }
 
-    // Every offset below lies within [lowest, end), which was checked above.
-    for row in 0..height {
-        let row_start = offset + row * row_stride;
-        for col in 0..width {
-            let start = (row_start + col * col_stride) as usize;
-            if visit(col, row, &buffer.buffer[start..start + size as usize]).is_break() {
-                return Ok(());
-            }
-        }
-    }
-    Ok(())
+    Ok(Some(PixelLayout {
+        height,
+        width,
+        row_stride,
+        col_stride,
+        offset,
+        size,
+    }))
 }
 
 /// Tests raw pixel bytes against a band's nodata value.
@@ -178,6 +222,40 @@ mod tests {
             ControlFlow::Continue(())
         })?;
         Ok(seen)
+    }
+
+    #[test]
+    fn count_validates_views_without_scanning_pixels() {
+        for (shape, strides, offset) in [
+            ([2, 3], [3, 1], 0),
+            ([2, 3], [4, 1], 0),
+            ([2, 3], [-3, -1], 5),
+            ([2, 3], [0, 0], 0),
+        ] {
+            let buffer = buffer_of(&[0; 8], shape, strides, offset);
+            assert_eq!(
+                pixel_count("test", &buffer).unwrap(),
+                scan(&buffer).unwrap().len()
+            );
+        }
+        assert_eq!(
+            pixel_count("test", &buffer_of(&[], [0, 3], [3, 1], 0)).unwrap(),
+            0
+        );
+        assert_eq!(
+            pixel_count("test", &buffer_of(&[], [3, 0], [0, 1], 0)).unwrap(),
+            0
+        );
+        assert!(pixel_count("test", &buffer_of(&[0], [-1, 1], [1, 1], 0)).is_err());
+        assert!(pixel_count("test", &buffer_of(&[0], [2, 2], [2, 1], 0)).is_err());
+        assert!(pixel_count("test", &buffer_of(&[0], [1, 1], [1, 1], u64::MAX)).is_err());
+    }
+
+    #[test]
+    fn count_reports_shape_product_overflow_for_a_broadcast_view() {
+        let buffer = buffer_of(&[0], [i64::MAX, i64::MAX], [0, 0], 0);
+        let err = pixel_count("test", &buffer).unwrap_err().to_string();
+        assert!(err.contains("pixel count overflow"), "{err}");
     }
 
     #[test]

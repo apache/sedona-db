@@ -383,7 +383,7 @@ mod tests {
         let expected: Arc<dyn arrow_array::Array> = Arc::new(Float64Array::from(expected_values));
 
         let result = tester.invoke_array(Arc::new(rasters)).unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     /// A north-up raster, a null, and a sheared raster with distinct skews
@@ -451,6 +451,6 @@ mod tests {
         let result = tester
             .invoke_array(Arc::new(build_composite_test_rasters()))
             .unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 }

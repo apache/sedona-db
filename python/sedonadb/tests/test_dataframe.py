@@ -419,6 +419,94 @@ def test_params(con):
         con.sql("SELECT $one + 1 AS col").show()
 
 
+def test_dml_sql_and_params():
+    con = sedonadb.connect()
+    con.sql("CREATE TABLE dml_test (id BIGINT)")
+
+    # Invalid wrapper arguments must fail before executing eager DML.
+    with pytest.raises(
+        ValueError, match="params must be a list, tuple, or dict of scalar values"
+    ):
+        con.sql("INSERT INTO dml_test VALUES (1)", params=42)
+    assert con.sql("SELECT * FROM dml_test").count() == 0
+
+    with pytest.raises(TypeError, match="params keys must be strings"):
+        con.sql("INSERT INTO dml_test VALUES (1)", params={1: "bad"})
+    assert con.sql("SELECT * FROM dml_test").count() == 0
+
+    with pytest.raises(ValueError, match="Can't create SedonaDB literal"):
+        con.sql("INSERT INTO dml_test VALUES (1)", params=[object()])
+    assert con.sql("SELECT * FROM dml_test").count() == 0
+
+    with pytest.raises(
+        sedonadb._lib.SedonaError, match="Expected Arrow scalar input to be of length 1"
+    ):
+        con.sql("INSERT INTO dml_test VALUES (1)", params=[pa.array([1, 2])])
+    assert con.sql("SELECT * FROM dml_test").count() == 0
+
+    # Multiple statements in sql() must fail before executing any DML.
+    with pytest.raises(
+        sedonadb._lib.SedonaError, match="Expected single SQL statement"
+    ):
+        con.sql("INSERT INTO dml_test VALUES (2); INSERT INTO dml_test VALUES (3)")
+    assert con.sql("SELECT * FROM dml_test").count() == 0
+
+    # Unbound parameterized DML stays lazy and reusable; binding executes once.
+    df = con.sql("INSERT INTO dml_test VALUES ($1)")
+    assert con.sql("SELECT * FROM dml_test").count() == 0
+
+    bound = df.with_params(99)
+    assert con.sql("SELECT id FROM dml_test ORDER BY id").to_pandas()[
+        "id"
+    ].tolist() == [99]
+    for counts in (bound.to_pandas(), bound.to_pandas()):
+        assert counts["count"].tolist() == [1]
+    assert con.sql("SELECT id FROM dml_test ORDER BY id").to_pandas()[
+        "id"
+    ].tolist() == [99]
+
+    # Reusing the unbound DataFrame binds and inserts a second row.
+    df.with_params(100)
+    assert con.sql("SELECT id FROM dml_test ORDER BY id").to_pandas()[
+        "id"
+    ].tolist() == [
+        99,
+        100,
+    ]
+
+    # sql(..., params=...) executes once on bind and stays idempotent on collect.
+    bound_sql = con.sql("INSERT INTO dml_test VALUES ($1)", params=[101])
+    assert con.sql("SELECT id FROM dml_test ORDER BY id").to_pandas()[
+        "id"
+    ].tolist() == [
+        99,
+        100,
+        101,
+    ]
+    for counts in (bound_sql.to_pandas(), bound_sql.to_pandas()):
+        assert counts["count"].tolist() == [1]
+    assert con.sql("SELECT id FROM dml_test ORDER BY id").to_pandas()[
+        "id"
+    ].tolist() == [
+        99,
+        100,
+        101,
+    ]
+
+    # Named parameters also execute once on bind and stay idempotent on collect.
+    bound_named = con.sql("INSERT INTO dml_test SELECT $id", params={"id": 102})
+    for counts in (bound_named.to_pandas(), bound_named.to_pandas()):
+        assert counts["count"].tolist() == [1]
+    assert con.sql("SELECT id FROM dml_test ORDER BY id").to_pandas()[
+        "id"
+    ].tolist() == [
+        99,
+        100,
+        101,
+        102,
+    ]
+
+
 def test_dataframe_to_arrow(con):
     df = con.sql("SELECT 1 as one, ST_GeomFromWKT('POINT (0 1)') as geom")
     expected_schema = pa.schema(

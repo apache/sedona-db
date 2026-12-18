@@ -204,7 +204,6 @@ impl MorselPlanner for GeoParquetMetadataPlanner {
                     &self.metrics,
                 )?;
                 filter_access_plan_using_native_geostats(
-                    &self.file_schema,
                     &mut access_plan,
                     &spatial_filter,
                     &parquet_metadata,
@@ -471,7 +470,6 @@ fn filter_access_plan_using_geoparquet_covering(
 /// Iterates through an existing access plan and skips row groups based on
 /// the Parquet format GeoStatistics (i.e., Geometry/Geography Parquet types).
 fn filter_access_plan_using_native_geostats(
-    file_schema: &SchemaRef,
     access_plan: &mut ParquetAccessPlan,
     spatial_filter: &SpatialFilter,
     parquet_metadata: &ParquetMetaData,
@@ -484,34 +482,35 @@ fn filter_access_plan_using_native_geostats(
         return Ok(());
     }
 
-    // Get the indices we need to index in to the Parquet column()s.
-    // For schemas with no nested columns, this will be a sequential
-    // range of 0..n.
-    let top_level_indices = top_level_column_indices(parquet_metadata);
-
-    // If there are no native geometry or geography logical types at the
-    // top level indices, don't iterate through the row groups. This has the side-effect
-    // of ensuring the row_groups_spatial_pruned matched count is not double counted except
-    // in the rare case where we prune based on both.
+    // Collect the file's top-level native geometry or geography columns as
+    // (file field name, leaf column index). The file's column order and column
+    // set may differ from the table schema, so statistics are keyed by name.
     let parquet_schema = parquet_metadata.file_metadata().schema_descr();
-    if top_level_indices.iter().all(|i| {
-        !matches!(
-            parquet_schema.column(*i).logical_type_ref(),
-            Some(LogicalType::Geometry(_)) | Some(LogicalType::Geography(_))
-        )
-    }) {
+    let top_level_fields = parquet_schema.root_schema().get_fields();
+    let native_geo_columns = top_level_column_indices(parquet_metadata)
+        .into_iter()
+        .zip(top_level_fields)
+        .filter(|(column_index, _)| {
+            matches!(
+                parquet_schema.column(*column_index).logical_type_ref(),
+                Some(LogicalType::Geometry(_)) | Some(LogicalType::Geography(_))
+            )
+        })
+        .map(|(column_index, field)| (field.name(), column_index))
+        .collect::<Vec<_>>();
+
+    // If there are no native geometry or geography columns, don't iterate through
+    // the row groups. This has the side-effect of ensuring the row_groups_spatial_pruned
+    // matched count is not double counted except in the rare case where we prune
+    // based on both.
+    if native_geo_columns.is_empty() {
         return Ok(());
     }
 
     // Iterate through the row groups
     for i in row_group_indices_to_scan {
-        // Generate row group statistics based on the covering statistics
-        let row_group_column_geo_stats =
-            row_group_native_geo_stats(parquet_metadata.row_group(i), &top_level_indices);
-        let row_group_geo_stats = TableGeoStatistics::try_from_stats_and_schema(
-            &row_group_column_geo_stats,
-            file_schema,
-        )?;
+        let row_group_geo_stats =
+            row_group_native_geo_stats(parquet_metadata.row_group(i), &native_geo_columns);
 
         // Evaluate predicate!
         if !spatial_filter.evaluate(&row_group_geo_stats)? {
@@ -664,25 +663,27 @@ fn parse_column_coverings(
         .collect()
 }
 
-/// Calculates a Vec of [GeoStatistics] based on Parquet-native GeoStatistics
+/// Calculates [TableGeoStatistics] based on Parquet-native GeoStatistics
 ///
-/// Each element is either a [GeoStatistics] populated with a [BoundingBox]
-/// or [GeoStatistics::unspecified], which is a value that will ensure that
-/// any spatial predicate that references those statistics will evaluate to
-/// true.
+/// Statistics are keyed by the file's column names. Each named column gets a
+/// [GeoStatistics] populated from its native statistics or
+/// [GeoStatistics::unspecified] if it has none; columns not listed are treated
+/// as unspecified when the predicate is evaluated.
 fn row_group_native_geo_stats(
     row_group_metadata: &RowGroupMetaData,
-    column_indices: &[usize],
-) -> Vec<GeoStatistics> {
-    column_indices
+    columns: &[(&str, usize)],
+) -> TableGeoStatistics {
+    let stats = columns
         .iter()
-        .map(|column_index| {
+        .map(|(name, column_index)| {
             let native_geo_stats_opt = row_group_metadata.column(*column_index).geo_statistics();
-            native_geo_stats_opt
+            let geo_stats = native_geo_stats_opt
                 .map(parquet_geo_stats_to_sedona_geo_stats)
-                .unwrap_or(GeoStatistics::unspecified())
+                .unwrap_or(GeoStatistics::unspecified());
+            (name.to_string(), geo_stats)
         })
-        .collect()
+        .collect();
+    TableGeoStatistics::ByName(stats)
 }
 
 /// Convert Parquet [GeospatialStatistics] into Sedona [GeoStatistics]
@@ -750,12 +751,13 @@ fn parquet_geo_stats_to_sedona_geo_stats(
     out
 }
 
-/// Calculates column indices for top-level columns of file_schema
+/// Calculates column indices for the top-level fields of the Parquet file
 ///
 /// We need to build a list of top-level indices, where the indices refer to the
 /// flattened list of columns (e.g., `.column(i)` in row group metadata). Each
 /// top-level field contributes the index of its first leaf, so a nested field
-/// (several leaves) keeps its place and the list lines up with file_schema.
+/// (several leaves) keeps its place and the list lines up with the file's
+/// top-level fields.
 fn top_level_column_indices(parquet_metadata: &ParquetMetaData) -> Vec<usize> {
     let mut top_level_indices = Vec::new();
     let schema_descr = parquet_metadata.file_metadata().schema_descr();
@@ -794,6 +796,7 @@ mod test {
 
     use arrow_array::{ArrayRef, BinaryArray, BinaryViewArray, Int64Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
+    use datafusion_physical_expr::expressions::Column;
     use parquet::{
         arrow::ArrowSchemaConverter,
         file::{
@@ -1043,18 +1046,198 @@ mod test {
         let indices = top_level_column_indices(&parquet_metadata);
         assert_eq!(indices, vec![0, 1, 5]);
 
-        // The statistics line up with file_schema, so the geometry column resolves
-        let column_geo_stats = row_group_native_geo_stats(parquet_metadata.row_group(0), &indices);
-        assert_eq!(
-            column_geo_stats,
-            vec![
-                GeoStatistics::unspecified(),
-                GeoStatistics::unspecified(),
-                GeoStatistics::unspecified()
-                    .with_bbox(Some(BoundingBox::xy((1.0, 2.0), (3.0, 4.0)))),
-            ]
-        );
-        TableGeoStatistics::try_from_stats_and_schema(&column_geo_stats, &file_schema).unwrap();
+        // some_geo resolves to leaf 5, so its bbox (x 1..2, y 3..4) prunes a
+        // window it doesn't intersect and keeps one it does
+        let metrics = GeoParquetFileOpenerMetrics::new(&ExecutionPlanMetricsSet::new());
+        let mut access_plan = ParquetAccessPlan::new_all(1);
+        filter_access_plan_using_native_geostats(
+            &mut access_plan,
+            &SpatialFilter::Intersects(
+                Column::new("some_geo", 2),
+                BoundingBox::xy((10.0, 11.0), (10.0, 11.0)),
+            ),
+            &parquet_metadata,
+            &metrics,
+        )
+        .unwrap();
+        assert_eq!(access_plan.row_group_indexes(), Vec::<usize>::new());
+
+        let mut access_plan = ParquetAccessPlan::new_all(1);
+        filter_access_plan_using_native_geostats(
+            &mut access_plan,
+            &SpatialFilter::Intersects(
+                Column::new("some_geo", 2),
+                BoundingBox::xy((1.5, 1.6), (3.5, 3.6)),
+            ),
+            &parquet_metadata,
+            &metrics,
+        )
+        .unwrap();
+        assert_eq!(access_plan.row_group_indexes(), vec![0]);
+    }
+
+    #[test]
+    fn native_geo_stats_file_column_order_differs_from_table() {
+        // Table schema is (id, geom, other_geom); the file stores (id, other_geom, geom)
+        let file_schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            WKB_GEOMETRY.to_storage_field("other_geom", true).unwrap(),
+            WKB_GEOMETRY.to_storage_field("geom", true).unwrap(),
+        ]);
+        let parquet_schema = Arc::new(ArrowSchemaConverter::new().convert(&file_schema).unwrap());
+        assert!(matches!(
+            parquet_schema.column(2).logical_type_ref(),
+            Some(LogicalType::Geometry(_))
+        ));
+
+        // Row group 0: geom near the origin, other_geom far away. Row group 1: the reverse.
+        let row_group_0 = RowGroupMetaData::builder(parquet_schema.clone())
+            .set_column_metadata(vec![
+                ColumnChunkMetaData::builder(parquet_schema.column(0))
+                    .build()
+                    .unwrap(),
+                ColumnChunkMetaData::builder(parquet_schema.column(1))
+                    .set_geo_statistics(Box::new(GeospatialStatistics::new(
+                        Some(parquet::geospatial::bounding_box::BoundingBox::new(
+                            100.0, 101.0, 100.0, 101.0,
+                        )),
+                        None,
+                    )))
+                    .build()
+                    .unwrap(),
+                ColumnChunkMetaData::builder(parquet_schema.column(2))
+                    .set_geo_statistics(Box::new(GeospatialStatistics::new(
+                        Some(parquet::geospatial::bounding_box::BoundingBox::new(
+                            0.0, 1.0, 0.0, 1.0,
+                        )),
+                        None,
+                    )))
+                    .build()
+                    .unwrap(),
+            ])
+            .build()
+            .unwrap();
+        let row_group_1 = RowGroupMetaData::builder(parquet_schema.clone())
+            .set_column_metadata(vec![
+                ColumnChunkMetaData::builder(parquet_schema.column(0))
+                    .build()
+                    .unwrap(),
+                ColumnChunkMetaData::builder(parquet_schema.column(1))
+                    .set_geo_statistics(Box::new(GeospatialStatistics::new(
+                        Some(parquet::geospatial::bounding_box::BoundingBox::new(
+                            0.0, 1.0, 0.0, 1.0,
+                        )),
+                        None,
+                    )))
+                    .build()
+                    .unwrap(),
+                ColumnChunkMetaData::builder(parquet_schema.column(2))
+                    .set_geo_statistics(Box::new(GeospatialStatistics::new(
+                        Some(parquet::geospatial::bounding_box::BoundingBox::new(
+                            100.0, 101.0, 100.0, 101.0,
+                        )),
+                        None,
+                    )))
+                    .build()
+                    .unwrap(),
+            ])
+            .build()
+            .unwrap();
+        let parquet_metadata = ParquetMetaDataBuilder::new(FileMetaData::new(
+            0,
+            0,
+            None,
+            None,
+            parquet_schema.clone(),
+            None,
+        ))
+        .add_row_group(row_group_0)
+        .add_row_group(row_group_1)
+        .build();
+
+        // geom is column 1 of the table but column 2 of the file
+        let mut access_plan = ParquetAccessPlan::new_all(2);
+        filter_access_plan_using_native_geostats(
+            &mut access_plan,
+            &SpatialFilter::Intersects(
+                Column::new("geom", 1),
+                BoundingBox::xy((-1.0, 2.0), (-1.0, 2.0)),
+            ),
+            &parquet_metadata,
+            &GeoParquetFileOpenerMetrics::new(&ExecutionPlanMetricsSet::new()),
+        )
+        .unwrap();
+        assert_eq!(access_plan.row_group_indexes(), vec![0]);
+    }
+
+    #[test]
+    fn native_geo_stats_file_missing_table_column() {
+        // Table schema is (id, added, geom); the file was written before `added` existed
+        let file_schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            WKB_GEOMETRY.to_storage_field("geom", true).unwrap(),
+        ]);
+        let parquet_schema = Arc::new(ArrowSchemaConverter::new().convert(&file_schema).unwrap());
+
+        let row_group_0 = RowGroupMetaData::builder(parquet_schema.clone())
+            .set_column_metadata(vec![
+                ColumnChunkMetaData::builder(parquet_schema.column(0))
+                    .build()
+                    .unwrap(),
+                ColumnChunkMetaData::builder(parquet_schema.column(1))
+                    .set_geo_statistics(Box::new(GeospatialStatistics::new(
+                        Some(parquet::geospatial::bounding_box::BoundingBox::new(
+                            0.0, 1.0, 0.0, 1.0,
+                        )),
+                        None,
+                    )))
+                    .build()
+                    .unwrap(),
+            ])
+            .build()
+            .unwrap();
+        let row_group_1 = RowGroupMetaData::builder(parquet_schema.clone())
+            .set_column_metadata(vec![
+                ColumnChunkMetaData::builder(parquet_schema.column(0))
+                    .build()
+                    .unwrap(),
+                ColumnChunkMetaData::builder(parquet_schema.column(1))
+                    .set_geo_statistics(Box::new(GeospatialStatistics::new(
+                        Some(parquet::geospatial::bounding_box::BoundingBox::new(
+                            100.0, 101.0, 100.0, 101.0,
+                        )),
+                        None,
+                    )))
+                    .build()
+                    .unwrap(),
+            ])
+            .build()
+            .unwrap();
+        let parquet_metadata = ParquetMetaDataBuilder::new(FileMetaData::new(
+            0,
+            0,
+            None,
+            None,
+            parquet_schema.clone(),
+            None,
+        ))
+        .add_row_group(row_group_0)
+        .add_row_group(row_group_1)
+        .build();
+
+        // geom is column 2 of the table but the file has only two columns
+        let mut access_plan = ParquetAccessPlan::new_all(2);
+        filter_access_plan_using_native_geostats(
+            &mut access_plan,
+            &SpatialFilter::Intersects(
+                Column::new("geom", 2),
+                BoundingBox::xy((-1.0, 2.0), (-1.0, 2.0)),
+            ),
+            &parquet_metadata,
+            &GeoParquetFileOpenerMetrics::new(&ExecutionPlanMetricsSet::new()),
+        )
+        .unwrap();
+        assert_eq!(access_plan.row_group_indexes(), vec![0]);
     }
 
     #[test]

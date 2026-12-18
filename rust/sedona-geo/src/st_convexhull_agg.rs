@@ -676,12 +676,12 @@ mod tests {
         let result = tester
             .aggregate_groups(&batches, group_indices.clone(), None, vec![])
             .unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
 
         let result = tester
             .aggregate_groups(&batches, group_indices.clone(), None, vec![1, 1, 1, 1])
             .unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
 
         let filter = vec![false, false, true, true, false, false];
         let expected = create_array(
@@ -692,7 +692,7 @@ mod tests {
         let result = tester
             .aggregate_groups(&batches, group_indices.clone(), Some(&filter), vec![])
             .unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
     #[rstest]
@@ -720,7 +720,7 @@ mod tests {
             &[Some("LINESTRING (0 0, 1 1)"), Some("POINT (5 5)")],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
     #[test]
@@ -735,6 +735,7 @@ mod tests {
         assert_array_equal(
             &emitted_first[0],
             &create_array(&[Some("POINT (0 0)")], &WKB_GEOMETRY),
+            &WKB_GEOMETRY,
         );
 
         // old group 1 is now group 0, group 1 here is brand new
@@ -749,7 +750,7 @@ mod tests {
             &[Some("LINESTRING (10 10, 11 11)"), Some("POINT (99 99)")],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
     #[test]
@@ -774,7 +775,7 @@ mod tests {
 
         let result = acc.evaluate(EmitTo::All).unwrap();
         let expected = create_array(&[Some("LINESTRING (0 0, 5 5)")], &WKB_GEOMETRY);
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
     #[test]

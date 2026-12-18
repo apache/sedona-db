@@ -310,17 +310,17 @@ mod tests {
         let result_identity_z = tester_z
             .invoke_arrays(prepare_args(points.clone(), &[Some(0.0_f64)]))
             .unwrap();
-        assert_array_equal(&result_identity_z, &expected_identity);
+        assert_array_equal(&result_identity_z, &expected_identity, &WKB_GEOMETRY);
 
         let result_identity_x = tester_x
             .invoke_arrays(prepare_args(points.clone(), &[Some(0.0_f64)]))
             .unwrap();
-        assert_array_equal(&result_identity_x, &expected_identity);
+        assert_array_equal(&result_identity_x, &expected_identity, &WKB_GEOMETRY);
 
         let result_identity_y = tester_y
             .invoke_arrays(prepare_args(points.clone(), &[Some(0.0_f64)]))
             .unwrap();
-        assert_array_equal(&result_identity_y, &expected_identity);
+        assert_array_equal(&result_identity_y, &expected_identity, &WKB_GEOMETRY);
 
         // Don't test the rotated results here since it's hard to match with the exact number.
     }

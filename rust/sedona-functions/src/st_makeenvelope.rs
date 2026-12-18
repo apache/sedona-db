@@ -234,6 +234,7 @@ mod tests {
                 ],
                 &WKB_GEOMETRY,
             ),
+            &WKB_GEOMETRY,
         );
     }
 
@@ -270,6 +271,7 @@ mod tests {
                 [Some("OGC:CRS84"), Some("EPSG:3857")],
                 &WKB_GEOMETRY,
             ),
+            &tester.return_type().unwrap(),
         );
     }
 

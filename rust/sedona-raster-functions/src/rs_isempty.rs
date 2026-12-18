@@ -123,7 +123,7 @@ mod tests {
         let expected: Arc<dyn arrow_array::Array> =
             Arc::new(BooleanArray::from(vec![Some(false), None, Some(false)]));
         let result = tester.invoke_array(Arc::new(rasters)).unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
 
         // Null raster → null.
         let result = tester.invoke_scalar(ScalarValue::Null).unwrap();
@@ -140,6 +140,6 @@ mod tests {
         let empty = raster_from_single_band(0, 2, BandDataType::UInt8, &[], None);
         let result = tester.invoke_array(Arc::new(empty)).unwrap();
         let expected: Arc<dyn arrow_array::Array> = Arc::new(BooleanArray::from(vec![Some(true)]));
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 }

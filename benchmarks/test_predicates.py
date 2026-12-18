@@ -14,50 +14,24 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-import pytest
-from test_bench_base import TestBenchBase
-from sedonadb.testing import (
-    DuckDBSingleThread,
-    PostGISSingleThread,
-    SedonaDBSingleThread,
-)
+from scalar import benchmark_scalar, scalar_cases
 
 
-class TestBenchPredicates(TestBenchBase):
-    @pytest.mark.parametrize(
-        "eng", [SedonaDBSingleThread, PostGISSingleThread, DuckDBSingleThread]
-    )
-    @pytest.mark.parametrize(
-        "table",
-        [
-            "polygons_simple",
-            "polygons_complex",
-        ],
+class TestBenchPredicates:
+    @scalar_cases(
+        ["polygons_simple", "polygons_complex"],
+        geopolars_tables=["polygons_simple", "polygons_complex"],
     )
     def test_st_contains(self, benchmark, eng, table):
-        eng = self._get_eng(eng)
+        benchmark_scalar(
+            benchmark,
+            eng,
+            table,
+            "ST_Contains(geom1, geom2)",
+            # DE-9IM contains pattern: T*****FF*.
+            lambda geo: geo.relate("geom1", "geom2").str.contains(r"^[012].....FF"),
+        )
 
-        def queries():
-            eng.execute_and_collect(f"SELECT ST_Contains(geom1, geom2) from {table}")
-
-        benchmark(queries)
-
-    @pytest.mark.parametrize(
-        "eng", [SedonaDBSingleThread, PostGISSingleThread, DuckDBSingleThread]
-    )
-    @pytest.mark.parametrize(
-        "table",
-        [
-            "polygons_simple",
-            "polygons_complex",
-        ],
-    )
+    @scalar_cases(["polygons_simple", "polygons_complex"])
     def test_st_dwithin(self, benchmark, eng, table):
-        eng = self._get_eng(eng)
-
-        def queries():
-            eng.execute_and_collect(
-                f"SELECT ST_DWithin(geom1, geom2, 1.0) from {table}"
-            )
-
-        benchmark(queries)
+        benchmark_scalar(benchmark, eng, table, "ST_DWithin(geom1, geom2, 1.0)")

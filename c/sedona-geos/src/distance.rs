@@ -141,6 +141,10 @@ mod tests {
 
         let expected: ArrayRef =
             arrow_array!(Float64, [Some(31.155515639003543), None, None, None]);
-        assert_array_equal(&tester.invoke_array_array(lhs, rhs).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(lhs, rhs).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 }

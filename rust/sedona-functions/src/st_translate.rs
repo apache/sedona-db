@@ -316,7 +316,7 @@ mod tests {
         );
 
         let result = tester.invoke_arrays(vec![points, dx, dy]).unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
     #[rstest]
@@ -401,7 +401,7 @@ mod tests {
         );
 
         let result = tester.invoke_arrays(vec![points, dx, dy, dz]).unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
     #[rstest]

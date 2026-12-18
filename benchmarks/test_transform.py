@@ -5,38 +5,30 @@
 # to you under the Apache License, Version 2.0 (the
 # "License"); you may not use this file except in compliance
 # with the License.  You may obtain a copy of the License at
-
+#
 #   http://www.apache.org/licenses/LICENSE-2.0
-
+#
 # Unless required by applicable law or agreed to in writing,
 # software distributed under the License is distributed on an
 # "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-import pytest
-from test_bench_base import TestBenchBase
-from sedonadb.testing import (
-    DuckDBSingleThread,
-    SedonaDBSingleThread,
-)
+from scalar import benchmark_scalar, scalar_cases
+from sedonadb.testing import DuckDBSingleThread, SedonaDBSingleThread
 
 
-class TestBenchTransform(TestBenchBase):
-    @pytest.mark.parametrize("eng", [SedonaDBSingleThread, DuckDBSingleThread])
-    @pytest.mark.parametrize(
-        "table",
-        [
-            "points_simple",
-            "collections_complex",
-        ],
+class TestBenchTransform:
+    @scalar_cases(
+        ["points_simple", "collections_complex"],
+        engines=(SedonaDBSingleThread, DuckDBSingleThread),
+        geopolars_tables=["points_simple"],
     )
     def test_st_translate(self, benchmark, eng, table):
-        eng = self._get_eng(eng)
-
-        def queries():
-            eng.execute_and_collect(
-                f"SELECT ST_Translate(geom1, 1.0, 2.0) from {table}"
-            )
-
-        benchmark(queries)
+        benchmark_scalar(
+            benchmark,
+            eng,
+            table,
+            "ST_Translate(geom1, 1.0, 2.0)",
+            lambda geo: geo.to_wkb(geo.translate("geom1", (1.0, 2.0))),
+        )

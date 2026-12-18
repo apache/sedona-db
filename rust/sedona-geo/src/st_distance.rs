@@ -188,7 +188,7 @@ mod tests {
             )
             .unwrap();
         let expected: ArrayRef = Arc::new(Float64Array::from(vec![Some(5.0), None, Some(0.0)]));
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
 
         // Array of Polygons vs a scalar Point: the scalar is parsed once and
         // reused across rows; each row falls back to the general distance. The
@@ -203,7 +203,7 @@ mod tests {
             )
             .unwrap();
         let expected: ArrayRef = Arc::new(Float64Array::from(vec![Some(0.0), Some(0.0)]));
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
 
         // Scalar Point vs array of Points (mirror orientation).
         let result = tester
@@ -213,7 +213,7 @@ mod tests {
             )
             .unwrap();
         let expected: ArrayRef = Arc::new(Float64Array::from(vec![Some(5.0), Some(0.0)]));
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
 
         // Array vs array with mixed Point / Polygon rows.
         let arg0 = create_array(
@@ -225,7 +225,11 @@ mod tests {
         );
         let arg1 = create_array(&[Some("POINT (3 4)"), Some("POINT (10 10)")], &right);
         let expected: ArrayRef = Arc::new(Float64Array::from(vec![Some(5.0), Some(0.0)]));
-        assert_array_equal(&tester.invoke_array_array(arg0, arg1).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_array_array(arg0, arg1).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 
     #[rstest]

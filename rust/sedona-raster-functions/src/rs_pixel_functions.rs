@@ -380,7 +380,7 @@ mod tests {
             .invoke_arrays(vec![Arc::new(rasters), Arc::new(cols), Arc::new(rows)])
             .unwrap();
 
-        assert_array_equal(&result, expected);
+        assert_array_equal(&result, expected, &tester.return_type().unwrap());
     }
 
     #[test]
@@ -409,7 +409,7 @@ mod tests {
             .invoke_arrays(vec![Arc::new(rasters), Arc::new(cols), Arc::new(rows)])
             .unwrap();
 
-        assert_array_equal(&result, expected);
+        assert_array_equal(&result, expected, &tester.return_type().unwrap());
     }
 
     #[test]
@@ -441,7 +441,7 @@ mod tests {
             .invoke_arrays(vec![Arc::new(rasters), Arc::new(cols), Arc::new(rows)])
             .unwrap();
 
-        assert_array_equal(&result, expected);
+        assert_array_equal(&result, expected, &tester.return_type().unwrap());
     }
 
     // -----------------------------------------------------------------------
@@ -488,7 +488,7 @@ mod tests {
             .invoke_arrays(vec![Arc::new(rasters), Arc::new(cols), Arc::new(rows)])
             .unwrap();
 
-        assert_array_equal(&result, expected);
+        assert_array_equal(&result, expected, &tester.return_type().unwrap());
     }
 
     #[test]
@@ -517,7 +517,7 @@ mod tests {
             .invoke_arrays(vec![Arc::new(rasters), Arc::new(cols), Arc::new(rows)])
             .unwrap();
 
-        assert_array_equal(&result, expected);
+        assert_array_equal(&result, expected, &tester.return_type().unwrap());
     }
 
     // -----------------------------------------------------------------------
@@ -564,7 +564,7 @@ mod tests {
             .invoke_arrays(vec![Arc::new(rasters), Arc::new(cols), Arc::new(rows)])
             .unwrap();
 
-        assert_array_equal(&result, expected);
+        assert_array_equal(&result, expected, &tester.return_type().unwrap());
     }
 
     #[test]
@@ -595,6 +595,6 @@ mod tests {
             .invoke_arrays(vec![Arc::new(rasters), Arc::new(cols), Arc::new(rows)])
             .unwrap();
 
-        assert_array_equal(&result, expected);
+        assert_array_equal(&result, expected, &tester.return_type().unwrap());
     }
 }

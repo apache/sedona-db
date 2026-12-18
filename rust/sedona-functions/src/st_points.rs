@@ -444,7 +444,7 @@ mod tests {
         );
 
         let result_points = tester_points.invoke_array(input.clone()).unwrap();
-        assert_array_equal(&result_points, &expected_points);
+        assert_array_equal(&result_points, &expected_points, &sedona_type);
 
         let expected_npoints: Arc<dyn arrow_array::Array> = Arc::new(UInt64Array::from(vec![
             Some(1),
@@ -472,7 +472,11 @@ mod tests {
         ]));
 
         let result_points = tester_npoints.invoke_array(input.clone()).unwrap();
-        assert_array_equal(&result_points, &expected_npoints);
+        assert_array_equal(
+            &result_points,
+            &expected_npoints,
+            &tester_npoints.return_type().unwrap(),
+        );
     }
 
     #[rstest]

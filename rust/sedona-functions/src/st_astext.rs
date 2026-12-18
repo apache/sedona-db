@@ -134,6 +134,7 @@ mod tests {
                 .invoke_wkb_array(vec![Some("POINT(1 2)"), None, Some("POINT(3 5)")])
                 .unwrap(),
             &expected_array,
+            &tester.return_type().unwrap(),
         );
     }
 

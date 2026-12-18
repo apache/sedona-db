@@ -190,6 +190,7 @@ mod tests {
                 [None, None, Some("EPSG:4326")],
                 &WKB_GEOMETRY,
             ),
+            &tester.return_type().unwrap(),
         );
     }
 }

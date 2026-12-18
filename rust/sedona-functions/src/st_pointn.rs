@@ -187,7 +187,7 @@ mod tests {
         let result1 = tester_pointn
             .invoke_array_scalar(input_linestrings.clone(), ScalarValue::Int64(Some(1)))
             .unwrap();
-        assert_array_equal(&result1, &expected1);
+        assert_array_equal(&result1, &expected1, &sedona_type);
 
         // second points
         let expected2 = create_array(
@@ -203,7 +203,7 @@ mod tests {
         let result2 = tester_pointn
             .invoke_array_scalar(input_linestrings.clone(), ScalarValue::Int64(Some(2)))
             .unwrap();
-        assert_array_equal(&result2, &expected2);
+        assert_array_equal(&result2, &expected2, &sedona_type);
 
         // second points from tail
         let expected2_tail = create_array(
@@ -219,7 +219,7 @@ mod tests {
         let result2_tail = tester_pointn
             .invoke_array_scalar(input_linestrings.clone(), ScalarValue::Int64(Some(-2)))
             .unwrap();
-        assert_array_equal(&result2_tail, &expected2_tail);
+        assert_array_equal(&result2_tail, &expected2_tail, &sedona_type);
 
         // out of range or 0
         let expected_null = create_array(&[None, None, None, None], &sedona_type);
@@ -227,22 +227,22 @@ mod tests {
         let result_zero = tester_pointn
             .invoke_array_scalar(input_linestrings.clone(), ScalarValue::Int64(Some(0)))
             .unwrap();
-        assert_array_equal(&result_zero, &expected_null);
+        assert_array_equal(&result_zero, &expected_null, &sedona_type);
 
         let result_too_big = tester_pointn
             .invoke_array_scalar(input_linestrings.clone(), ScalarValue::Int64(Some(5)))
             .unwrap();
-        assert_array_equal(&result_too_big, &expected_null);
+        assert_array_equal(&result_too_big, &expected_null, &sedona_type);
 
         let result_too_big_neg = tester_pointn
             .invoke_array_scalar(input_linestrings.clone(), ScalarValue::Int64(Some(-5)))
             .unwrap();
-        assert_array_equal(&result_too_big_neg, &expected_null);
+        assert_array_equal(&result_too_big_neg, &expected_null, &sedona_type);
 
         let result_null = tester_pointn
             .invoke_array_scalar(input_linestrings.clone(), ScalarValue::Int64(None))
             .unwrap();
-        assert_array_equal(&result_null, &expected_null);
+        assert_array_equal(&result_null, &expected_null, &sedona_type);
 
         // invalid cases
         let input_others = create_array(
@@ -275,7 +275,7 @@ mod tests {
         let result_others = tester_pointn
             .invoke_array_scalar(input_others.clone(), ScalarValue::Int64(Some(2)))
             .unwrap();
-        assert_array_equal(&result_others, &expected_others);
+        assert_array_equal(&result_others, &expected_others, &sedona_type);
     }
 
     #[rstest]

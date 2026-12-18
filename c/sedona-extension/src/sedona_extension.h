@@ -500,6 +500,11 @@ struct SedonaCExecutionPlan {
   /// This is used to implement PlanProperties and other values that can be
   /// easily retrieved and serialized. The data type associated with the out
   /// array may be retrieved with the get_property_schema callback.
+  ///
+  /// The "fetch" property takes no arguments and returns one non-null Utf8
+  /// Arrow value containing JSON null (no fetch limit) or a non-negative
+  /// integer (the current per-partition fetch limit). Older providers return
+  /// ENOTSUP (or EINVAL) for unknown properties.
   int (*get_property)(const struct SedonaCExecutionPlan* self, const char* property,
                       struct SedonaCExecutionPlanArgs* args, struct ArrowArray* out,
                       struct SedonaCError* err);
@@ -507,7 +512,14 @@ struct SedonaCExecutionPlan {
   /// \brief Clone this plan based on information about a property
   ///
   /// The "clone" property returns a separately owned execution plan handle that
-  /// shares the underlying immutable plan. Unknown properties return ENOTSUP.
+  /// shares the underlying immutable plan.
+  ///
+  /// The "fetch" property accepts JSON arguments {"fetch": null} or
+  /// {"fetch": <non-negative integer>} in args and returns a separately owned
+  /// execution plan handle with the requested per-partition fetch limit
+  /// applied, leaving self unmodified. Returns ENOTSUP if the plan does not
+  /// support fetch limits (or if the property is unknown) and EINVAL for
+  /// invalid arguments. On error, out is untouched.
   int (*with_property)(const struct SedonaCExecutionPlan* self, const char* property,
                        struct SedonaCExecutionPlanArgs* args,
                        struct SedonaCExecutionPlan* out, struct SedonaCError* err);
@@ -566,6 +578,13 @@ struct SedonaCTableProvider {
   /// This is used to implement PlanProperties and other values that can be
   /// easily retrieved and serialized. The data type associated with the out
   /// array may be retrieved with the get_property_schema callback.
+  ///
+  /// get_column_default:<index> requests the default for a zero-based decimal
+  /// column index. It takes no arguments and returns one non-null Struct. An
+  /// empty struct means no default. Otherwise the sole field has the column
+  /// name and the literal's type, metadata and value (possibly null).
+  /// Nonliteral defaults return EINVAL. Older providers report ENOTSUP or a
+  /// Utf8 schema for unknown properties.
   int (*get_property)(const struct SedonaCTableProvider* self, const char* property,
                       struct SedonaCExecutionPlanArgs* args, struct ArrowArray* out,
                       struct SedonaCError* err);

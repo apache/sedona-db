@@ -19,13 +19,13 @@ under the License. -->
 
 ## pytest-benchmark
 
-These benchmarks provide a convenient way to compare the results of running queries on sedona-db to other engines like DuckDB and postgis.
+These benchmarks provide a convenient way to compare the results of running queries on SedonaDB, DuckDB, PostGIS, and GeoPolars.
 
 ### Setup
 
-Install pytest-benchmark:
+Install the benchmark runner and the optional GeoPolars engine:
 ```bash
-pip install pytest-benchmark
+pip install pytest-benchmark geopolars
 ```
 
 Please also remember to install sedonadb in release mode and not debug mode (avoid using the `-e` mentioned in the development docs). Currently we also need to include the test dependencies.
@@ -42,7 +42,28 @@ The below commands assume your working directory is in `benchmarks`.
 cd benchmarks/
 ```
 
-Please also make sure you have PostGIS running. Instructions for starting PostGIS using the provided docker image can be found in the [contributors-guide](../docs/contributors-guide.md)
+Scalar benchmarks prepare only the selected engine and table. The aggregate and KNN
+benchmarks also require DuckDB Spatial and a running PostGIS service. Start the
+repository's PostGIS service with `docker compose up -d --wait postgis`.
+
+To time GeoPolars on its supported scalar workloads:
+
+```bash
+POLARS_MAX_THREADS=1 pytest -k GeoPolars --benchmark-json=geopolars.json
+```
+
+For a side-by-side comparison on the same seeded polygons:
+
+```bash
+POLARS_MAX_THREADS=1 pytest test_functions.py -k test_st_area --benchmark-group-by=param:table
+```
+
+Scalar cases use 100,000 rows by default. Set `SEDONADB_BENCH_ROWS=1000`
+for a shorter run. Input generation, table loading, and conversion to native
+GeoPolars geometry columns happen before timing. Timings include execution
+and Arrow result collection, with GeoPolars geometry results encoded as WKB.
+GeoPolars 0.1.0 supports concrete point, line, and polygon inputs. The
+geometry collection workloads run on the SQL engines.
 
 To run a benchmark, simply run the corresponding test function. For example, to run the benchmarks for st_buffer, you can run
 
@@ -99,12 +120,14 @@ Please choose the appropriate engines when adding a new benchmark. All existing 
 
 Example (UDF micro benchmark in single-thread mode):
 ```python
-import pytest
-from sedonadb.testing import SedonaDBSingleThread, DuckDBSingleThread, PostGISSingleThread
+from scalar import benchmark_scalar, scalar_cases
 
-@pytest.mark.parametrize("eng", [SedonaDBSingleThread, PostGISSingleThread, DuckDBSingleThread])
-def test_st_area(benchmark, eng):
-    ...
+
+@scalar_cases(["polygons_simple"], geopolars_tables=["polygons_simple"])
+def test_st_area(benchmark, eng, table):
+    benchmark_scalar(
+        benchmark, eng, table, "ST_Area(geom1)", lambda geo: geo.area("geom1")
+    )
 ```
 
 Example (Query / macro benchmark in default mode):

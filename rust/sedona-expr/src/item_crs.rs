@@ -763,10 +763,12 @@ mod test {
             assert_array_equal(
                 &item.into_array(sliced.len()).unwrap(),
                 &expected.slice(start, sliced.len()),
+                &item_type,
             );
             assert_array_equal(
                 &crs.unwrap().into_array(sliced.len()).unwrap(),
                 sliced.column(1),
+                crs_type.as_ref().unwrap(),
             );
         }
 

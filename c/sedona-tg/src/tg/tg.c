@@ -138,6 +138,8 @@ TG_EXTERN int tg_geom_fullrect(const struct tg_geom *geom, double min[4],
     double max[4]);
 TG_EXTERN bool tg_geom_containment_predicates_supported(const struct tg_geom *a,
     const struct tg_geom *b);
+TG_EXTERN bool tg_geom_touches_supported(const struct tg_geom *a,
+    const struct tg_geom *b);
 TG_EXTERN bool tg_geom_equals(const struct tg_geom *a, const struct tg_geom *b);
 TG_EXTERN bool tg_geom_intersects(const struct tg_geom *a,
     const struct tg_geom *b);
@@ -842,50 +844,167 @@ static bool feq(double x, double y) {
     return !((x < y) | (x > y));
 }
 
-static bool eq_zero(double x) {
-    return feq(x, 0);
+// Multiplies two unsigned 53-bit integers into an exact 106-bit (hi, lo) pair.
+static inline void mul_u53(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo)
+{
+    uint64_t a_lo = a & 0xffffffffULL;
+    uint64_t a_hi = a >> 32;
+    uint64_t b_lo = b & 0xffffffffULL;
+    uint64_t b_hi = b >> 32;
+    uint64_t ll = a_lo * b_lo;
+    uint64_t lh = a_lo * b_hi;
+    uint64_t hl = a_hi * b_lo;
+    uint64_t hh = a_hi * b_hi;
+    uint64_t mid = (ll >> 32) + (lh & 0xffffffffULL) + (hl & 0xffffffffULL);
+    *lo = (ll & 0xffffffffULL) | (mid << 32);
+    *hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32);
 }
 
-static bool collinear(
-    double x1, double y1, // point 1
-    double x2, double y2, // point 2
-    double x3, double y3  // point 3
-) {
-    bool x1x2 = feq(x1, x2);
-    bool x1x3 = feq(x1, x3);
-    bool x2x3 = feq(x2, x3);
-    bool y1y2 = feq(y1, y2);
-    bool y1y3 = feq(y1, y3);
-    bool y2y3 = feq(y2, y3);
-    if (x1x2) {
-        return x1x3;
+struct orient_term {
+    uint64_t lo;
+    uint64_t hi;
+    int bit;
+    bool neg;
+};
+
+static inline void orient_acc_add(uint64_t *acc, int w, int s,
+    uint64_t hi, uint64_t lo)
+{
+    uint64_t v0 = lo << s;
+    uint64_t v1 = (hi << s) | (s ? (lo >> (64 - s)) : 0);
+    uint64_t v2 = s ? (hi >> (64 - s)) : 0;
+
+    acc[w] += v0;
+    uint64_t c0 = acc[w] < v0;
+
+    uint64_t t1 = acc[w + 1] + v1;
+    uint64_t c1 = t1 < v1;
+    t1 += c0;
+    c1 += t1 < c0;
+    acc[w + 1] = t1;
+
+    uint64_t t2 = acc[w + 2] + v2;
+    uint64_t c2 = t2 < v2;
+    t2 += c1;
+    c2 += t2 < c1;
+    acc[w + 2] = t2;
+
+    for (int k = w + 3; c2; k++) {
+        acc[k] += c2;
+        c2 = acc[k] < c2;
     }
-    if (y1y2) {
-        return y1y3;
+}
+
+// Exact integer fallback for orient(). Expands det(a, b, c) into 6 products of
+// IEEE-754 doubles, decomposes each factor into exact (sign, 53-bit integer,
+// base-2 exponent), and accumulates the 106-bit products into positive and
+// negative fixed-point limb arrays. Handles the full finite binary64 exponent
+// range (subnormals through DBL_MAX) without overflow, underflow, or rounding.
+static int orient_exact_fallback(struct tg_point a, struct tg_point b,
+    struct tg_point c)
+{
+    if (!isfinite(a.x) || !isfinite(a.y) ||
+        !isfinite(b.x) || !isfinite(b.y) ||
+        !isfinite(c.x) || !isfinite(c.y))
+    {
+        return 0;
     }
-    if ((x1x2 & y1y2) | (x1x3 & y1y3) | (x2x3 & y2y3)) {
-        return true;
+    double pairs[6][2] = {
+        { b.x, c.y }, { -b.y, c.x },
+        { c.x, a.y }, { -c.y, a.x },
+        { a.x, b.y }, { -a.y, b.x },
+    };
+    struct orient_term terms[6];
+    int nterms = 0;
+    int min_w = 67;
+    int max_w = 0;
+    for (int i = 0; i < 6; i++) {
+        double x = pairs[i][0];
+        double y = pairs[i][1];
+        if (x == 0.0 || y == 0.0) {
+            continue;
+        }
+        bool neg = (x < 0.0) != (y < 0.0);
+        int ex, ey;
+        double fx = frexp(fabs(x), &ex);
+        double fy = frexp(fabs(y), &ey);
+        uint64_t mx = (uint64_t)ldexp(fx, 53);
+        uint64_t my = (uint64_t)ldexp(fy, 53);
+        // frexp returns ex in [-1073, 1024] for finite binary64 doubles, so
+        // (ex - 53) + (ey - 53) + 2252 = ex + ey + 2146 lies in [0, 4194].
+        int bit = ex + ey + 2146;
+        int w = bit / 64;
+        if (w < min_w) min_w = w;
+        if (w > max_w) max_w = w;
+        terms[nterms].neg = neg;
+        terms[nterms].bit = bit;
+        mul_u53(mx, my, &terms[nterms].hi, &terms[nterms].lo);
+        nterms++;
     }
-    double cx1 = x3 - x1;
-    double cy1 = y3 - y1;
-    double cx2 = x2 - x1;
-    double cy2 = y2 - y1;
-    double s1 = cx1 * cy2;
-    double s2 = cy1 * cx2;
-    // Check if precision was lost.
-    double s3 = (s1 / cy2) - cx1;
-    double s4 = (s2 / cx2) - cy1;
-    if (s3 < 0) {
-        s1 = nexttoward(s1, -INFINITY);
-    } else if (s3 > 0) {
-        s1 = nexttoward(s1, +INFINITY);
+    if (nterms == 0) {
+        return 0;
     }
-    if (s4 < 0) {
-        s2 = nexttoward(s2, -INFINITY);
-    } else if (s4 > 0) {
-        s2 = nexttoward(s2, +INFINITY);
+    int hi_w = max_w + 3;
+    if (hi_w > 67) {
+        hi_w = 67;
     }
-    return eq_zero(s1 - s2);
+    uint64_t pos[68];
+    uint64_t neg_acc[68];
+    size_t nbytes = (size_t)(hi_w - min_w + 1) * sizeof(uint64_t);
+    memset(&pos[min_w], 0, nbytes);
+    memset(&neg_acc[min_w], 0, nbytes);
+    for (int i = 0; i < nterms; i++) {
+        int w = terms[i].bit / 64;
+        int s = terms[i].bit % 64;
+        orient_acc_add(terms[i].neg ? neg_acc : pos, w, s,
+            terms[i].hi, terms[i].lo);
+    }
+    for (int i = hi_w; i >= min_w; i--) {
+        if (pos[i] != neg_acc[i]) {
+            return pos[i] > neg_acc[i] ? 1 : -1;
+        }
+    }
+    return 0;
+}
+
+// Returns the exact sign of the cross product (b-a) x (c-a): 1 when c is left
+// of the line through a and b (CCW), -1 when it is right (CW), and 0 when a,
+// b, and c are collinear (or any coordinate is non-finite).
+static int orient(struct tg_point a, struct tg_point b, struct tg_point c) {
+    double detleft = (a.x - c.x) * (b.y - c.y);
+    double detright = (a.y - c.y) * (b.x - c.x);
+    if (isfinite(detleft) && isfinite(detright)) {
+        if (detleft > 0.0) {
+            if (detright < 0.0 ||
+                (detright == 0.0 && (a.y == c.y || b.x == c.x)))
+            {
+                return 1;
+            }
+        } else if (detleft < 0.0) {
+            if (detright > 0.0 ||
+                (detright == 0.0 && (a.y == c.y || b.x == c.x)))
+            {
+                return -1;
+            }
+        } else if (a.x == c.x || b.y == c.y) {
+            if (detright > 0.0) {
+                return -1;
+            }
+            if (detright < 0.0) {
+                return 1;
+            }
+            if (a.y == c.y || b.x == c.x) {
+                return 0;
+            }
+        }
+        double det = detleft - detright;
+        double detsum = fabs(detleft) + fabs(detright);
+        double errbound = (3.0 + 16.0 * 0x1p-53) * 0x1p-53 * detsum;
+        if (detsum >= 0x1p-968 && isfinite(detsum) && fabs(det) > errbound) {
+            return det > 0.0 ? 1 : -1;
+        }
+    }
+    return orient_exact_fallback(a, b, c);
 }
 
 static double length(double x1, double y1, double x2, double y2) {
@@ -1195,59 +1314,7 @@ static bool point_on_segment(struct tg_point p, struct tg_segment s) {
     if (!tg_rect_covers_point(tg_segment_rect(s), p)) {
         return false;
     }
-    return collinear(s.a.x, s.a.y, s.b.x, s.b.y, p.x, p.y);
-}
-
-// Returns the exact sign of the cross product (b-a) x (c-a): 1 when c is left
-// of the line through a and b, -1 when it is right, and 0 when it is on it.
-// Shewchuk's error bound decides most cases in plain arithmetic. Otherwise the
-// cross product is expanded into products of the input coordinates, each
-// product is split exactly into two doubles with fma, and the parts are summed
-// with Shewchuk's grow-expansion, so nearly collinear points are not rounded
-// onto the line.
-static int orient_exact(struct tg_point a, struct tg_point b,
-    struct tg_point c)
-{
-    double detleft = (a.x - c.x) * (b.y - c.y);
-    double detright = (a.y - c.y) * (b.x - c.x);
-    double det = detleft - detright;
-    double detsum = fabs(detleft) + fabs(detright);
-    if ((detleft > 0) != (detright > 0) || detleft == 0 || detright == 0 ||
-        fabs(det) > (3.0 + 16.0 * 0x1p-53) * 0x1p-53 * detsum)
-    {
-        return (det > 0) - (det < 0);
-    }
-    double factors[6][2] = {
-        { b.x, c.y }, { -b.x, a.y }, { -a.x, c.y },
-        { -b.y, c.x }, { b.y, a.x }, { a.y, c.x },
-    };
-    double sum[12];
-    int n = 0;
-    for (int i = 0; i < 12; i++) {
-        double x = factors[i/2][0];
-        double y = factors[i/2][1];
-        double p = x * y;
-        double q = i%2 == 0 ? p : fma(x, y, -p);
-        for (int j = 0; j < n; j++) {
-            double s = q + sum[j];
-            double sv = s - q;
-            sum[j] = (q - (s - sv)) + (sum[j] - sv);
-            q = s;
-        }
-        sum[n++] = q;
-    }
-    for (int i = n-1; i >= 0; i--) {
-        if (sum[i] != 0) {
-            return sum[i] > 0 ? 1 : -1;
-        }
-    }
-    return 0;
-}
-
-// Like point_on_segment, but p must be exactly on the segment.
-static bool point_on_segment_exact(struct tg_point p, struct tg_segment s) {
-    return tg_rect_covers_point(tg_segment_rect(s), p) &&
-        orient_exact(s.a, s.b, p) == 0;
+    return orient(s.a, s.b, p) == 0;
 }
 
 static enum tg_raycast_result raycast(struct tg_segment seg,
@@ -1291,7 +1358,8 @@ static enum tg_raycast_result raycast(struct tg_segment seg,
             return TG_ON;
         }
     }
-    if (collinear(a.x, a.y, b.x, b.y, p.x, p.y)) {
+    int o = orient(a, b, p);
+    if (o == 0) {
         if (p.x < r.min.x) {
             if (r.min.y == r.max.y) {
                 return TG_OUT;
@@ -1301,31 +1369,7 @@ static enum tg_raycast_result raycast(struct tg_segment seg,
         }
         return TG_ON;
     }
-    if (p.y == a.y || p.y == b.y) {
-        p.y = nexttoward(p.y, INFINITY);
-    }
-    if (p.y < a.y || p.y > b.y) {
-        return TG_OUT;
-    }
-    if (a.x > b.x) {
-        if (p.x >= a.x) {
-            return TG_OUT;
-        }
-        if (p.x <= b.x) {
-            return TG_IN;
-        }
-    } else {
-        if (p.x >= b.x) {
-            return TG_OUT;
-        }
-        if (p.x <= a.x) {
-            return TG_IN;
-        }
-    }
-    if ((p.y-a.y)/(p.x-a.x) >= (b.y-a.y)/(b.x-a.x)) {
-        return TG_IN;
-    }
-    return TG_OUT;
+    return p.y < b.y && o > 0 ? TG_IN : TG_OUT;
 }
 
 /// Performs the raycast operation of a point on segment
@@ -1450,50 +1494,31 @@ bool tg_segment_intersects_segment(struct tg_segment seg_a,
     struct tg_point b = seg_a.b;
     struct tg_point c = seg_b.a;
     struct tg_point d = seg_b.b;
-    if (!tg_rect_intersects_rect(tg_segment_rect(seg_a),
-        tg_segment_rect(seg_b)))
-    {
+    struct tg_rect ra = tg_segment_rect(seg_a);
+    struct tg_rect rb = tg_segment_rect(seg_b);
+    if (!tg_rect_intersects_rect(ra, rb)) {
         return false;
     }
-
-    if (pteq(seg_a.a, seg_b.a) || pteq(seg_a.a, seg_b.b) ||
-        pteq(seg_a.b, seg_b.a) || pteq(seg_a.b, seg_b.b))
-    {
+    if (pteq(a, c) || pteq(a, d) || pteq(b, c) || pteq(b, d)) {
         return true;
     }
-
-    double cmpx = c.x-a.x;
-    double cmpy = c.y-a.y;
-    double rx = b.x-a.x;
-    double ry = b.y-a.y;
-    double cmpxr = cmpx*ry - cmpy*rx;
-    if (eq_zero(cmpxr)) {
-        // collinear, and so intersect if they have any overlap
-        if (!(((c.x-a.x <= 0) != (c.x-b.x <= 0))) ||
-              ((c.y-a.y <= 0) != (c.y-b.y <= 0)))
-        {
-            return tg_segment_covers_point(seg_a, seg_b.a) ||
-                   tg_segment_covers_point(seg_a, seg_b.b) ||
-                   tg_segment_covers_point(seg_b, seg_a.a) ||
-                   tg_segment_covers_point(seg_b, seg_a.b);
-        }
+    int o1 = orient(a, b, c);
+    int o2 = orient(a, b, d);
+    if (o1 == o2 && o1 != 0) {
+        return false;
+    }
+    int o3 = orient(c, d, a);
+    int o4 = orient(c, d, b);
+    if (o3 == o4 && o3 != 0) {
+        return false;
+    }
+    if (o1 != o2 && o3 != o4) {
         return true;
     }
-    double sx = d.x-c.x;
-    double sy = d.y-c.y;
-    double rxs = rx*sy - ry*sx;
-    if (eq_zero(rxs)) {
-        // Segments are parallel.
-        return false;
-    }
-    double cmpxs = cmpx*sy - cmpy*sx;
-    double rxsr = 1 / rxs;
-    double t = cmpxs * rxsr;
-    double u = cmpxr * rxsr;
-    if (!((t >= 0) && (t <= 1) && (u >= 0) && (u <= 1))) {
-        return false;
-    }
-    return true;
+    return (o1 == 0 && tg_rect_covers_point(ra, c)) ||
+           (o2 == 0 && tg_rect_covers_point(ra, d)) ||
+           (o3 == 0 && tg_rect_covers_point(rb, a)) ||
+           (o4 == 0 && tg_rect_covers_point(rb, b));
 }
 
 /// Tests whether a segment fully contains a rectangle.
@@ -1954,22 +1979,19 @@ static void fill_in_upper_index_levels(struct index *index) {
 
 static struct tg_rect process_points(const struct tg_point *points,
     int npoints, struct tg_point *ring_points, struct index *index,
-    bool *convex, bool *clockwise, double *area)
+    bool *clockwise, double *area)
 {
     struct tg_rect rect = { 0 };
     if (npoints < 2) {
         if (points) {
             memcpy(ring_points, points, sizeof(struct tg_point) * npoints);
         }
-        *convex = false;
         *clockwise = false;
         *area = 0;
         return rect;
     }
 
-    struct tg_point a, b, c;
-    bool concave = false;
-    int dir = 0;
+    struct tg_point a, b;
     double cwc = 0;
     int ixspread = index ? index->spread : 0;
 
@@ -1977,31 +1999,20 @@ static struct tg_rect process_points(const struct tg_point *points,
     rect.min = points[0];
     rect.max = points[0];
 
-    //
     struct tg_rect spreadrect;
     spreadrect.min = points[0];
     spreadrect.max = points[0];
 
-    // gather some point positions for concave and clockwise detection
-    #define step_gather_abc_nowrap() { \
+    // gather point positions for MBR, indexing, and clockwise/area calculation
+    #define step_gather_ab_nowrap() { \
         a = points[i]; \
         b = points[i+1]; \
-        c = points[i+2]; \
         ring_points[i] = a; \
     }
 
-    #define step_gather_abc_wrap() { \
+    #define step_gather_ab_wrap() { \
         a = points[i]; \
-        if (i < npoints-2) { \
-            b = points[i+1]; \
-            c = points[i+2]; \
-        } else if (i == npoints-1) { \
-            b = points[0]; \
-            c = points[1]; \
-        } else { \
-            b = points[i+1]; \
-            c = points[0]; \
-        } \
+        b = i < npoints-1 ? points[i+1] : points[0]; \
         ring_points[i] = a; \
     }
 
@@ -2034,123 +2045,35 @@ static struct tg_rect process_points(const struct tg_point *points,
         cwc += (b.x - a.x) * (b.y + a.y); \
     }
 
-    #define step_calc_concave(label) { \
-        double z_cross_product = (b.x-a.x)*(c.y-b.y) - (b.y-a.y)*(c.x-b.x); \
-        if (dir == 0) { \
-            dir = z_cross_product < 0 ? -1 : 1; \
-        } else if (z_cross_product < 0) { \
-            if (dir == 1) { \
-                concave = true; \
-                i++; \
-                goto label; \
-            } \
-        } else if (z_cross_product > 0) { \
-            if (dir == -1) { \
-                concave = true; \
-                i++; \
-                goto label; \
-            } \
-        } \
-    }
-
-    // The following code is a large loop that scans over every point and
-    // performs various processing.
-    //
-    // There are two major branch groups, Indexed and Non-indexed.
-    // - Indexed is when there is a provided tablemesa type index structure,
-    //   and each segment spread (usually eight segments at a time) are
-    //   naturally inflated into a single rectangle that is stored contiguously
-    //   in a series of rectangles.
-    // - Non-indexed is when there is no provided index. The entire MBR is
-    //   inflated to included every point.
-    //
-    // For each group, there are the two outer loops. Non-wrapped and Wrapped.
-    // - Non-wrapped takes the next points A, B, C from points[i+0],
-    //   points[i+1], and points[i+2], without checking the points array
-    //   boundary. This is safe because of the "npoints-3" condition.
-    //   This is be quick because all internal operations are loop-unrolled.
-    // - Wrapped is the remaining loop steps, up to three.
-    //
-    // Finally, there is a Convex and Concave section.
-    // - Convex is the initial state. Each step will do some calculations until
-    //   it is determined if the ring is concave. Once it's known to be concave
-    //   the code jumps to the Concave section.
-    // - Concave section is just like the Convex section, but there is no
-    //   calculation needed because it's known that the ring is concave.
-
     int i = 0;
     int j = 0;
     int r = 0;
 
-    // LOOP START
-    // Convex section
     if (!index) {
         // Non-index branch group
-        // Non-wrapped outer loop
-        for (;i < npoints-3; i++) {
-            step_gather_abc_nowrap();
-            step_inflate_rect_no_index();
-            step_calc_clockwise();
-            step_calc_concave(lconcave0);
-        }
-    lconcave0:
-        // Wrapped outer loop
-        for (;i < npoints; i++) {
-            step_gather_abc_wrap();
-            step_inflate_rect_no_index();
-            step_calc_clockwise();
-            step_calc_concave(lconcave);
-        }
-    } else {
-        // Index branch group
-        // Non-wrapped outer loop
-        for (;i < npoints-3; i++) {
-            step_gather_abc_nowrap();
-            step_inflate_rect_with_index();
-            step_calc_clockwise();
-            step_calc_concave(lconcave1);
-        }
-    lconcave1:
-        // Wrapped outer loop
-        for (;i < npoints; i++) {
-            step_gather_abc_wrap();
-            step_inflate_rect_with_index();
-            step_calc_clockwise();
-            step_calc_concave(lconcave);
-        }
-    }
-lconcave:
-    // Concave section
-    if (!index) {
-        // Non-index branch group
-        // Non-wrapped outer loop
-        for (;i < npoints-3; i++) {
-            step_gather_abc_nowrap();
+        for (; i < npoints-1; i++) {
+            step_gather_ab_nowrap();
             step_inflate_rect_no_index();
             step_calc_clockwise();
         }
-        // Wrapped outer loop
-        for (;i < npoints; i++) {
-            step_gather_abc_wrap();
+        for (; i < npoints; i++) {
+            step_gather_ab_wrap();
             step_inflate_rect_no_index();
             step_calc_clockwise();
         }
     } else {
         // Index branch group
-        // Non-wrapped outer loop
-        for (;i < npoints-3; i++) {
-            step_gather_abc_nowrap();
+        for (; i < npoints-1; i++) {
+            step_gather_ab_nowrap();
             step_inflate_rect_with_index();
             step_calc_clockwise();
         }
-        // Wrapped outer loop
-        for (;i < npoints; i++) {
-            step_gather_abc_wrap();
+        for (; i < npoints; i++) {
+            step_gather_ab_wrap();
             step_inflate_rect_with_index();
             step_calc_clockwise();
         }
     }
-    // LOOP END
 
     if (index) {
         // Fill in the final indexing rectangles
@@ -2161,8 +2084,14 @@ lconcave:
         fill_in_upper_index_levels(index);
     }
 
+    #undef step_gather_ab_nowrap
+    #undef step_gather_ab_wrap
+    #undef step_inflate_rect_no_index
+    #undef inflate_mbr_and_copy_next_index_rect
+    #undef step_inflate_rect_with_index
+    #undef step_calc_clockwise
+
     *area = fabs(cwc / 2.0);
-    *convex = !concave;
     *clockwise = cwc > 0;
 
     return rect;
@@ -2229,7 +2158,7 @@ static bool ring_is_convex(const struct tg_point *points, int nsegs) {
             second = i;
         }
         if (prev >= 0) {
-            int turn = orient_exact(points[prev], points[cur], points[i]);
+            int turn = orient(points[prev], points[cur], points[i]);
             if (turn != 0) {
                 if (dir == 0) {
                     dir = turn;
@@ -2245,8 +2174,8 @@ static bool ring_is_convex(const struct tg_point *points, int nsegs) {
         return false;
     }
     int tail[2] = {
-        orient_exact(points[prev], points[cur], points[0]),
-        orient_exact(points[cur], points[0], points[second]),
+        orient(points[prev], points[cur], points[0]),
+        orient(points[cur], points[0], points[second]),
     };
     for (int k = 0; k < 2; k++) {
         if (tail[k] != 0) {
@@ -2319,19 +2248,17 @@ static struct tg_ring *series_new(const struct tg_point *points, int npoints,
     }
 
     ring->rect = process_points(points, npoints, ring->points, ring->index,
-        &ring->convex, &ring->clockwise, &ring->area);
+        &ring->clockwise, &ring->area);
 
     // Fill extra point to ensure perfect close.
     ring->points[npoints] = ring->points[0];
 
-    if (closed && ring->convex) {
-        ring->convex = ring_is_convex(ring->points, ring->nsegs);
-    }
-
     if (closed) {
+        ring->convex = ring_is_convex(ring->points, ring->nsegs);
         ring->head.base = BASE_RING;
         ring->head.type = TG_POLYGON;
     } else {
+        ring->convex = false;
         ring->head.base = BASE_LINE;
         ring->head.type = TG_LINESTRING;
     }
@@ -3094,33 +3021,16 @@ static bool seg_partition_iter(struct tg_segment edge, int index,
     if (pteq(c, d)) {
         return true;
     }
-    int oc = orient_exact(a, b, c);
-    int od = orient_exact(a, b, d);
+    int oc = orient(a, b, c);
+    int od = orient(a, b, d);
     if (oc == 0 && od == 0) {
         return seg_partition_add_collinear(part, c, d);
-    }
-    if (c.x != d.x && c.y != d.y &&
-        tg_rect_covers_rect(tg_segment_rect(edge),
-            tg_segment_rect(part->seg)))
-    {
-        // Keep sub-ULP slanted-edge wobble consistent with raycast/collinear.
-        struct tg_point e0 = c;
-        struct tg_point e1 = d;
-        if (e1.y < e0.y) {
-            e0 = d;
-            e1 = c;
-        }
-        if (collinear(e0.x, e0.y, e1.x, e1.y, a.x, a.y) &&
-            collinear(e0.x, e0.y, e1.x, e1.y, b.x, b.y))
-        {
-            return seg_partition_add_collinear(part, c, d);
-        }
     }
     if ((oc > 0 && od > 0) || (oc < 0 && od < 0)) {
         return true;
     }
-    int oa = orient_exact(c, d, a);
-    int ob = orient_exact(c, d, b);
+    int oa = orient(c, d, a);
+    int ob = orient(c, d, b);
     if ((oa > 0 && ob > 0) || (oa < 0 && ob < 0)) {
         return true;
     }
@@ -3192,9 +3102,9 @@ static bool seg_start_eval_edge(struct tg_segment edge, int index,
     if (a.x > xmax) {
         return true;
     }
-    int o = orient_exact(e0, e1, a);
+    int o = orient(e0, e1, a);
     if (o == 0) {
-        o = orient_exact(e0, e1, ctx->seg.b);
+        o = orient(e0, e1, ctx->seg.b);
         if (o == 0) {
             o = ctx->seg.b.y > a.y ? 1 : -1;
         }
@@ -3749,15 +3659,6 @@ bool tg_line_intersects_rect(const struct tg_line *line, struct tg_rect rect) {
     return tg_rect_intersects_line(rect, line);
 }
 
-// Like tg_segment_covers_segment, but both points of b must be exactly on a.
-// Line covers line uses it throughout: a segment that only nearly contains a
-// part of the other line would otherwise cover it.
-static bool segment_covers_segment_exact(struct tg_segment a,
-    struct tg_segment b)
-{
-    return point_on_segment_exact(b.a, a) && point_on_segment_exact(b.b, a);
-}
-
 struct line_covers_segment_iter_ctx {
     struct tg_segment rest; // the part of the segment not yet known covered
     struct tg_point next;   // the furthest point along rest that is covered
@@ -3770,21 +3671,19 @@ static bool line_covers_segment_iter(struct tg_segment seg, int index,
     void *udata)
 {
     struct line_covers_segment_iter_ctx *ctx = udata;
-    if (segment_covers_segment_exact(seg, ctx->rest)) {
+    if (tg_segment_covers_segment(seg, ctx->rest)) {
         ctx->covers = true;
         ctx->index = index;
         return false;
     }
-    if (!point_on_segment_exact(ctx->rest.a, seg)) {
+    if (!tg_segment_covers_point(seg, ctx->rest.a)) {
         return true;
     }
     // The segment starts the rest but ends before rest.b. Keep the endpoint
-    // that reaches the furthest along rest. Both points must be exactly on
-    // the segments: once the walk moves through a vertex that is only nearly
-    // on them, the following segments can cover the rest by construction.
+    // that reaches the furthest along rest.
     struct tg_point pts[2] = { seg.a, seg.b };
     for (int i = 0; i < 2; i++) {
-        if (point_on_segment_exact(pts[i], ctx->rest) &&
+        if (tg_segment_covers_point(ctx->rest, pts[i]) &&
             tg_segment_covers_point((struct tg_segment){ ctx->rest.a, pts[i] },
                 ctx->next))
         {
@@ -3858,17 +3757,17 @@ bool tg_line_covers_line(const struct tg_line *a, const struct tg_line *b) {
         struct tg_segment bseg = tg_line_segment_at(b, i);
         // Fast path for b following a, forward or reversed, one segment at a
         // time.
-        if (segment_covers_segment_exact(tg_line_segment_at(a, j), bseg)) {
+        if (tg_segment_covers_segment(tg_line_segment_at(a, j), bseg)) {
             continue;
         }
         if (j+1 < ansegs &&
-            segment_covers_segment_exact(tg_line_segment_at(a, j+1), bseg))
+            tg_segment_covers_segment(tg_line_segment_at(a, j+1), bseg))
         {
             j++;
             continue;
         }
         if (j > 0 &&
-            segment_covers_segment_exact(tg_line_segment_at(a, j-1), bseg))
+            tg_segment_covers_segment(tg_line_segment_at(a, j-1), bseg))
         {
             j--;
             continue;
@@ -3904,13 +3803,11 @@ static bool segment_touches0(struct tg_segment seg,
     if (!tg_segment_covers_point(seg, a)) {
         return false;
     }
-    if (orient_exact(seg.a, seg.b, b) != 0) {
+    if (orient(seg.a, seg.b, b) != 0) {
         return true;
     }
-    // A zero-length segment {a, b} has no direction to overlap with. The
-    // overlap must be exact, or nearly collinear lines that only share a
-    // point would stop touching.
-    bool overlaps = !pteq(a, b) && point_on_segment_exact(b, seg);
+    // A zero-length segment {a, b} has no direction to overlap with.
+    bool overlaps = !pteq(a, b) && tg_segment_covers_point(seg, b);
     struct tg_rect ab = tg_segment_rect((struct tg_segment){ a, b });
     if (pteq(seg.a, a)) {
         return !tg_rect_covers_point(ab, seg.b) && !overlaps;
@@ -5910,99 +5807,76 @@ const struct tg_geom *tg_geom_geometry_at(const struct tg_geom *geom,
     return NULL;
 }
 
-static bool geom_foreach(const struct tg_geom *geom,
+static bool geom_foreach(const struct tg_geom *geom, bool flatten_multi,
     bool(*iter)(const struct tg_geom *geom, void *udata),
     void *udata)
 {
     if (!geom) {
         return true;
     }
-    if (geom->head.base == BASE_GEOM) {
-        switch (geom->head.type) {
-        case TG_MULTIPOINT:
-        case TG_MULTILINESTRING:
-        case TG_MULTIPOLYGON:
-        case TG_GEOMETRYCOLLECTION:
-            if (geom->multi) {
-                for (int i = 0; i < geom->multi->ngeoms; i++) {
-                    if (!iter(geom->multi->geoms[i], udata)) return false;
+    if (geom->head.type == TG_GEOMETRYCOLLECTION ||
+        (flatten_multi && geom->head.type >= TG_MULTIPOINT))
+    {
+        if (geom->multi) {
+            for (int i = 0; i < geom->multi->ngeoms; i++) {
+                const struct tg_geom *child = geom->multi->geoms[i];
+                if (!geom_foreach(child, flatten_multi, iter, udata)) {
+                    return false;
                 }
             }
-            return true;
-        default:
-            break;
         }
+        return true;
     }
     return iter(geom, udata);
 }
 
-/// tg_geom_foreach flattens a Multi* or GeometryCollection, iterating over
-/// every child (or child of child in case of nested geometry collection).
-/// If the provided geometry is not a Multi* or GeometryCollection then only
-/// that geometry is returned by the iter.
-/// Empty geometries are not returned.
+/// Visits the components of Multi* and GeometryCollection geometries
+/// recursively. Other geometry types are passed directly to the iterator.
 void tg_geom_foreach(const struct tg_geom *geom,
     bool(*iter)(const struct tg_geom *geom, void *udata),
     void *udata)
 {
-    geom_foreach(geom, iter, udata);
+    geom_foreach(geom, true, iter, udata);
 }
 
-struct predicates_supported_pair_ctx {
+struct predicates_supported_ctx {
+    const struct tg_geom *collection;
     const struct tg_geom *target;
     const struct tg_geom *first;
-    bool intersects;
+    bool flatten_multi;
 };
 
 static bool predicates_supported_pair_iter(const struct tg_geom *second,
     void *udata)
 {
-    struct predicates_supported_pair_ctx *ctx = udata;
-    if (second != ctx->first &&
-        tg_geom_intersects(ctx->first, second) &&
-        tg_geom_intersects(second, ctx->target))
-    {
-        ctx->intersects = true;
-        return false;
-    }
-    return true;
+    struct predicates_supported_ctx *ctx = udata;
+    return second == ctx->first ||
+        !tg_geom_intersects(ctx->first, second) ||
+        !tg_geom_intersects(second, ctx->target);
 }
-
-struct predicates_supported_collection_ctx {
-    const struct tg_geom *collection;
-    const struct tg_geom *target;
-    bool supported;
-};
 
 static bool predicates_supported_collection_iter(const struct tg_geom *first,
     void *udata)
 {
-    struct predicates_supported_collection_ctx *ctx = udata;
+    struct predicates_supported_ctx *ctx = udata;
     if (!tg_geom_intersects(first, ctx->target)) {
         return true;
     }
-    struct predicates_supported_pair_ctx pair = {
-        .target = ctx->target,
-        .first = first,
-    };
-    tg_geom_foreach(ctx->collection, predicates_supported_pair_iter, &pair);
-    if (pair.intersects) {
-        ctx->supported = false;
-        return false;
-    }
-    return true;
+    ctx->first = first;
+    return geom_foreach(ctx->collection, ctx->flatten_multi,
+        predicates_supported_pair_iter, ctx);
 }
 
 static bool geom_predicates_supported_one(const struct tg_geom *collection,
-    const struct tg_geom *target)
+    const struct tg_geom *target, bool flatten_multi)
 {
-    struct predicates_supported_collection_ctx ctx = {
+    struct predicates_supported_ctx ctx = {
         .collection = collection,
         .target = target,
-        .supported = true,
+        .flatten_multi = flatten_multi,
     };
-    tg_geom_foreach(collection, predicates_supported_collection_iter, &ctx);
-    return ctx.supported;
+    return geom_foreach(collection, flatten_multi,
+        predicates_supported_collection_iter, &ctx);
 }
 
 /// Tests whether contains and covered-by predicates are supported for the two
@@ -6017,14 +5891,27 @@ bool tg_geom_containment_predicates_supported(const struct tg_geom *a,
     bool a_is_collection = a->head.type >= TG_MULTIPOINT;
     bool b_is_collection = b->head.type >= TG_MULTIPOINT;
     if (a_is_collection && tg_geom_de9im_dims(b) > 0 &&
-        !geom_predicates_supported_one(a, b)) {
+        !geom_predicates_supported_one(a, b, true)) {
         return false;
     }
     if (b_is_collection && tg_geom_de9im_dims(a) > 0 &&
-        !geom_predicates_supported_one(b, a)) {
+        !geom_predicates_supported_one(b, a, true)) {
         return false;
     }
     return true;
+}
+
+/// A shared boundary can become interior even when the target is a point.
+bool tg_geom_touches_supported(const struct tg_geom *a,
+    const struct tg_geom *b)
+{
+    if (!a || !b || tg_geom_error(a) || tg_geom_error(b)) {
+        return false;
+    }
+    return (a->head.type != TG_GEOMETRYCOLLECTION ||
+            geom_predicates_supported_one(a, b, false)) &&
+        (b->head.type != TG_GEOMETRYCOLLECTION ||
+            geom_predicates_supported_one(b, a, false));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -6739,7 +6626,9 @@ static bool geom_contains_iter(const struct tg_geom *geom, void *udata) {
             .max_cover_dim = -1,
             .max_contains_dim = -1,
         };
-        tg_geom_foreach(ctx->geom, geom_contains_iter0, &ctx0);
+        // A MultiLineString inside a GeometryCollection has its own boundary.
+        bool flatten_multi = ctx->geom->head.type != TG_GEOMETRYCOLLECTION;
+        geom_foreach(ctx->geom, flatten_multi, geom_contains_iter0, &ctx0);
         if (ctx0.max_contains_dim >= 0 &&
             ctx0.max_contains_dim == ctx0.max_cover_dim)
         {
@@ -7371,7 +7260,7 @@ static bool geometrycollection_touches_iter(const struct tg_geom *geom,
             .ctx = ctx,
             .child = geom,
         };
-        tg_geom_foreach(ctx->other, geometrycollection_touches_other_iter,
+        geom_foreach(ctx->other, false, geometrycollection_touches_other_iter,
             &child_ctx);
         return !ctx->interior_intersects;
     }
@@ -7386,7 +7275,7 @@ static bool geometrycollection_touches_geom(const struct tg_geom *geom,
         .collection_dim = tg_geom_de9im_dims(geom),
         .other_dim = tg_geom_de9im_dims(other),
     };
-    tg_geom_foreach(geom, geometrycollection_touches_iter, &ctx);
+    geom_foreach(geom, false, geometrycollection_touches_iter, &ctx);
     return ctx.touches && !ctx.interior_intersects;
 }
 

@@ -88,6 +88,11 @@ from sedonadb.testing import geom_or_null, PostGIS, SedonaDB, val_or_null
             "MULTIPOINT ((1 0))",
             True,
         ),
+        (
+            "GEOMETRYCOLLECTION (MULTILINESTRING ((0 0, 1 0), (1 0, 2 0)))",
+            "POINT (1 0)",
+            True,
+        ),
     ],
 )
 def test_st_contains(eng, geom1, geom2, expected):
@@ -156,6 +161,11 @@ def test_st_covered_by(eng, geom1, geom2, expected):
             "POINT (1 1)",
             "GEOMETRYCOLLECTION (POINT (0 0), POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0)), LINESTRING (0 0, 1 1))",
             False,
+        ),
+        (
+            "MULTIPOINT ((0 0), (1 0))",
+            "GEOMETRYCOLLECTION (GEOMETRYCOLLECTION (POINT (0 0), POINT (1 0)))",
+            True,
         ),
     ],
 )
@@ -315,6 +325,21 @@ def test_st_intersects(eng, geom1, geom2, expected):
         ("POINT (0 0)", "POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))", True),
         ("POINT (0 0)", "MULTIPOINT ((0 0), (1 1))", False),
         (
+            "MULTILINESTRING ((0 0, 1 0), (1 0, 2 0))",
+            "POINT (0 0)",
+            True,
+        ),
+        (
+            "POINT (3 0)",
+            "MULTILINESTRING ((0 0, 1 0), (1 0, 2 0))",
+            False,
+        ),
+        (
+            "MULTILINESTRING ((0 0, 0 1), (2 0, 2 1))",
+            "LINESTRING (0 0, 2 0)",
+            True,
+        ),
+        (
             "POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))",
             "MULTILINESTRING ((0 0, 1 1), (1 1, 2 2))",
             False,
@@ -330,9 +355,19 @@ def test_st_intersects(eng, geom1, geom2, expected):
             True,
         ),
         (
-            "POINT (0 0)",
-            "GEOMETRYCOLLECTION (POINT (0 0), LINESTRING (0 0, 1 1), POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0)))",
-            True,
+            "MULTILINESTRING ((0 0, 1 0), (1 0, 2 0))",
+            "POINT (1 0)",
+            False,
+        ),
+        (
+            "GEOMETRYCOLLECTION (POINT (1 0))",
+            "MULTILINESTRING ((0 0, 1 0), (1 0, 2 0))",
+            False,
+        ),
+        (
+            "GEOMETRYCOLLECTION (MULTILINESTRING ((0 0, 1 0), (1 0, 2 0)))",
+            "POINT (1 0)",
+            False,
         ),
         # Identical geometries are not considered touching
         ("POINT (0 0)", "POINT (0 0)", False),
@@ -346,10 +381,46 @@ def test_st_intersects(eng, geom1, geom2, expected):
 )
 def test_st_touches(eng, geom1, geom2, expected):
     eng = eng.create_or_skip()
-    eng.assert_query_result(
-        f"SELECT ST_Touches({geom_or_null(geom1)}, {geom_or_null(geom2)})",
-        expected,
-    )
+    for lhs, rhs in [(geom1, geom2), (geom2, geom1)]:
+        eng.assert_query_result(
+            f"SELECT ST_Touches({geom_or_null(lhs)}, {geom_or_null(rhs)})",
+            expected,
+        )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+@pytest.mark.parametrize(
+    ("geom1", "geom2", "expected"),
+    [
+        (
+            "POINT (0 0)",
+            "GEOMETRYCOLLECTION (POINT (0 0), LINESTRING (0 0, 1 1), POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0)))",
+            True,
+        ),
+        (
+            "GEOMETRYCOLLECTION (LINESTRING (0 0, 1 0), LINESTRING (1 0, 2 0))",
+            "POINT (1 0)",
+            False,
+        ),
+        (
+            "GEOMETRYCOLLECTION (GEOMETRYCOLLECTION (LINESTRING (0 0, 1 0), LINESTRING (1 0, 2 0)))",
+            "POINT (1 0)",
+            False,
+        ),
+    ],
+)
+def test_st_touches_interacting_components(eng, geom1, geom2, expected):
+    engine = eng.create_or_skip()
+    for lhs, rhs in [(geom1, geom2), (geom2, geom1)]:
+        query = f"SELECT ST_Touches({geom_or_null(lhs)}, {geom_or_null(rhs)})"
+        if eng is SedonaDB:
+            with pytest.raises(
+                SedonaError,
+                match="Touches is not supported.*interacting collection components",
+            ):
+                engine.assert_query_result(query, expected)
+        else:
+            engine.assert_query_result(query, expected)
 
 
 @pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
@@ -415,6 +486,16 @@ def test_st_within(eng, geom1, geom2, expected):
             "ST_Within",
             "POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))",
             "MULTILINESTRING ((0 0, 1 1), (1 1, 2 2))",
+        ),
+        (
+            "ST_Covers",
+            "GEOMETRYCOLLECTION (GEOMETRYCOLLECTION (LINESTRING (0 0, 1 0), LINESTRING (1 0, 2 0)))",
+            "LINESTRING (0 0, 2 0)",
+        ),
+        (
+            "ST_CoveredBy",
+            "LINESTRING (0 0, 2 0)",
+            "GEOMETRYCOLLECTION (GEOMETRYCOLLECTION (LINESTRING (0 0, 1 0), LINESTRING (1 0, 2 0)))",
         ),
     ],
 )

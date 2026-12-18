@@ -414,7 +414,7 @@ mod tests {
             .unwrap();
 
         let expected = create_array(&[None, None, None], &WKB_GEOMETRY);
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
     #[rstest]
@@ -593,7 +593,7 @@ mod tests {
             .unwrap();
 
         let expected = create_array(&[Some("LINESTRING (0 0, 0 1, 0 2)")], &WKB_GEOMETRY);
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
     #[rstest]
@@ -616,7 +616,7 @@ mod tests {
             &[Some("LINESTRING (0 0, 0 1, 0 2, 0 3, 0 4)")],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
     #[rstest]
@@ -638,7 +638,7 @@ mod tests {
             &[Some("LINESTRING Z (0 0 100, 0 1 150, 0 2 200)")],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
     #[rstest]
@@ -660,7 +660,7 @@ mod tests {
             &[Some("LINESTRING M (0 0 0, 0 1 50, 0 2 100)")],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
     #[rstest]
@@ -685,7 +685,7 @@ mod tests {
             &[Some("LINESTRING ZM (0 0 100 0, 0 1 150 50, 0 2 200 100)")],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
     #[rstest]
@@ -707,7 +707,7 @@ mod tests {
             )],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
     #[rstest]

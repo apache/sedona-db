@@ -420,6 +420,11 @@ pub struct SedonaCExecutionPlan {
         ) -> c_int,
     >,
 
+    /// Get a property value as an Arrow array.
+    ///
+    /// `"fetch"` takes no arguments and returns one non-null Utf8 Arrow value
+    /// containing JSON `null` or a non-negative integer (the current
+    /// per-partition fetch limit).
     pub get_property: Option<
         unsafe extern "C" fn(
             self_: *const SedonaCExecutionPlan,
@@ -430,6 +435,13 @@ pub struct SedonaCExecutionPlan {
         ) -> c_int,
     >,
 
+    /// Clone or transform this plan based on a property.
+    ///
+    /// `"clone"` returns a separately owned execution plan handle sharing the
+    /// underlying immutable plan. `"fetch"` accepts JSON arguments
+    /// `{"fetch": null | <u64>}` and returns a separately owned plan with the
+    /// requested per-partition fetch limit, returning `ENOTSUP` if unsupported
+    /// and `EINVAL` for invalid arguments.
     pub with_property: Option<
         unsafe extern "C" fn(
             self_: *const SedonaCExecutionPlan,
@@ -588,7 +600,14 @@ pub struct SedonaCTableProvider {
         ) -> c_int,
     >,
 
-    /// Get a property value as an Arrow array
+    /// Get a property value as an Arrow array.
+    ///
+    /// `get_column_default:<index>` requests the default for a zero-based decimal
+    /// column index. It takes no arguments and returns one non-null Struct. An
+    /// empty struct means no default. Otherwise the sole field has the column
+    /// name and the literal's type, metadata and value (possibly null).
+    /// Nonliteral defaults return EINVAL. Older providers report ENOTSUP or a
+    /// Utf8 schema for unknown properties.
     pub get_property: Option<
         unsafe extern "C" fn(
             self_: *const SedonaCTableProvider,

@@ -110,7 +110,11 @@ mod st_envelope {
             Some("GEOMETRYCOLLECTION EMPTY"),
         ];
         let expected = create_array(&input, &WKB_GEOMETRY);
-        assert_array_equal(&tester.invoke_wkb_array(input).unwrap(), &expected);
+        assert_array_equal(
+            &tester.invoke_wkb_array(input).unwrap(),
+            &expected,
+            &WKB_GEOMETRY,
+        );
     }
 
     #[rstest]
@@ -191,7 +195,11 @@ mod st_xy_minmax {
         let expected: ArrayRef = create_array!(Float64, [None, None, None]);
         let input = vec![None, Some("POINT EMPTY"), Some("GEOMETRYCOLLECTION EMPTY")];
         for tester in [&xmin, &ymin, &xmax, &ymax] {
-            assert_array_equal(&tester.invoke_wkb_array(input.clone()).unwrap(), &expected);
+            assert_array_equal(
+                &tester.invoke_wkb_array(input.clone()).unwrap(),
+                &expected,
+                &tester.return_type().unwrap(),
+            );
         }
     }
 

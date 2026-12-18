@@ -244,7 +244,7 @@ mod tests {
         let result = tester
             .invoke_array_scalar_scalar(Arc::new(rasters), 1_i32, 1_i32)
             .unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 
     #[rstest]
@@ -269,7 +269,7 @@ mod tests {
         let result = tester
             .invoke_array_scalar_scalar(Arc::new(rasters), 1_i32, 1_i32)
             .unwrap();
-        assert_array_equal(&result, expected);
+        assert_array_equal(&result, expected, &WKB_GEOMETRY);
     }
 
     #[rstest]
@@ -362,7 +362,7 @@ mod tests {
         };
         let expected: Arc<dyn arrow_array::Array> =
             Arc::new(arrow_array::Float64Array::from(expected_values));
-        assert_array_equal(&array, &expected);
+        assert_array_equal(&array, &expected, &tester.return_type().unwrap());
     }
 
     #[test]
@@ -402,6 +402,6 @@ mod tests {
             &[Some("POINT (2 3)"), Some("POINT (2.13 2.84)")],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(&array, &expected);
+        assert_array_equal(&array, &expected, &WKB_GEOMETRY);
     }
 }

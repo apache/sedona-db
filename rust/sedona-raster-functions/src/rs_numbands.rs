@@ -102,7 +102,7 @@ mod tests {
             Arc::new(UInt32Array::from(vec![Some(1), None, Some(1)]));
 
         let result = tester.invoke_array(Arc::new(rasters)).unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
 
         // Test with null scalar
         let result = tester.invoke_scalar(ScalarValue::Null).unwrap();
@@ -117,6 +117,6 @@ mod tests {
         let rasters = sedona_testing::rasters::generate_multi_band_raster();
         let expected: Arc<dyn arrow_array::Array> = Arc::new(UInt32Array::from(vec![Some(3)]));
         let result = tester.invoke_array(Arc::new(rasters)).unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &tester.return_type().unwrap());
     }
 }

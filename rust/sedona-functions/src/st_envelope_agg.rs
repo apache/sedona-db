@@ -580,13 +580,13 @@ mod test {
         let result = tester
             .aggregate_groups(&batches, group_indices.clone(), None, vec![])
             .unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
 
         // We should get the same answer even with a sequence of partial emits
         let result = tester
             .aggregate_groups(&batches, group_indices.clone(), None, vec![1, 1, 1, 1])
             .unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
 
         // Also check with a filter (in this case, filter out all values except
         // the middle two elements).
@@ -599,7 +599,7 @@ mod test {
         let result = tester
             .aggregate_groups(&batches, group_indices.clone(), Some(&filter), vec![])
             .unwrap();
-        assert_array_equal(&result, &expected);
+        assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
     #[test]
@@ -615,6 +615,7 @@ mod test {
         assert_array_equal(
             &emitted,
             &create_array(&[Some("POINT (0 0)")], &WKB_GEOMETRY),
+            &WKB_GEOMETRY,
         );
 
         // Old group 1 is now group 0. Emitting all must not slice past the
@@ -623,6 +624,7 @@ mod test {
         assert_array_equal(
             &emitted,
             &create_array(&[Some("POINT (10 10)")], &WKB_GEOMETRY),
+            &WKB_GEOMETRY,
         );
     }
 
@@ -639,6 +641,7 @@ mod test {
         assert_array_equal(
             &emitted,
             &create_array(&[Some("POINT (0 0)")], &WKB_GEOMETRY),
+            &WKB_GEOMETRY,
         );
 
         // Old group 1 is now group 0; group 1 is brand new.
@@ -658,12 +661,14 @@ mod test {
                 &[Some("POLYGON((10 10, 10 11, 11 11, 11 10, 10 10))")],
                 &WKB_GEOMETRY,
             ),
+            &WKB_GEOMETRY,
         );
 
         let emitted = accumulator.evaluate(EmitTo::All).unwrap();
         assert_array_equal(
             &emitted,
             &create_array(&[Some("POINT (99 99)")], &WKB_GEOMETRY),
+            &WKB_GEOMETRY,
         );
     }
 
@@ -677,8 +682,9 @@ mod test {
             .unwrap();
 
         let emitted = accumulator.state(EmitTo::First(1)).unwrap();
+        let state_type = SedonaType::Arrow(DataType::Float64);
         for array in &emitted {
-            assert_array_equal(array, &float64_array(vec![0.0]));
+            assert_array_equal(array, &float64_array(vec![0.0]), &state_type);
         }
 
         // Merge state into the retained group (now group 0) and a new group 1.
@@ -696,9 +702,9 @@ mod test {
             .unwrap();
 
         let emitted = accumulator.state(EmitTo::All).unwrap();
-        assert_array_equal(&emitted[0], &float64_array(vec![10.0, 99.0]));
-        assert_array_equal(&emitted[1], &float64_array(vec![10.0, 99.0]));
-        assert_array_equal(&emitted[2], &float64_array(vec![11.0, 99.0]));
-        assert_array_equal(&emitted[3], &float64_array(vec![11.0, 99.0]));
+        assert_array_equal(&emitted[0], &float64_array(vec![10.0, 99.0]), &state_type);
+        assert_array_equal(&emitted[1], &float64_array(vec![10.0, 99.0]), &state_type);
+        assert_array_equal(&emitted[2], &float64_array(vec![11.0, 99.0]), &state_type);
+        assert_array_equal(&emitted[3], &float64_array(vec![11.0, 99.0]), &state_type);
     }
 }

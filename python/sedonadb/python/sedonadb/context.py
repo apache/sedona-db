@@ -442,19 +442,23 @@ class SedonaContext:
             └────────────┘
 
         """
-        df = DataFrame(self, self._impl.sql(sql))
-
         if params is not None:
             if isinstance(params, (tuple, list)):
-                return df.with_params(*params)
+                positional_params = [lit_expr(arg) for arg in params]
+                named_params: Dict[str, Any] = {}
             elif isinstance(params, dict):
-                return df.with_params(**params)
+                if not all(isinstance(k, str) for k in params):
+                    raise TypeError("params keys must be strings")
+                positional_params = []
+                named_params = {k: lit_expr(v) for k, v in params.items()}
             else:
                 raise ValueError(
                     "params must be a list, tuple, or dict of scalar values"
                 )
-        else:
-            return df
+
+            return DataFrame(self, self._impl.sql(sql, positional_params, named_params))
+
+        return DataFrame(self, self._impl.sql(sql))
 
     def register(self, component: Any, **kwargs: Any) -> None:
         """Register an extension component

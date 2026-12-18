@@ -14,30 +14,19 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-import pytest
-from test_bench_base import TestBenchBase
-from sedonadb.testing import (
-    DuckDBSingleThread,
-    PostGISSingleThread,
-    SedonaDBSingleThread,
-)
+from scalar import benchmark_scalar, scalar_cases
 
 
-class TestBenchPredicates(TestBenchBase):
-    @pytest.mark.parametrize(
-        "eng", [SedonaDBSingleThread, PostGISSingleThread, DuckDBSingleThread]
-    )
-    @pytest.mark.parametrize(
-        "table",
-        [
-            "polygons_simple",
-            "polygons_complex",
-        ],
+class TestBenchPredicates:
+    @scalar_cases(
+        ["polygons_simple", "polygons_complex"],
+        geopolars_tables=["polygons_simple", "polygons_complex"],
     )
     def test_st_difference(self, benchmark, eng, table):
-        eng = self._get_eng(eng)
-
-        def queries():
-            eng.execute_and_collect(f"SELECT ST_Difference(geom1, geom2) from {table}")
-
-        benchmark(queries)
+        benchmark_scalar(
+            benchmark,
+            eng,
+            table,
+            "ST_Difference(geom1, geom2)",
+            lambda geo: geo.to_wkb(geo.difference("geom1", "geom2")),
+        )

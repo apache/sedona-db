@@ -255,6 +255,7 @@ mod tests {
                 ])
                 .unwrap(),
             &expected_geometries,
+            &WKB_GEOMETRY,
         );
     }
 

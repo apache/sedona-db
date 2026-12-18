@@ -373,9 +373,10 @@ mod tests {
             };
             (values, field.clone())
         };
+        let expected_type = SedonaType::new_item_crs(output_type).unwrap();
         assert_eq!(
             SedonaType::from_storage_field(&field).unwrap(),
-            SedonaType::new_item_crs(output_type).unwrap()
+            expected_type
         );
         assert_array_equal(
             &geometries,
@@ -384,6 +385,7 @@ mod tests {
                 std::iter::repeat_n(crs, wkts.len()),
                 output_type,
             ),
+            &expected_type,
         );
     }
 }

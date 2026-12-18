@@ -316,11 +316,30 @@ sd_sql <- function(sql, ..., params = NULL) {
 #' @export
 sd_ctx_sql <- function(ctx, sql, ..., params = NULL) {
   check_ctx(ctx)
-  df <- ctx$sql(sql)
   check_dots_empty(..., label = "sd_sql()")
 
   if (!is.null(params)) {
     params <- lapply(params, as_sedonadb_literal)
+    for (param in params) {
+      if (
+        !inherits(param, "SedonaDBExpr") ||
+          !identical(param$variant_name(), "Literal")
+      ) {
+        stop("Expected literal expression in params", call. = FALSE)
+      }
+    }
+    param_names <- names(params)
+    if (!is.null(param_names)) {
+      has_name <- !is.na(param_names) & nzchar(param_names)
+      if (any(has_name) && !all(has_name)) {
+        stop("params must be all named or all unnamed", call. = FALSE)
+      }
+    }
+  }
+
+  df <- ctx$sql(sql)
+
+  if (!is.null(params)) {
     df <- df$with_params(params)
   }
 

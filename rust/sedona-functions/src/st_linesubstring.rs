@@ -334,7 +334,7 @@ mod tests {
             .invoke_arrays(vec![geoms_input, starts_input, ends_input])
             .unwrap();
 
-        assert_array_equal(&actual_array, &expected_array);
+        assert_array_equal(&actual_array, &expected_array, &sedona_type);
     }
 
     #[test]

@@ -33,6 +33,8 @@ pub enum TgError {
         "Containment predicates are not supported for geometries with interacting collection components"
     )]
     UnsupportedContainmentPredicate,
+    #[error("Touches is not supported for geometries with interacting collection components")]
+    UnsupportedTouchesPredicate,
 }
 
 impl From<ArrowError> for TgError {
