@@ -41,11 +41,11 @@ use bytes::Bytes;
 use datafusion_execution::object_store::ObjectStoreRegistry;
 use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{GetOptions, ObjectStore};
 use sedona_schema::raster::BandDataType;
 use url::Url;
 
-use crate::chunk::{BandChunk, decode_chunk};
+use crate::chunk::{BandChunk, ETAG_CHECKSUM_PREFIX, decode_chunk};
 use crate::io_budget::RasterIoBudget;
 use crate::raster_loader::RasterLoadResult;
 use crate::view_entries::ViewEntries;
@@ -161,7 +161,9 @@ impl ChunkIo {
     /// The chunk's encoded bytes: its `inline` bytes, or the `offset` and
     /// `size` byte range of `uri`, or all of `uri` when neither is set.
     /// A read of more than [`MAX_CHUNK_FETCH_BYTES`] is an error, checked
-    /// before any bytes are read.
+    /// before any bytes are read. A chunk whose `checksum` is `ETAG:<etag>`
+    /// is read only if the object still has that etag (`If-Match`), so an
+    /// object replaced at the same uri is an error rather than other bytes.
     pub async fn fetch(&self, chunk: &BandChunk<'_>) -> Result<Bytes, ArrowError> {
         chunk
             .validate()
@@ -181,22 +183,33 @@ impl ChunkIo {
                 self.max_fetch_bytes
             ))
         };
-        let read = match &range {
-            Some(range) => {
-                if range.end - range.start > self.max_fetch_bytes {
-                    return Err(too_large(range.end - range.start));
-                }
-                store.get_range(&path, range.clone()).await
+        if let Some(range) = &range
+            && range.end - range.start > self.max_fetch_bytes
+        {
+            return Err(too_large(range.end - range.start));
+        }
+        let etag = chunk
+            .checksum
+            .and_then(|checksum| checksum.strip_prefix(ETAG_CHECKSUM_PREFIX));
+        let options = GetOptions::default()
+            .with_if_match(etag)
+            .with_range(range.clone());
+        let read = match store.get_opts(&path, options).await {
+            Ok(result) if range.is_none() && result.meta.size > self.max_fetch_bytes => {
+                return Err(too_large(result.meta.size));
             }
-            None => match store.get(&path).await {
-                Ok(result) if result.meta.size > self.max_fetch_bytes => {
-                    return Err(too_large(result.meta.size));
-                }
-                Ok(result) => result.bytes().await,
-                Err(e) => Err(e),
-            },
+            Ok(result) => result.bytes().await,
+            Err(e) => Err(e),
         };
-        let bytes = read.map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
+        let bytes = read.map_err(|e| match (e, etag) {
+            (object_store::Error::Precondition { .. }, Some(etag)) => {
+                ArrowError::InvalidArgumentError(format!(
+                    "chunk '{uri}' has changed since it was referenced: its etag \
+                     is no longer '{etag}'"
+                ))
+            }
+            (e, _) => ArrowError::ExternalError(Box::new(e)),
+        })?;
         if let Some(range) = range
             && bytes.len() as u64 != range.end - range.start
         {
@@ -310,6 +323,7 @@ mod tests {
     use super::*;
     use crate::raster_loader::{RasterLoaderConfig, RasterLoaderRegistry};
     use datafusion_execution::object_store::DefaultObjectStoreRegistry;
+    use object_store::ObjectStoreExt;
     use std::sync::RwLock;
 
     #[tokio::test]
@@ -398,6 +412,47 @@ mod tests {
         };
         let err = io.fetch(&offset_only).await.unwrap_err().to_string();
         assert!(err.contains("offset but no size"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn fetch_reads_an_etag_checksum_only_while_the_object_has_that_etag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tile.bin");
+        std::fs::write(&path, [11u8, 11, 11, 11]).unwrap();
+        let path = path.to_str().unwrap();
+        let io = ChunkIo::new(
+            Arc::new(DefaultObjectStoreRegistry::new()),
+            RasterIoBudget::new(1),
+        );
+        let (store, object) = io.store(path).unwrap();
+        let etag = store.head(&object).await.unwrap().e_tag.unwrap();
+        let checksum = format!("ETAG:{etag}");
+        let whole = BandChunk {
+            checksum: Some(&checksum),
+            ..BandChunk::whole_object(path)
+        };
+        let range = BandChunk {
+            offset: Some(1),
+            size: Some(2),
+            ..whole
+        };
+        assert_eq!(&io.fetch(&whole).await.unwrap()[..], [11, 11, 11, 11]);
+        assert_eq!(&io.fetch(&range).await.unwrap()[..], [11, 11]);
+
+        // Replaced at the same uri: both reads fail rather than return the
+        // new bytes.
+        std::fs::write(path, [99u8, 99, 99, 99, 99]).unwrap();
+        for chunk in [whole, range] {
+            let err = io.fetch(&chunk).await.unwrap_err().to_string();
+            assert!(err.contains("has changed since it was referenced"), "{err}");
+        }
+
+        // A checksum of another kind is not an etag and is not sent.
+        let other = BandChunk {
+            checksum: Some("SHA256:abc"),
+            ..whole
+        };
+        assert_eq!(&io.fetch(&other).await.unwrap()[..], [99, 99, 99, 99, 99]);
     }
 
     #[tokio::test]

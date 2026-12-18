@@ -53,6 +53,9 @@ pub fn gdal_codecs(band: i64) -> String {
     Codec::new(GDAL_CODEC, configuration).to_list_json()
 }
 
+/// Prefix of a [`BandChunk::checksum`] that holds the object's etag.
+pub const ETAG_CHECKSUM_PREFIX: &str = "ETAG:";
+
 /// A band's one chunk reference: the fields of Iceberg V4's `file` type,
 /// borrowed from the band row. `content_type` is not exposed: it is always
 /// null, since the band's `codecs` alone decide decoding.
@@ -65,7 +68,8 @@ pub struct BandChunk<'a> {
     pub offset: Option<i64>,
     /// Byte range length.
     pub size: Option<i64>,
-    /// `ETAG:<etag>` when the producer already has one.
+    /// `ETAG:<etag>` when the producer already has one. Fetches send the
+    /// etag as `If-Match`.
     pub checksum: Option<&'a str>,
     /// The chunk's encoded bytes, used instead of fetching `uri`.
     pub inline: Option<&'a [u8]>,
