@@ -14,6 +14,8 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+use std::sync::Arc;
+
 use arrow_schema::{DataType, Field, FieldRef, Fields};
 
 /// Schema for storing N-dimensional raster data in Apache Arrow format.
@@ -77,12 +79,18 @@ impl RasterSchema {
 
     /// Individual band schema — flattened N-D band with dimension metadata.
     ///
-    /// Out-of-band ("outdb") bands carry two orthogonal identifiers:
-    /// - `outdb_uri` is the *location* (what scheme/registry to dispatch to,
-    ///   e.g. `s3://bucket/file.tif`, `file:///…`, `mem://…`).
-    /// - `outdb_format` is the *format* (how to interpret the bytes, e.g.
-    ///   `"geotiff"`, `"zarr"`). Null format means in-memory — the band's
-    ///   `data` buffer is authoritative.
+    /// A band whose bytes live outside the row ("out-db") points at them with
+    /// three fields:
+    /// - `codecs` is a Zarr v3 codec list as JSON, applied to the chunk's
+    ///   bytes to produce the band's buffer (e.g.
+    ///   `[{"name":"sedona.gdal","configuration":{"band":1}}]`).
+    /// - `chunk` is the one chunk reference (see [`Self::chunk_type`]). A null
+    ///   `chunk` means the band is in-memory and `data` is authoritative.
+    /// - `fill_value` is one pixel of `data_type`, little-endian, that a
+    ///   missing chunk holds. Null falls back to `nodata`.
+    ///
+    /// `data` is the decoded buffer. A band with a `chunk` may also carry
+    /// `data` after loading; that `data` is a cache of the decoded chunk.
     pub fn band_type() -> DataType {
         DataType::Struct(Fields::from(vec![
             Field::new(column::NAME, DataType::Utf8, true),
@@ -91,9 +99,31 @@ impl RasterSchema {
             Field::new(column::DATATYPE, DataType::UInt32, false),
             Field::new(column::NODATA, DataType::Binary, true),
             Field::new(column::VIEW, Self::view_type(), true),
-            Field::new(column::OUTDB_URI, DataType::Utf8, true),
-            Field::new(column::OUTDB_FORMAT, DataType::Utf8View, true),
+            Field::new(column::CODECS, DataType::Utf8View, true),
+            Field::new(column::CHUNK, Self::chunk_type(), true),
+            Field::new(column::FILL_VALUE, DataType::Binary, true),
             Field::new(column::DATA, DataType::BinaryView, false),
+        ]))
+    }
+
+    /// Chunk reference schema: the fields of Iceberg V4's `file` type
+    /// (Parquet's `FILE` logical type), so the band's chunk maps onto it
+    /// column for column.
+    ///
+    /// - `uri`: the object to read.
+    /// - `offset` / `size`: the byte range within `uri`. Both null reads the
+    ///   whole object; `offset` requires `size`.
+    /// - `content_type`: always null; `codecs` alone decides decoding.
+    /// - `checksum`: `ETAG:<etag>` when the producer has one.
+    /// - `inline`: the chunk's encoded bytes, used instead of fetching `uri`.
+    pub fn chunk_type() -> DataType {
+        DataType::Struct(Fields::from(vec![
+            Field::new(column::CHUNK_URI, DataType::Utf8View, true),
+            Field::new(column::CHUNK_OFFSET, DataType::Int64, true),
+            Field::new(column::CHUNK_SIZE, DataType::Int64, true),
+            Field::new(column::CHUNK_CONTENT_TYPE, DataType::Utf8View, true),
+            Field::new(column::CHUNK_CHECKSUM, DataType::Utf8View, true),
+            Field::new(column::CHUNK_INLINE, DataType::BinaryView, true),
         ]))
     }
 
@@ -134,6 +164,175 @@ impl RasterSchema {
     pub fn crs_type() -> DataType {
         DataType::Utf8View
     }
+
+    /// The raster as a plain struct for storage, as `RS_AsStruct` writes it.
+    ///
+    /// The fields are those of [`Self::fields`], except that each band drops
+    /// the in-memory `data` buffer and stores `data_type` as `Int32`, since
+    /// table formats such as Iceberg have no unsigned integers. The values
+    /// are the same discriminants, so the bits are identical.
+    pub fn stored_type() -> DataType {
+        let band_fields = Self::band_type_fields()
+            .iter()
+            .filter(|field| field.name() != column::DATA)
+            .map(|field| {
+                if field.name() == column::DATATYPE {
+                    Arc::new(Field::new(column::DATATYPE, DataType::Int32, false))
+                } else {
+                    field.clone()
+                }
+            })
+            .collect::<Fields>();
+        let bands = DataType::List(FieldRef::new(Field::new(
+            column::BAND,
+            DataType::Struct(band_fields),
+            false,
+        )));
+        DataType::Struct(
+            Self::fields()
+                .iter()
+                .map(|field| {
+                    if field.name() == column::BANDS {
+                        Arc::new(Field::new(column::BANDS, bands.clone(), true))
+                    } else {
+                        field.clone()
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// Checks whether a struct has the stored raster shape, returning the
+    /// first difference when it does not.
+    ///
+    /// A struct matches when it has every field of [`Self::stored_type`] with
+    /// the same nesting; fields are matched by name, so their order does not
+    /// matter. Nullability is not checked, because writers that know nothing
+    /// about rasters often relax it; values are checked row by row instead.
+    /// Each leaf accepts the Arrow types a reader may decode it as: any
+    /// string type for a string, any binary type for a binary, `Int32` or
+    /// `UInt32` for `data_type`, and `List` or `LargeList` for a list.
+    ///
+    /// Extra fields are allowed when they are nullable, since a later
+    /// version of the shape may add optional fields. Two more are allowed
+    /// whatever their nullability: the raster's `footprint`, which exists
+    /// for file pruning, and a band's in-memory `data` buffer.
+    pub fn check_stored_shape(data_type: &DataType) -> Result<(), String> {
+        check_shape(data_type, &Self::stored_type(), "")
+    }
+
+    fn band_type_fields() -> Fields {
+        match Self::band_type() {
+            DataType::Struct(fields) => fields,
+            _ => unreachable!("the band type is a struct"),
+        }
+    }
+}
+
+/// The raster-level field that holds the raster's footprint in a stored
+/// raster struct. It is not part of the in-memory raster.
+pub const FOOTPRINT: &str = "footprint";
+
+fn check_shape(actual: &DataType, expected: &DataType, path: &str) -> Result<(), String> {
+    let at = if path.is_empty() {
+        "the struct".to_string()
+    } else {
+        format!("field '{path}'")
+    };
+    match expected {
+        DataType::Struct(expected_fields) => {
+            let DataType::Struct(actual_fields) = actual else {
+                return Err(format!("{at} is {actual}, expected a struct"));
+            };
+            for expected_field in expected_fields {
+                let name = expected_field.name();
+                let child = join_path(path, name);
+                let Some((_, actual_field)) = actual_fields.find(name) else {
+                    return Err(format!("field '{child}' is missing"));
+                };
+                check_shape(actual_field.data_type(), expected_field.data_type(), &child)?;
+            }
+            for actual_field in actual_fields {
+                let name = actual_field.name();
+                if expected_fields.find(name).is_some() {
+                    continue;
+                }
+                let child = join_path(path, name);
+                if path == "bands[]" && name == column::DATA && !is_binary(actual_field.data_type())
+                {
+                    return Err(format!(
+                        "field '{child}' is {}, expected a binary type",
+                        actual_field.data_type()
+                    ));
+                }
+                let allowed = actual_field.is_nullable()
+                    || (path.is_empty() && name == FOOTPRINT)
+                    || (path == "bands[]"
+                        && name == column::DATA
+                        && is_binary(actual_field.data_type()));
+                if !allowed {
+                    return Err(format!(
+                        "field '{child}' is not part of the raster struct and is not nullable"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        DataType::List(expected_item) => match actual {
+            DataType::List(actual_item) | DataType::LargeList(actual_item) => check_shape(
+                actual_item.data_type(),
+                expected_item.data_type(),
+                &format!("{path}[]"),
+            ),
+            _ => Err(format!("{at} is {actual}, expected a list")),
+        },
+        DataType::Utf8 | DataType::Utf8View => {
+            if matches!(
+                actual,
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) {
+                Ok(())
+            } else {
+                Err(format!("{at} is {actual}, expected a string"))
+            }
+        }
+        DataType::Binary | DataType::BinaryView => {
+            if is_binary(actual) {
+                Ok(())
+            } else {
+                Err(format!("{at} is {actual}, expected a binary"))
+            }
+        }
+        DataType::Int32 => {
+            if matches!(actual, DataType::Int32 | DataType::UInt32) {
+                Ok(())
+            } else {
+                Err(format!("{at} is {actual}, expected Int32 or UInt32"))
+            }
+        }
+        _ => {
+            if actual == expected {
+                Ok(())
+            } else {
+                Err(format!("{at} is {actual}, expected {expected}"))
+            }
+        }
+    }
+}
+
+fn join_path(path: &str, name: &str) -> String {
+    if path.is_empty() {
+        name.to_string()
+    } else {
+        format!("{path}.{name}")
+    }
+}
+
+fn is_binary(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    )
 }
 
 /// Band data type enumeration for raster bands.
@@ -246,10 +445,22 @@ pub mod band_indices {
     pub const DATA_TYPE: usize = 3;
     pub const NODATA: usize = 4;
     pub const VIEW: usize = 5;
-    pub const OUTDB_URI: usize = 6;
-    pub const OUTDB_FORMAT: usize = 7;
-    pub const DATA: usize = 8;
-    pub const FIELD_COUNT: usize = 9;
+    pub const CODECS: usize = 6;
+    pub const CHUNK: usize = 7;
+    pub const FILL_VALUE: usize = 8;
+    pub const DATA: usize = 9;
+    pub const FIELD_COUNT: usize = 10;
+}
+
+/// Field indices within the band's `chunk` struct.
+pub mod band_chunk_indices {
+    pub const URI: usize = 0;
+    pub const OFFSET: usize = 1;
+    pub const SIZE: usize = 2;
+    pub const CONTENT_TYPE: usize = 3;
+    pub const CHECKSUM: usize = 4;
+    pub const INLINE: usize = 5;
+    pub const FIELD_COUNT: usize = 6;
 }
 
 /// Field indices within the `view` struct (`(source_axis, start, step, steps)`).
@@ -279,9 +490,18 @@ pub mod column {
     pub const DATATYPE: &str = "data_type";
     pub const NODATA: &str = "nodata";
     pub const VIEW: &str = "view";
-    pub const OUTDB_URI: &str = "outdb_uri";
-    pub const OUTDB_FORMAT: &str = "outdb_format";
+    pub const CODECS: &str = "codecs";
+    pub const CHUNK: &str = "chunk";
+    pub const FILL_VALUE: &str = "fill_value";
     pub const DATA: &str = "data";
+
+    // Chunk struct fields
+    pub const CHUNK_URI: &str = "uri";
+    pub const CHUNK_OFFSET: &str = "offset";
+    pub const CHUNK_SIZE: &str = "size";
+    pub const CHUNK_CONTENT_TYPE: &str = "content_type";
+    pub const CHUNK_CHECKSUM: &str = "checksum";
+    pub const CHUNK_INLINE: &str = "inline";
 }
 
 #[cfg(test)]
@@ -336,7 +556,7 @@ mod tests {
         // Test band indices
         let band_type = RasterSchema::band_type();
         if let DataType::Struct(band_fields) = band_type {
-            assert_eq!(band_fields.len(), 9, "Expected exactly 9 band fields");
+            assert_eq!(band_fields.len(), 10, "Expected exactly 10 band fields");
             assert_eq!(band_fields[band_indices::NAME].name(), column::NAME);
             assert_eq!(
                 band_fields[band_indices::DIM_NAMES].name(),
@@ -356,17 +576,60 @@ mod tests {
                 band_fields[band_indices::VIEW].is_nullable(),
                 "view field must be nullable — null encodes the identity view"
             );
+            assert_eq!(band_fields[band_indices::CODECS].name(), column::CODECS);
+            assert_eq!(band_fields[band_indices::CHUNK].name(), column::CHUNK);
             assert_eq!(
-                band_fields[band_indices::OUTDB_URI].name(),
-                column::OUTDB_URI
-            );
-            assert_eq!(
-                band_fields[band_indices::OUTDB_FORMAT].name(),
-                column::OUTDB_FORMAT
+                band_fields[band_indices::FILL_VALUE].name(),
+                column::FILL_VALUE
             );
             assert_eq!(band_fields[band_indices::DATA].name(), column::DATA);
         } else {
             panic!("Expected Struct type for band");
+        }
+    }
+
+    #[test]
+    fn test_chunk_type_struct_shape() {
+        let DataType::Struct(chunk_fields) = RasterSchema::chunk_type() else {
+            panic!("Expected Struct type for chunk");
+        };
+        let expected = [
+            (
+                band_chunk_indices::URI,
+                column::CHUNK_URI,
+                DataType::Utf8View,
+            ),
+            (
+                band_chunk_indices::OFFSET,
+                column::CHUNK_OFFSET,
+                DataType::Int64,
+            ),
+            (
+                band_chunk_indices::SIZE,
+                column::CHUNK_SIZE,
+                DataType::Int64,
+            ),
+            (
+                band_chunk_indices::CONTENT_TYPE,
+                column::CHUNK_CONTENT_TYPE,
+                DataType::Utf8View,
+            ),
+            (
+                band_chunk_indices::CHECKSUM,
+                column::CHUNK_CHECKSUM,
+                DataType::Utf8View,
+            ),
+            (
+                band_chunk_indices::INLINE,
+                column::CHUNK_INLINE,
+                DataType::BinaryView,
+            ),
+        ];
+        assert_eq!(chunk_fields.len(), band_chunk_indices::FIELD_COUNT);
+        for (index, name, data_type) in expected {
+            assert_eq!(chunk_fields[index].name(), name);
+            assert_eq!(chunk_fields[index].data_type(), &data_type);
+            assert!(chunk_fields[index].is_nullable());
         }
     }
 
@@ -461,5 +724,175 @@ mod tests {
         assert_eq!(BandDataType::UInt64.pixel_type_name(), "UNSIGNED_64BITS");
         assert_eq!(BandDataType::Int64.pixel_type_name(), "SIGNED_64BITS");
         assert_eq!(BandDataType::Float64.pixel_type_name(), "REAL_64BITS");
+    }
+
+    #[test]
+    fn stored_shape_accepts_the_stored_and_in_memory_layouts() {
+        assert_eq!(
+            RasterSchema::check_stored_shape(&RasterSchema::stored_type()),
+            Ok(())
+        );
+        // The in-memory storage struct, with its `data` buffer and UInt32
+        // data_type, has the shape too.
+        assert_eq!(
+            RasterSchema::check_stored_shape(&DataType::Struct(RasterSchema::fields())),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn stored_shape_accepts_the_types_a_table_reader_decodes() {
+        // What an Iceberg or Parquet reader that knows nothing of SedonaDB
+        // hands back: plain strings and binaries, large lists with their own
+        // item names, nullable fields, the footprint, an unknown optional
+        // field, and the fields in another order.
+        let string_list =
+            DataType::LargeList(FieldRef::new(Field::new("element", DataType::Utf8, true)));
+        let long_list =
+            DataType::LargeList(FieldRef::new(Field::new("element", DataType::Int64, true)));
+        let chunk = DataType::Struct(Fields::from(vec![
+            Field::new("inline", DataType::LargeBinary, true),
+            Field::new("checksum", DataType::Utf8, true),
+            Field::new("content_type", DataType::Utf8, true),
+            Field::new("size", DataType::Int64, true),
+            Field::new("offset", DataType::Int64, true),
+            Field::new("uri", DataType::LargeUtf8, true),
+        ]));
+        let view = DataType::List(FieldRef::new(Field::new(
+            "element",
+            DataType::Struct(Fields::from(vec![
+                Field::new("steps", DataType::Int64, true),
+                Field::new("step", DataType::Int64, true),
+                Field::new("start", DataType::Int64, true),
+                Field::new("source_axis", DataType::Int64, true),
+            ])),
+            true,
+        )));
+        let band = DataType::Struct(Fields::from(vec![
+            Field::new("fill_value", DataType::Binary, true),
+            Field::new("chunk", chunk, true),
+            Field::new("codecs", DataType::Utf8, true),
+            Field::new("view", view, true),
+            Field::new("nodata", DataType::Binary, true),
+            Field::new("data_type", DataType::Int32, true),
+            Field::new("source_shape", long_list.clone(), true),
+            Field::new("dim_names", string_list.clone(), true),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let raster = DataType::Struct(Fields::from(vec![
+            Field::new("footprint", DataType::Binary, false),
+            Field::new(
+                "bands",
+                DataType::List(FieldRef::new(Field::new("element", band, true))),
+                true,
+            ),
+            Field::new("spatial_shape", long_list, true),
+            Field::new("spatial_dims", string_list, true),
+            Field::new(
+                "transform",
+                DataType::List(FieldRef::new(Field::new(
+                    "element",
+                    DataType::Float64,
+                    true,
+                ))),
+                true,
+            ),
+            Field::new("crs", DataType::Utf8, true),
+            Field::new("acquired", DataType::Utf8, true),
+        ]));
+        assert_eq!(RasterSchema::check_stored_shape(&raster), Ok(()));
+    }
+
+    #[test]
+    fn stored_shape_names_the_first_difference() {
+        let DataType::Struct(fields) = RasterSchema::stored_type() else {
+            unreachable!()
+        };
+
+        let without_crs = DataType::Struct(
+            fields
+                .iter()
+                .filter(|field| field.name() != column::CRS)
+                .cloned()
+                .collect(),
+        );
+        assert_eq!(
+            RasterSchema::check_stored_shape(&without_crs),
+            Err("field 'crs' is missing".to_string())
+        );
+
+        let int_data = DataType::Struct(
+            fields
+                .iter()
+                .map(|field| {
+                    if field.name() != column::BANDS {
+                        return field.clone();
+                    }
+                    let DataType::List(item) = field.data_type() else {
+                        unreachable!()
+                    };
+                    let DataType::Struct(band_fields) = item.data_type() else {
+                        unreachable!()
+                    };
+                    let mut band_fields = band_fields.iter().cloned().collect::<Vec<_>>();
+                    band_fields.push(Arc::new(Field::new(column::DATA, DataType::Int32, true)));
+                    Arc::new(Field::new(
+                        column::BANDS,
+                        DataType::List(Arc::new(Field::new(
+                            item.name(),
+                            DataType::Struct(band_fields.into()),
+                            item.is_nullable(),
+                        ))),
+                        field.is_nullable(),
+                    ))
+                })
+                .collect(),
+        );
+        assert_eq!(
+            RasterSchema::check_stored_shape(&int_data),
+            Err("field 'bands[].data' is Int32, expected a binary type".to_string())
+        );
+
+        let float_transform = DataType::Struct(
+            fields
+                .iter()
+                .map(|field| {
+                    if field.name() == column::TRANSFORM {
+                        Arc::new(Field::new(
+                            column::TRANSFORM,
+                            DataType::List(FieldRef::new(Field::new(
+                                "item",
+                                DataType::Float32,
+                                false,
+                            ))),
+                            false,
+                        ))
+                    } else {
+                        field.clone()
+                    }
+                })
+                .collect(),
+        );
+        assert_eq!(
+            RasterSchema::check_stored_shape(&float_transform),
+            Err("field 'transform[]' is Float32, expected Float64".to_string())
+        );
+
+        let with_required_extra = DataType::Struct(
+            fields
+                .iter()
+                .cloned()
+                .chain([Arc::new(Field::new("tile_id", DataType::Int64, false))])
+                .collect(),
+        );
+        assert_eq!(
+            RasterSchema::check_stored_shape(&with_required_extra),
+            Err("field 'tile_id' is not part of the raster struct and is not nullable".to_string())
+        );
+
+        assert_eq!(
+            RasterSchema::check_stored_shape(&DataType::Utf8),
+            Err("the struct is Utf8, expected a struct".to_string())
+        );
     }
 }

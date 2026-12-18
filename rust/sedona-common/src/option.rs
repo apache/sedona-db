@@ -41,9 +41,9 @@ pub const DEFAULT_MIN_POINTS_FOR_BUILD_PREPARATION: usize = 50;
 /// configured: 512 MiB.
 pub const DEFAULT_RASTER_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
 
-/// Default `sedona.raster.io_concurrency`: blocking raster file operations
-/// (`RS_FromPath` header opens and GDAL pixel reads together) in flight at
-/// once across a session.
+/// Default `sedona.raster.gdal_open_concurrency`: blocking raster file
+/// operations GDAL does itself (`RS_FromPath` header opens and GDAL pixel
+/// reads together) in flight at once across a session.
 ///
 /// Chosen on 640 public 1113 × 1113 uint8 COGs read unsigned from S3 over a
 /// home connection (Apple M-series, 12 cores), all in one batch. A query that
@@ -55,7 +55,15 @@ pub const DEFAULT_RASTER_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
 /// have in flight together. Each file in flight holds a thread and an open
 /// dataset; memory in flight does not grow with the budget, since
 /// `RS_EnsureLoaded` already bounds the bytes of a batch.
-pub const DEFAULT_RASTER_IO_CONCURRENCY: usize = 64;
+pub const DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY: usize = 64;
+
+/// Default `sedona.raster.fetch_concurrency`: object-store requests for
+/// chunks in flight at once across a session.
+pub const DEFAULT_RASTER_FETCH_CONCURRENCY: usize = 64;
+
+/// Default `sedona.raster.fetch_buffer_bytes`: chunk bytes fetched but not
+/// yet decoded at once across a session, 1 GiB.
+pub const DEFAULT_RASTER_FETCH_BUFFER_BYTES: usize = 1024 * 1024 * 1024;
 
 config_namespace! {
     /// Configuration options for Sedona.
@@ -118,7 +126,7 @@ config_namespace! {
         pub max_batch_bytes: usize, default = DEFAULT_RASTER_MAX_BATCH_BYTES
 
         /// Budget, in bytes, for the session's cache of loaded OutDb band
-        /// bytes (`RS_EnsureLoaded` results, one entry per `outdb_uri` and
+        /// bytes (`RS_EnsureLoaded` results, one entry per band chunk, codecs and
         /// data type). The budget counts only entries no in-flight batch
         /// still references; bytes shared with a running query are the
         /// query's cost, not the cache's, and are given back once the query
@@ -132,20 +140,37 @@ config_namespace! {
         /// read, set this to 0 and back to drop the stale entries.
         pub cache_max_bytes: usize, default = DEFAULT_RASTER_CACHE_MAX_BYTES
 
-        /// Most blocking raster file operations in flight at once, across
-        /// every query and partition of the session. Opening a file for
-        /// `RS_FromPath` and reading an OutDb file's pixels through GDAL
-        /// (`RS_EnsureLoaded`) each take one slot for as long as the file is
-        /// open; both draw on this one budget. On object storage each file
-        /// is a chain of round trips, so files are worked on concurrently up
-        /// to this limit. Each file in flight holds a thread and an open
-        /// dataset. Values below 1 are treated as 1. A `SET` takes effect at
-        /// once, for queries already running too; operations already in
-        /// flight finish before a lower limit is enforced.
+        /// Most blocking raster file operations GDAL does itself in flight
+        /// at once, across every query and partition of the session: opening
+        /// a file for `RS_FromPath` or a GDAL raster table, and reading an
+        /// OutDb file's pixels through GDAL (`RS_EnsureLoaded`). Each takes
+        /// one slot for as long as the file is open. On object storage each
+        /// file is a chain of round trips, so files are worked on
+        /// concurrently up to this limit. Each file in flight holds a thread
+        /// and an open dataset. Values below 1 are treated as 1. A `SET`
+        /// takes effect at once, for queries already running too; operations
+        /// already in flight finish before a lower limit is enforced.
         ///
-        /// Zarr stores are read with async object-store requests rather than
-        /// blocking file operations, and have their own limit.
-        pub io_concurrency: usize, default = DEFAULT_RASTER_IO_CONCURRENCY
+        /// Chunks read through the session's object stores (band codecs) are
+        /// limited by `fetch_concurrency` and `fetch_buffer_bytes` instead,
+        /// and Zarr stores have their own limit.
+        pub gdal_open_concurrency: usize, default = DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY
+
+        /// Most object-store requests for band chunks in flight at once,
+        /// across every query and partition of the session. A request holds
+        /// its slot until its response body has been read; decoding the
+        /// chunk holds none. Values below 1 are treated as 1. A `SET` takes
+        /// effect at once, for queries already running too.
+        pub fetch_concurrency: usize, default = DEFAULT_RASTER_FETCH_CONCURRENCY
+
+        /// Most bytes of band chunks fetched but not yet decoded at once,
+        /// across every query and partition of the session. A chunk's bytes
+        /// are reserved before its body is read and returned once it is
+        /// decoded, so reading pauses while decoding is behind. A chunk
+        /// larger than the whole budget waits until nothing else is reserved
+        /// and then goes alone. Values below 1 are treated as 1. A `SET`
+        /// takes effect at once, for queries already running too.
+        pub fetch_buffer_bytes: usize, default = DEFAULT_RASTER_FETCH_BUFFER_BYTES
     }
 }
 
@@ -354,8 +379,14 @@ impl ExtensionOptions for SedonaOptions {
         if let Some(resources) = self.runtime.raster_resources() {
             let mut path = key.splitn(3, '.');
             match (path.next(), path.next()) {
-                (Some("raster"), Some("io_concurrency")) => {
-                    resources.set_io_concurrency(self.raster.io_concurrency)
+                (Some("raster"), Some("gdal_open_concurrency")) => {
+                    resources.set_gdal_open_concurrency(self.raster.gdal_open_concurrency)
+                }
+                (Some("raster"), Some("fetch_concurrency")) => {
+                    resources.set_fetch_concurrency(self.raster.fetch_concurrency)
+                }
+                (Some("raster"), Some("fetch_buffer_bytes")) => {
+                    resources.set_fetch_buffer_bytes(self.raster.fetch_buffer_bytes)
                 }
                 (Some("raster"), Some("cache_max_bytes")) => {
                     resources.set_cache_max_bytes(self.raster.cache_max_bytes)
@@ -579,9 +610,11 @@ pub struct SedonaRuntime {
 }
 
 /// The session's shared raster resources, sized by
-/// `sedona.raster.io_concurrency` and `sedona.raster.cache_max_bytes`.
+/// `sedona.raster.gdal_open_concurrency`, `sedona.raster.fetch_concurrency`,
+/// `sedona.raster.fetch_buffer_bytes` and `sedona.raster.cache_max_bytes`.
 ///
-/// A session holds one I/O budget and one chunk cache for all of its
+/// A session holds one GDAL I/O budget, one set of fetch limits and one
+/// chunk cache for all of its
 /// queries, while each query reads its options from a snapshot taken when
 /// it was planned. Setting either option through [`ConfigOptions::set`]
 /// (SQL `SET`) resizes the resources through this handle as it happens.
@@ -596,8 +629,14 @@ pub struct SedonaRuntime {
 /// option values stay as they were. Writing the option fields directly does
 /// not resize anything.
 pub trait RasterResources: std::fmt::Debug + Send + Sync {
-    /// Resize the I/O budget to `limit` file operations in flight.
-    fn set_io_concurrency(&self, limit: usize);
+    /// Resize the GDAL I/O budget to `limit` file operations in flight.
+    fn set_gdal_open_concurrency(&self, limit: usize);
+
+    /// Resize the fetch limits to `limit` requests in flight.
+    fn set_fetch_concurrency(&self, limit: usize);
+
+    /// Resize the fetch limits to `max_bytes` fetched but not yet decoded.
+    fn set_fetch_buffer_bytes(&self, max_bytes: usize);
 
     /// Resize the chunk cache to `max_bytes` of idle entries.
     fn set_cache_max_bytes(&self, max_bytes: usize);
@@ -903,8 +942,22 @@ mod tests {
         struct RecordingResources(std::sync::Mutex<Vec<(&'static str, usize)>>);
 
         impl RasterResources for RecordingResources {
-            fn set_io_concurrency(&self, limit: usize) {
-                self.0.lock().unwrap().push(("io_concurrency", limit));
+            fn set_gdal_open_concurrency(&self, limit: usize) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(("gdal_open_concurrency", limit));
+            }
+
+            fn set_fetch_concurrency(&self, limit: usize) {
+                self.0.lock().unwrap().push(("fetch_concurrency", limit));
+            }
+
+            fn set_fetch_buffer_bytes(&self, max_bytes: usize) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(("fetch_buffer_bytes", max_bytes));
             }
 
             fn set_cache_max_bytes(&self, max_bytes: usize) {
@@ -919,34 +972,44 @@ mod tests {
         config.extensions.insert(opts);
         let mut snapshot = config.clone();
 
-        config.set("sedona.raster.io_concurrency", "3").unwrap();
+        config
+            .set("sedona.raster.gdal_open_concurrency", "3")
+            .unwrap();
         config.set("sedona.raster.cache_max_bytes", "0").unwrap();
+        config.set("sedona.raster.fetch_concurrency", "6").unwrap();
+        config
+            .set("sedona.raster.fetch_buffer_bytes", "1024")
+            .unwrap();
         // The option ignores trailing key segments, so the resize does too.
         config
-            .set("sedona.raster.io_concurrency.extra", "4")
+            .set("sedona.raster.gdal_open_concurrency.extra", "4")
             .unwrap();
         // Other options and values that do not parse resize nothing.
         config.set("sedona.ffi.use_async", "false").unwrap();
         config
-            .set("sedona.raster.io_concurrency_x", "5")
+            .set("sedona.raster.gdal_open_concurrency_x", "5")
             .unwrap_err();
         config
-            .set("sedona.raster.io_concurrency", "many")
+            .set("sedona.raster.gdal_open_concurrency", "many")
             .unwrap_err();
         assert_eq!(
             *resources.0.lock().unwrap(),
             vec![
-                ("io_concurrency", 3),
+                ("gdal_open_concurrency", 3),
                 ("cache_max_bytes", 0),
-                ("io_concurrency", 4)
+                ("fetch_concurrency", 6),
+                ("fetch_buffer_bytes", 1024),
+                ("gdal_open_concurrency", 4)
             ]
         );
 
         // A snapshot taken before the SET holds the same resources.
-        snapshot.set("sedona.raster.io_concurrency", "7").unwrap();
+        snapshot
+            .set("sedona.raster.gdal_open_concurrency", "7")
+            .unwrap();
         assert_eq!(
             resources.0.lock().unwrap().last(),
-            Some(&("io_concurrency", 7))
+            Some(&("gdal_open_concurrency", 7))
         );
     }
 }

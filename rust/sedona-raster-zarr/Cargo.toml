@@ -53,6 +53,7 @@ zarrs_object_store = { workspace = true }
 [dev-dependencies]
 axum = { workspace = true }
 criterion = { workspace = true }
+datafusion-execution = { workspace = true }
 object_store = { workspace = true, features = ["aws", "http"] }
 sedona-testing = { workspace = true }
 tempfile = { workspace = true }

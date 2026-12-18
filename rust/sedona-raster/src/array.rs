@@ -27,12 +27,75 @@ use datafusion_common::cast::{
 };
 
 use crate::band_builder::BandWriter;
+use crate::chunk::BandChunk;
 use crate::error::RasterError;
 use crate::traits::{BandRef, NdBuffer, Override, RasterRef};
 use crate::view_entries::{ViewEntries, ViewEntry};
 use sedona_schema::raster::{
-    BandDataType, RasterSchema, band_indices, band_view_indices, raster_indices,
+    BandDataType, RasterSchema, band_chunk_indices, band_indices, band_view_indices, raster_indices,
 };
+
+/// The band columns that point at an out-db band's bytes: `codecs`, the
+/// `chunk` struct (with its children resolved) and `fill_value`. Indexed by
+/// flattened band row.
+#[derive(Clone, Copy)]
+struct PointerColumns<'a> {
+    codecs: &'a StringViewArray,
+    chunk: &'a StructArray,
+    chunk_uri: &'a StringViewArray,
+    chunk_offset: &'a Int64Array,
+    chunk_size: &'a Int64Array,
+    chunk_checksum: &'a StringViewArray,
+    chunk_inline: &'a BinaryViewArray,
+    fill_value: &'a BinaryArray,
+}
+
+impl<'a> PointerColumns<'a> {
+    fn try_new(bands_struct: &'a StructArray) -> Result<Self, RasterError> {
+        let chunk = as_struct_array(bands_struct.column(band_indices::CHUNK))?;
+        Ok(Self {
+            codecs: as_string_view_array(bands_struct.column(band_indices::CODECS))?,
+            chunk,
+            chunk_uri: as_string_view_array(chunk.column(band_chunk_indices::URI))?,
+            chunk_offset: as_int64_array(chunk.column(band_chunk_indices::OFFSET))?,
+            chunk_size: as_int64_array(chunk.column(band_chunk_indices::SIZE))?,
+            chunk_checksum: as_string_view_array(chunk.column(band_chunk_indices::CHECKSUM))?,
+            chunk_inline: as_binary_view_array(chunk.column(band_chunk_indices::INLINE))?,
+            fill_value: as_binary_array(bands_struct.column(band_indices::FILL_VALUE))?,
+        })
+    }
+
+    fn codecs(&self, band_row: usize) -> Option<&'a str> {
+        (!self.codecs.is_null(band_row)).then(|| self.codecs.value(band_row))
+    }
+
+    fn chunk(&self, band_row: usize) -> Option<BandChunk<'a>> {
+        if self.chunk.is_null(band_row) {
+            return None;
+        }
+        Some(BandChunk {
+            uri: self.chunk_uri(band_row),
+            offset: (!self.chunk_offset.is_null(band_row))
+                .then(|| self.chunk_offset.value(band_row)),
+            size: (!self.chunk_size.is_null(band_row)).then(|| self.chunk_size.value(band_row)),
+            checksum: (!self.chunk_checksum.is_null(band_row))
+                .then(|| self.chunk_checksum.value(band_row)),
+            inline: (!self.chunk_inline.is_null(band_row))
+                .then(|| self.chunk_inline.value(band_row)),
+        })
+    }
+
+    fn chunk_uri(&self, band_row: usize) -> Option<&'a str> {
+        if self.chunk.is_null(band_row) || self.chunk_uri.is_null(band_row) {
+            return None;
+        }
+        Some(self.chunk_uri.value(band_row))
+    }
+
+    fn fill_value(&self, band_row: usize) -> Option<&'a [u8]> {
+        (!self.fill_value.is_null(band_row)).then(|| self.fill_value.value(band_row))
+    }
+}
 
 /// Arrow-backed implementation of BandRef for a single band within a raster.
 ///
@@ -48,8 +111,7 @@ struct BandRefImpl<'a> {
     source_shape_values: &'a Int64Array,
     band_name_array: &'a StringArray,
     nodata_array: &'a BinaryArray,
-    outdb_uri_array: &'a StringArray,
-    outdb_format_array: &'a StringViewArray,
+    pointer: PointerColumns<'a>,
     data_array: &'a BinaryViewArray,
     /// Absolute row index within the flattened bands arrays
     band_row: usize,
@@ -116,20 +178,16 @@ impl<'a> BandRef for BandRefImpl<'a> {
         }
     }
 
-    fn outdb_uri(&self) -> Option<&str> {
-        if self.outdb_uri_array.is_null(self.band_row) {
-            None
-        } else {
-            Some(self.outdb_uri_array.value(self.band_row))
-        }
+    fn codecs(&self) -> Option<&str> {
+        self.pointer.codecs(self.band_row)
     }
 
-    fn outdb_format(&self) -> Option<&str> {
-        if self.outdb_format_array.is_null(self.band_row) {
-            None
-        } else {
-            Some(self.outdb_format_array.value(self.band_row))
-        }
+    fn chunk(&self) -> Option<BandChunk<'_>> {
+        self.pointer.chunk(self.band_row)
+    }
+
+    fn fill_value(&self) -> Option<&[u8]> {
+        self.pointer.fill_value(self.band_row)
     }
 
     fn is_indb(&self) -> bool {
@@ -206,8 +264,7 @@ pub struct RasterRefImpl<'a> {
     band_view_start: &'a Int64Array,
     band_view_step: &'a Int64Array,
     band_view_steps: &'a Int64Array,
-    band_outdb_uri_array: &'a StringArray,
-    band_outdb_format_array: &'a StringViewArray,
+    band_pointer: PointerColumns<'a>,
     band_data_array: &'a BinaryViewArray,
     raster_index: usize,
 }
@@ -599,8 +656,7 @@ impl<'a> RasterRef for RasterRefImpl<'a> {
             source_shape_values: self.band_source_shape_values,
             band_name_array: self.band_name_array,
             nodata_array: self.band_nodata_array,
-            outdb_uri_array: self.band_outdb_uri_array,
-            outdb_format_array: self.band_outdb_format_array,
+            pointer: self.band_pointer,
             data_array: self.band_data_array,
             band_row,
             data_type,
@@ -621,30 +677,20 @@ impl<'a> RasterRef for RasterRefImpl<'a> {
         BandDataType::try_from_u32(value)
     }
 
-    fn band_outdb_uri(&self, index: usize) -> Option<&str> {
+    fn band_chunk_uri(&self, index: usize) -> Option<&str> {
         if index >= self.num_bands() {
             return None;
         }
         let start = self.bands_list.value_offsets()[self.raster_index] as usize;
-        let band_row = start + index;
-        if self.band_outdb_uri_array.is_null(band_row) {
-            None
-        } else {
-            Some(self.band_outdb_uri_array.value(band_row))
-        }
+        self.band_pointer.chunk_uri(start + index)
     }
 
-    fn band_outdb_format(&self, index: usize) -> Option<&str> {
+    fn band_codecs(&self, index: usize) -> Option<&str> {
         if index >= self.num_bands() {
             return None;
         }
         let start = self.bands_list.value_offsets()[self.raster_index] as usize;
-        let band_row = start + index;
-        if self.band_outdb_format_array.is_null(band_row) {
-            None
-        } else {
-            Some(self.band_outdb_format_array.value(band_row))
-        }
+        self.band_pointer.codecs(start + index)
     }
 
     fn band_nodata(&self, index: usize) -> Option<&[u8]> {
@@ -733,8 +779,7 @@ pub struct RasterStructArray<'a> {
     band_view_start: &'a Int64Array,
     band_view_step: &'a Int64Array,
     band_view_steps: &'a Int64Array,
-    band_outdb_uri_array: &'a StringArray,
-    band_outdb_format_array: &'a StringViewArray,
+    band_pointer: PointerColumns<'a>,
     band_data_array: &'a BinaryViewArray,
 }
 
@@ -832,9 +877,7 @@ impl<'a> RasterStructArray<'a> {
         let band_view_start = as_int64_array(band_view_struct.column(band_view_indices::START))?;
         let band_view_step = as_int64_array(band_view_struct.column(band_view_indices::STEP))?;
         let band_view_steps = as_int64_array(band_view_struct.column(band_view_indices::STEPS))?;
-        let band_outdb_uri_array = as_string_array(bands_struct.column(band_indices::OUTDB_URI))?;
-        let band_outdb_format_array =
-            as_string_view_array(bands_struct.column(band_indices::OUTDB_FORMAT))?;
+        let band_pointer = PointerColumns::try_new(bands_struct)?;
         let band_data_array = as_binary_view_array(bands_struct.column(band_indices::DATA))?;
 
         Ok(Self {
@@ -859,8 +902,7 @@ impl<'a> RasterStructArray<'a> {
             band_view_start,
             band_view_step,
             band_view_steps,
-            band_outdb_uri_array,
-            band_outdb_format_array,
+            band_pointer,
             band_data_array,
         })
     }
@@ -906,8 +948,7 @@ impl<'a> RasterStructArray<'a> {
             band_view_start: self.band_view_start,
             band_view_step: self.band_view_step,
             band_view_steps: self.band_view_steps,
-            band_outdb_uri_array: self.band_outdb_uri_array,
-            band_outdb_format_array: self.band_outdb_format_array,
+            band_pointer: self.band_pointer,
             band_data_array: self.band_data_array,
             raster_index: index,
         })
@@ -919,25 +960,26 @@ impl<'a> RasterStructArray<'a> {
         self.raster_array.is_null(index)
     }
 
-    /// The `outdb_uri` of the first band of raster `raster_idx` whose bytes
-    /// still have to be loaded, borrowed from the array rather than from a
-    /// [`RasterRefImpl`], so it can outlive the per-row accessor (e.g. to
-    /// compare consecutive rows). `None` for a null raster, a raster whose
-    /// bands are all InDb, or an OutDb band without a URI. InDb is decided as
-    /// in [`BandRef::is_indb`], by `data` and the visible shape: a loaded band
-    /// keeps its `outdb_uri` as provenance, so the URI alone does not say
-    /// whether a load is needed.
-    pub fn first_outdb_band_uri(&self, raster_idx: usize) -> Option<&'a str> {
+    /// The `chunk` and `codecs` of the first band of raster `raster_idx`
+    /// whose bytes still have to be loaded, borrowed from the array rather
+    /// than from a [`RasterRefImpl`], so they can outlive the per-row accessor
+    /// (e.g. to compare consecutive rows). `None` for a null raster, a raster
+    /// whose bands are all InDb, or an OutDb band without a chunk. InDb is
+    /// decided as in [`BandRef::is_indb`], by `data` and the visible shape: a
+    /// loaded band keeps its `chunk` as provenance, so the chunk alone does
+    /// not say whether a load is needed.
+    pub fn first_outdb_band_chunk(
+        &self,
+        raster_idx: usize,
+    ) -> Option<(BandChunk<'a>, Option<&'a str>)> {
         if raster_idx >= self.len() || self.is_null(raster_idx) {
             return None;
         }
         let band_row = self
             .band_rows(raster_idx)
             .find(|&band_row| !self.band_row_is_indb(band_row))?;
-        if self.band_outdb_uri_array.is_null(band_row) {
-            return None;
-        }
-        Some(self.band_outdb_uri_array.value(band_row))
+        let chunk = self.band_pointer.chunk(band_row)?;
+        Some((chunk, self.band_pointer.codecs(band_row)))
     }
 
     /// [`BandRef::is_indb`] for flattened band row `band_row`, without
@@ -1665,8 +1707,8 @@ mod tests {
                     steps: 3,
                 }])),
                 nodata: Some(&[0u8, 0, 0, 0]),
-                outdb_uri: Some("s3://bucket/a.tif"),
-                outdb_format: Some("GTiff"),
+                chunk: Some(BandChunk::whole_object("s3://bucket/a.tif")),
+                codecs: Some(r#"["GTiff"]"#),
                 ..StartBandArgs::new(&["x"], &[8], BandDataType::UInt32)
             })
             .unwrap();
@@ -1683,8 +1725,8 @@ mod tests {
 
         assert!(r.band(0).is_err());
         assert_eq!(r.band_data_type(0), Some(BandDataType::UInt32));
-        assert_eq!(r.band_outdb_uri(0), Some("s3://bucket/a.tif"));
-        assert_eq!(r.band_outdb_format(0), Some("GTiff"));
+        assert_eq!(r.band_chunk_uri(0), Some("s3://bucket/a.tif"));
+        assert_eq!(r.band_codecs(0), Some(r#"["GTiff"]"#));
         assert_eq!(r.band_nodata(0), Some(&[0u8, 0, 0, 0][..]));
     }
 
@@ -1693,18 +1735,26 @@ mod tests {
     #[test]
     fn raster_ref_fast_paths_return_expected_values() {
         // Single 2-band raster: band 0 has explicit values for nodata,
-        // outdb_uri, outdb_format; band 1 has all-nullable fields null.
+        // codecs, chunk and fill value; band 1 has all-nullable fields null.
         let mut builder = RasterBuilder::new(1);
         let transform = [0.0, 1.0, 0.0, 0.0, 0.0, -1.0];
         builder
             .start_raster_nd(&transform, &["x", "y"], &[3, 2], None)
             .unwrap();
+        let chunk = BandChunk {
+            uri: Some("s3://bucket/a.tif"),
+            offset: Some(8),
+            size: Some(16),
+            checksum: Some("ETAG:\"abc\""),
+            inline: None,
+        };
         builder
             .start_band(StartBandArgs {
                 name: Some("a"),
                 nodata: Some(&[0xFFu8, 0xFE]),
-                outdb_uri: Some("s3://bucket/a.tif"),
-                outdb_format: Some("GTiff"),
+                chunk: Some(chunk),
+                codecs: Some(r#"["GTiff"]"#),
+                fill_value: Some(&[0x01u8, 0x02]),
                 ..StartBandArgs::new(&["y", "x"], &[2, 3], BandDataType::UInt16)
             })
             .unwrap();
@@ -1725,33 +1775,38 @@ mod tests {
 
         // Bounds: out-of-range indices yield None on every fast path.
         assert!(r.band_data_type(2).is_none());
-        assert!(r.band_outdb_uri(2).is_none());
-        assert!(r.band_outdb_format(2).is_none());
+        assert!(r.band_chunk_uri(2).is_none());
+        assert!(r.band_codecs(2).is_none());
         assert!(r.band_nodata(2).is_none());
 
         // Band 0 — non-null values.
         assert_eq!(r.band_data_type(0), Some(BandDataType::UInt16));
-        assert_eq!(r.band_outdb_uri(0), Some("s3://bucket/a.tif"));
-        assert_eq!(r.band_outdb_format(0), Some("GTiff"));
+        assert_eq!(r.band_chunk_uri(0), Some("s3://bucket/a.tif"));
+        assert_eq!(r.band_codecs(0), Some(r#"["GTiff"]"#));
         assert_eq!(r.band_nodata(0), Some(&[0xFFu8, 0xFE][..]));
 
         // Band 1 — null fields.
         assert_eq!(r.band_data_type(1), Some(BandDataType::Float32));
-        assert!(r.band_outdb_uri(1).is_none());
-        assert!(r.band_outdb_format(1).is_none());
+        assert!(r.band_chunk_uri(1).is_none());
+        assert!(r.band_codecs(1).is_none());
         assert!(r.band_nodata(1).is_none());
 
         // Both bands hold bytes, so nothing is left to load: band 0's URI is
         // provenance, and the array-level accessor does not report it.
-        assert!(rasters.first_outdb_band_uri(0).is_none());
-        assert!(rasters.first_outdb_band_uri(1).is_none());
+        assert!(rasters.first_outdb_band_chunk(0).is_none());
+        assert!(rasters.first_outdb_band_chunk(1).is_none());
 
         // Cross-check against the BandRef slow path.
         let band0 = r.band(0).unwrap();
         assert_eq!(band0.data_type(), BandDataType::UInt16);
-        assert_eq!(band0.outdb_uri(), Some("s3://bucket/a.tif"));
-        assert_eq!(band0.outdb_format(), Some("GTiff"));
+        assert_eq!(band0.chunk(), Some(chunk));
+        assert_eq!(band0.codecs(), Some(r#"["GTiff"]"#));
+        assert_eq!(band0.fill_value(), Some(&[0x01u8, 0x02][..]));
         assert_eq!(band0.nodata(), Some(&[0xFFu8, 0xFE][..]));
+        let band1 = r.band(1).unwrap();
+        assert!(band1.chunk().is_none());
+        assert!(band1.codecs().is_none());
+        assert!(band1.fill_value().is_none());
 
         // num_bands / band(0-based) / iteration. Exercise via the concrete type
         // and via a `&dyn RasterRef` to confirm both dispatch paths work.
@@ -1769,8 +1824,8 @@ mod tests {
         assert_eq!(r.height().unwrap(), 2);
         assert_eq!(r.transform()[0], 0.0);
         assert_eq!(r.transform()[1], 1.0);
-        // Band 0 has bytes, so it reports InDb even though the row carries an
-        // outdb_uri hint.
+        // Band 0 has bytes, so it reports InDb even though the row carries a
+        // chunk as provenance.
         assert!(r.band(0).unwrap().is_indb());
     }
 
@@ -1909,8 +1964,8 @@ mod tests {
             .start_band(StartBandArgs {
                 name: Some("a"),
                 nodata: Some(&[0xFFu8, 0xFE]),
-                outdb_uri: Some("s3://bucket/a.tif"),
-                outdb_format: Some("GTiff"),
+                chunk: Some(BandChunk::whole_object("s3://bucket/a.tif")),
+                codecs: Some(r#"["GTiff"]"#),
                 ..StartBandArgs::new(&["x"], &[3], BandDataType::UInt16)
             })
             .unwrap();
@@ -1924,7 +1979,7 @@ mod tests {
         // Sanity: raster 0 still resolves correctly.
         let r0 = rasters.get(0).unwrap();
         assert_eq!(r0.band_data_type(0), Some(BandDataType::UInt16));
-        assert_eq!(r0.band_outdb_uri(0), Some("s3://bucket/a.tif"));
+        assert_eq!(r0.band_chunk_uri(0), Some("s3://bucket/a.tif"));
 
         // Raster 1 is null with zero bands. Every per-band lookup is
         // out of range — `band()` surfaces an out-of-range error,
@@ -1934,8 +1989,8 @@ mod tests {
         assert_eq!(r1.num_bands(), 0);
         assert!(r1.band(0).is_err());
         assert!(r1.band_data_type(0).is_none());
-        assert!(r1.band_outdb_uri(0).is_none());
-        assert!(r1.band_outdb_format(0).is_none());
+        assert!(r1.band_chunk_uri(0).is_none());
+        assert!(r1.band_codecs(0).is_none());
         assert!(r1.band_nodata(0).is_none());
     }
 
@@ -1969,7 +2024,7 @@ mod tests {
     }
 
     #[test]
-    fn first_outdb_band_uri_skips_bands_that_need_no_load() {
+    fn first_outdb_band_chunk_skips_bands_that_need_no_load() {
         let transform = [0.0, 1.0, 0.0, 0.0, 0.0, -1.0];
         let empty_view = ViewEntries::new(vec![ViewEntry {
             source_axis: 0,
@@ -1983,10 +2038,10 @@ mod tests {
         builder
             .start_raster_nd(&transform, &["x"], &[4], None)
             .unwrap();
-        for (uri, data) in [("s3://b/a.tif#band=1", 4), ("s3://b/a.tif#band=2", 0)] {
+        for (uri, data) in [("s3://b/a1.tif", 4), ("s3://b/a2.tif", 0)] {
             builder
                 .start_band(StartBandArgs {
-                    outdb_uri: Some(uri),
+                    chunk: Some(BandChunk::whole_object(uri)),
                     ..StartBandArgs::new(&["x"], &[4], BandDataType::UInt8)
                 })
                 .unwrap();
@@ -2010,7 +2065,7 @@ mod tests {
             builder
                 .start_band(StartBandArgs {
                     view,
-                    outdb_uri: uri,
+                    chunk: uri.map(BandChunk::whole_object),
                     ..StartBandArgs::new(&["x"], &[source], BandDataType::UInt8)
                 })
                 .unwrap();
@@ -2022,11 +2077,13 @@ mod tests {
         let array = builder.finish().unwrap();
         let rasters = RasterStructArray::try_new(&array).unwrap();
 
-        let uris: Vec<_> = (0..6).map(|i| rasters.first_outdb_band_uri(i)).collect();
+        let uris: Vec<_> = (0..6)
+            .map(|i| rasters.first_outdb_band_chunk(i).and_then(|(c, _)| c.uri))
+            .collect();
         assert_eq!(
             uris,
             [
-                Some("s3://b/a.tif#band=2"),
+                Some("s3://b/a2.tif"),
                 Some("s3://b/b.tif"),
                 None,
                 None,
@@ -2040,7 +2097,7 @@ mod tests {
             let first_outdb = (0..raster.num_bands())
                 .map(|b| raster.band(b).unwrap())
                 .find(|band| !band.is_indb())
-                .and_then(|band| band.outdb_uri().map(str::to_string));
+                .and_then(|band| band.chunk().and_then(|c| c.uri).map(str::to_string));
             assert_eq!(first_outdb.as_deref(), *uri, "raster {i}");
         }
     }
@@ -2158,8 +2215,8 @@ mod tests {
             .start_band(StartBandArgs {
                 name: Some("external"),
                 nodata: Some(&[7u8]),
-                outdb_uri: Some("s3://bucket/huge.tif#band=1"),
-                outdb_format: Some("geotiff"),
+                chunk: Some(BandChunk::whole_object("s3://bucket/huge.tif")),
+                codecs: Some(r#"["geotiff"]"#),
                 ..StartBandArgs::new(&["z", "y", "x"], &[1, big, big], BandDataType::UInt8)
             })
             .unwrap();
@@ -2177,7 +2234,10 @@ mod tests {
         );
         assert_eq!(band.shape(), &[1, big, big]);
         assert_eq!(band.nodata(), Some(&[7u8][..]));
-        assert_eq!(band.outdb_uri(), Some("s3://bucket/huge.tif#band=1"));
+        assert_eq!(
+            band.chunk().and_then(|c| c.uri),
+            Some("s3://bucket/huge.tif")
+        );
     }
 
     #[test]
@@ -2353,7 +2413,7 @@ mod tests {
                 &mut ob,
                 BandOverrides {
                     data: Override::Clear,
-                    outdb_uri: Override::Set("file:///tmp/orig.tif"),
+                    chunk: Override::Set(BandChunk::whole_object("file:///tmp/orig.tif")),
                     ..Default::default()
                 },
             )
@@ -2366,7 +2426,10 @@ mod tests {
         let out_band = out_raster.band(0).unwrap();
 
         assert!(!out_band.is_indb());
-        assert_eq!(out_band.outdb_uri(), Some("file:///tmp/orig.tif"));
+        assert_eq!(
+            out_band.chunk(),
+            Some(BandChunk::whole_object("file:///tmp/orig.tif"))
+        );
         assert_eq!(out_band.shape(), &[16]);
     }
 }

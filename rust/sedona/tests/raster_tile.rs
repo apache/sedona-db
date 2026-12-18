@@ -111,7 +111,8 @@ use arrow_buffer::Buffer;
 use arrow_schema::ArrowError;
 use async_trait::async_trait;
 use sedona_raster::array::RasterStructArray;
-use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoadRequest, RasterLoadResult};
+use sedona_raster::chunk_codec::{ChunkCodec, ChunkIo, ChunkLoadRequest};
+use sedona_raster::raster_loader::RasterLoadResult;
 use sedona_raster::traits::RasterRef;
 use sedona_raster::view_entries::ViewEntries;
 use std::sync::Mutex;
@@ -124,16 +125,14 @@ struct RecordingLoader {
 }
 
 #[async_trait]
-impl AsyncRasterLoader for RecordingLoader {
+impl ChunkCodec for RecordingLoader {
     fn name(&self) -> &str {
         "tile-test"
     }
-    fn supports_format(&self, format: Option<&str>) -> bool {
-        format == Some("tile-test")
-    }
     async fn load(
         &self,
-        requests: &[&RasterLoadRequest],
+        requests: &[&ChunkLoadRequest<'_>],
+        _io: &ChunkIo,
     ) -> Result<Vec<RasterLoadResult>, ArrowError> {
         self.load_bytes.lock().unwrap().push(
             requests
@@ -150,7 +149,7 @@ impl AsyncRasterLoader for RecordingLoader {
         requests
             .iter()
             .map(|req| {
-                assert_eq!(req.uri, "missing://source#band=1");
+                assert_eq!(req.chunk.uri, Some("missing://source"));
 
                 self.requests.lock().unwrap().push(req.view.clone());
                 let v = req.view.as_slice();
@@ -189,13 +188,13 @@ async fn lazy_context() -> (SedonaContext, Arc<RecordingLoader>) {
         .await
         .unwrap();
     let loader = Arc::new(RecordingLoader::default());
-    ctx.register_raster_loader(loader.clone());
+    ctx.register_chunk_codec(loader.clone());
     let raster = RasterSpec::d2(5, 3)
         .crs(None)
         .band(BandDataType::UInt8)
         .name("values")
         .nodata(255u8)
-        .outdb("missing://source#band=1", Some("tile-test"))
+        .outdb("missing://source", Some(r#"["tile-test"]"#))
         .build();
     let schema = Arc::new(Schema::new(vec![SedonaType::Raster
         .to_storage_field("rast", false)
@@ -233,7 +232,7 @@ async fn scalar_lists_and_unnested_tiles_do_not_load_pixels() {
         assert_eq!(band.nodata(), Some([255u8].as_slice()));
         assert_eq!(band.view().as_slice()[0].start, 2);
         assert_eq!(band.view().as_slice()[1].start, 2);
-        assert_eq!(band.outdb_format(), Some("tile-test"));
+        assert_eq!(band.codecs(), Some(r#"["tile-test"]"#));
 
         let sql = format!(
             "SELECT RS_Width(t.tile) FROM (SELECT UNNEST(RS_LazyTile(rast, {args})) t FROM r)"
@@ -622,11 +621,11 @@ async fn nd_retiling_and_padding_use_composed_cached_views() {
     use sedona_raster::traits::{BandOverrides, Override};
     let ctx = SedonaContext::new_local_interactive().await.unwrap();
     let loader = Arc::new(RecordingLoader::default());
-    ctx.register_raster_loader(loader.clone());
+    ctx.register_chunk_codec(loader.clone());
     let source = RasterSpec::nd(&["time", "y", "x"], &[3, 4, 5])
         .crs(None)
         .band(BandDataType::UInt8)
-        .outdb("missing://source#band=1", Some("tile-test"))
+        .outdb("missing://source", Some(r#"["tile-test"]"#))
         .build();
     register_raster(&ctx, "full_source", source.clone());
     let warm = ctx
