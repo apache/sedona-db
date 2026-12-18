@@ -68,13 +68,10 @@ datafusion-common = { workspace = true }
 # their allocation from DataFusion's memory pool (the raster chunk cache).
 datafusion-execution = { workspace = true, features = ["arrow_buffer_pool"] }
 datafusion-expr = { workspace = true, features = ["sql"] }
-datafusion-ffi = { workspace = true }
-datafusion-optimizer = { workspace = true }
 datafusion-physical-plan = { workspace = true }
 datafusion-session = { workspace = true }
 dirs = { workspace = true }
 futures = { workspace = true }
-geo-traits = { workspace = true }
 geo-types = { workspace = true }
 object_store = { workspace = true }
 parking_lot = { workspace = true }
