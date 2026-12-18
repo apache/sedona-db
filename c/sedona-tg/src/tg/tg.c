@@ -6939,12 +6939,11 @@ static bool multiline_touches_iter(struct tg_segment a, int aidx,
     // Two distinct shared endpoints imply a positive-length overlap. A finite
     // set of boundary points cannot remove its interior/interior intersection.
     struct tg_point endpoints[] = { a.a, a.b, b.a, b.b };
+    struct tg_segment opposites[] = { b, b, a, a };
     struct tg_point shared = { 0 };
     bool found = false;
     for (int i = 0; i < 4; i++) {
-        if (tg_segment_covers_point(a, endpoints[i]) &&
-            tg_segment_covers_point(b, endpoints[i]))
-        {
+        if (tg_segment_covers_point(opposites[i], endpoints[i])) {
             if (found && !pteq(shared, endpoints[i])) {
                 ctx->interior = true;
                 return false;
@@ -6955,9 +6954,12 @@ static bool multiline_touches_iter(struct tg_segment a, int aidx,
     }
     // The intersection is a single point, possibly in both segment interiors.
     // It must belong to the boundary of at least one whole operand.
-    if (!multiline_boundary_intersection(ctx->a, a, b) &&
-        !multiline_boundary_intersection(ctx->b, a, b))
-    {
+    bool boundary = found
+        ? (multiline_boundary_point(ctx->a, shared) ||
+           multiline_boundary_point(ctx->b, shared))
+        : (multiline_boundary_intersection(ctx->a, a, b) ||
+           multiline_boundary_intersection(ctx->b, a, b));
+    if (!boundary) {
         ctx->interior = true;
         return false;
     }

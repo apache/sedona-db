@@ -697,6 +697,21 @@ mod test {
             longer,
             false,
         );
+        // Decimal endpoint (1, 0.1) lies slightly above (0, 0)-(5, 0.5) in binary64, so
+        // the lines only meet at (0, 0).
+        let decimal_a = "LINESTRING (0 0, 5 0.5)";
+        let decimal_b = "LINESTRING (0 0, 1 1, 1 0.1)";
+        test_predicate::<Touches>(decimal_a, decimal_b, true);
+        test_predicate::<Touches>(decimal_b, decimal_a, true);
+        test_predicate::<Touches>("MULTILINESTRING ((0 0, 5 0.5))", decimal_b, true);
+        test_predicate::<Touches>(decimal_b, "MULTILINESTRING ((0 0, 5 0.5))", true);
+
+        // Shared junction in a MultiLineString cancels by Mod-2 rule (not a boundary)
+        let joined_multi = "MULTILINESTRING ((0 0, 1 0), (1 0, 2 0))";
+        test_predicate::<Touches>(joined_multi, "LINESTRING (1 -1, 1 1)", false);
+        test_predicate::<Touches>("LINESTRING (1 -1, 1 1)", joined_multi, false);
+        test_predicate::<Touches>(joined_multi, "LINESTRING (1 0, 1 1)", true);
+        test_predicate::<Touches>("LINESTRING (1 0, 1 1)", joined_multi, true);
     }
 
     // WKB builders for multi geometries with empty members, which WKT can't
