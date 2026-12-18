@@ -284,15 +284,34 @@ impl ChunkCodec for StandardCodecs {
         io: &ChunkIo,
     ) -> Result<Vec<RasterLoadResult>, ArrowError> {
         // At most `fetch_concurrency` chunks are fetched or decoding at
-        // once. Decoding (decompression) runs on the blocking pool.
-        // Futures do nothing until polled, so building them all up front
-        // starts no work early.
-        let loads: Vec<_> = reqs.iter().map(|req| fetch_and_decode(req, io)).collect();
-        futures::stream::iter(loads)
-            .buffered(io.fetch_concurrency())
-            .try_collect()
-            .await
+        // once. Decoding (decompression) runs on the blocking pool. A load
+        // gives its slot back as soon as it finishes, whatever order the
+        // loads finish in, so a slow fetch holds only its own slot; results
+        // are placed by request index. Futures do nothing until polled, so
+        // building them all up front starts no work early.
+        let loads: Vec<_> = reqs
+            .iter()
+            .enumerate()
+            .map(|(idx, req)| indexed(idx, fetch_and_decode(req, io)))
+            .collect();
+        let mut finished = futures::stream::iter(loads).buffer_unordered(io.fetch_concurrency());
+        let mut results: Vec<Option<RasterLoadResult>> = reqs.iter().map(|_| None).collect();
+        while let Some((idx, result)) = finished.try_next().await? {
+            results[idx] = Some(result);
+        }
+        Ok(results
+            .into_iter()
+            .map(|result| result.expect("every load finished or the call returned its error"))
+            .collect())
     }
+}
+
+/// `load`'s result tagged with its request index.
+async fn indexed<T>(
+    idx: usize,
+    load: impl Future<Output = Result<T, ArrowError>>,
+) -> Result<(usize, T), ArrowError> {
+    load.await.map(|result| (idx, result))
 }
 
 /// Fetch one request's chunk and decode it on the blocking pool.
@@ -506,6 +525,129 @@ mod tests {
             ..second
         };
         assert!(StandardCodecs.load(&[&short], &io).await.is_err());
+    }
+
+    /// An in-memory store whose GET of `slow` waits until `last` has been
+    /// requested.
+    #[derive(Debug)]
+    struct GatedStore {
+        inner: object_store::memory::InMemory,
+        last_requested: tokio::sync::Notify,
+    }
+
+    impl fmt::Display for GatedStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "GatedStore")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for GatedStore {
+        async fn put_opts(
+            &self,
+            location: &ObjectPath,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjectPath,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &ObjectPath,
+            options: GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            match location.as_ref() {
+                "slow" => self.last_requested.notified().await,
+                "last" => self.last_requested.notify_one(),
+                _ => {}
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectPath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &ObjectPath,
+            to: &ObjectPath,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn standard_codecs_do_not_hold_finished_loads_behind_a_slow_one() {
+        let store = Arc::new(GatedStore {
+            inner: object_store::memory::InMemory::new(),
+            last_requested: tokio::sync::Notify::new(),
+        });
+        for (name, value) in [("slow", 1u8), ("fast", 2), ("last", 3)] {
+            store
+                .put(&ObjectPath::from(name), vec![value].into())
+                .await
+                .unwrap();
+        }
+        let registry = DefaultObjectStoreRegistry::new();
+        registry.register_store(&Url::parse("memory://gated").unwrap(), store);
+        // Two loads at a time. `slow` finishes only once `last` has been
+        // requested, which needs the slot `fast` gives back on finishing.
+        let io = ChunkIo::new(Arc::new(registry), RasterIoBudget::new(2));
+        let codecs = r#"[{"name":"bytes","configuration":{"endian":"little"}}]"#;
+        let view = ViewEntries::identity_for_shape(&[1]);
+        let request = |uri| ChunkLoadRequest {
+            chunk: BandChunk::whole_object(uri),
+            codecs,
+            dim_names: &["x"],
+            source_shape: &[1],
+            view: &view,
+            data_type: BandDataType::UInt8,
+            fill_value: None,
+        };
+        let (slow, fast, last) = (
+            request("memory://gated/slow"),
+            request("memory://gated/fast"),
+            request("memory://gated/last"),
+        );
+
+        let results = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            StandardCodecs.load(&[&slow, &fast, &last], &io),
+        )
+        .await
+        .expect("a finished load gave its slot back")
+        .unwrap();
+        let bytes: Vec<&[u8]> = results.iter().map(|r| r.bytes.as_slice()).collect();
+        assert_eq!(bytes, [[1u8].as_slice(), &[2], &[3]]);
     }
 
     #[derive(Debug)]
