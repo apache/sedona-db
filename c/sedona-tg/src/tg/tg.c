@@ -2875,65 +2875,314 @@ struct contsegiterctx {
     bool intersects;
 };
 
-static bool contsegiter1(struct tg_segment seg2, int index, void *udata) {
-    (void)index;
-    struct contsegiterctx *ctx = udata;
-    if (tg_segment_intersects_segment(ctx->seg, seg2)) {
-        if (tg_raycast(seg2, ctx->seg.a) != TG_ON &&
-            tg_raycast(seg2, ctx->seg.b) != TG_ON)
-        {
-            ctx->intersects = true;
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool contsegiter4(struct tg_segment seg2, int index, void *udata) {
-    (void)index;
-    struct contsegiterctx *ctx = udata;
-    if (tg_segment_intersects_segment(ctx->seg, seg2)) {
-        if (tg_raycast(seg2, ctx->seg.a) != TG_ON) {
-            ctx->intersects = true;
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool contsegiter2(struct tg_segment seg2, int index, void *udata) {
-    (void)index;
-    struct contsegiterctx *ctx = udata;
-    if (tg_segment_intersects_segment(ctx->seg, seg2)) {
-        if (tg_raycast(seg2, ctx->seg.b) != TG_ON) {
-            ctx->intersects = true;
-            return false;
-        }
-    }
-    return true;
-}
-static bool contsegiter5(struct tg_segment seg2, int index, void *udata) {
-    (void)index;
-    struct contsegiterctx *ctx = udata;
-    if (tg_segment_intersects_segment(ctx->seg, seg2)) {
-        if (tg_raycast(ctx->seg, seg2.a) != TG_ON &&
-            tg_raycast(ctx->seg, seg2.b) != TG_ON)
-        {
-            ctx->intersects = true;
-            return false;
-        }
-    }
-    return true;
-}
-
 static bool contsegiter3(struct tg_segment seg2, int index, void *udata) {
     (void)index;
     struct contsegiterctx *ctx = udata;
     if (tg_segment_intersects_segment(ctx->seg, seg2)) {
-            ctx->intersects = true;
-            return false;
+        ctx->intersects = true;
+        return false;
     }
     return true;
+}
+
+static double seg_point_key(struct tg_point p, bool use_x, double sign) {
+    return (use_x ? p.x : p.y) * sign;
+}
+
+struct seg_event {
+    double key;
+    int delta;
+    int flip;
+};
+
+struct seg_partition {
+    struct tg_segment seg;
+    bool use_x;
+    double sign;
+    double key_a;
+    double key_b;
+    bool touched;
+    bool proper_crossing;
+    bool oom;
+    struct seg_event stack_buf[32];
+    struct seg_event *events;
+    int nevents;
+    int cap;
+};
+
+static bool seg_partition_init(struct seg_partition *part,
+    struct tg_segment seg)
+{
+    double dx = seg.b.x - seg.a.x;
+    double dy = seg.b.y - seg.a.y;
+    bool use_x = fabs(dx) >= fabs(dy);
+    double sign = (use_x ? dx : dy) > 0 ? 1.0 : -1.0;
+    double key_a = seg_point_key(seg.a, use_x, sign);
+    double key_b = seg_point_key(seg.b, use_x, sign);
+    if (!(key_a < key_b)) {
+        return false;
+    }
+    part->seg = seg;
+    part->use_x = use_x;
+    part->sign = sign;
+    part->key_a = key_a;
+    part->key_b = key_b;
+    part->touched = false;
+    part->proper_crossing = false;
+    part->oom = false;
+    part->events = part->stack_buf;
+    part->cap = (int)(sizeof(part->stack_buf) / sizeof(part->stack_buf[0]));
+    part->events[0] = (struct seg_event){
+        .key = key_a, .delta = 0, .flip = 0,
+    };
+    part->events[1] = (struct seg_event){
+        .key = key_b, .delta = 0, .flip = 0,
+    };
+    part->nevents = 2;
+    return true;
+}
+
+static void seg_partition_free(struct seg_partition *part) {
+    if (part->events != part->stack_buf) {
+        tg_free(part->events);
+    }
+}
+
+static bool seg_partition_push(struct seg_partition *part, double key,
+    int delta, int flip)
+{
+    if (part->nevents == part->cap) {
+        int new_cap = part->cap * 2;
+        struct seg_event *next;
+        if (part->events == part->stack_buf) {
+            next = tg_malloc((size_t)new_cap * sizeof(struct seg_event));
+            if (!next) {
+                part->oom = true;
+                return false;
+            }
+            memcpy(next, part->stack_buf,
+                (size_t)part->nevents * sizeof(struct seg_event));
+        } else {
+            next = tg_realloc(part->events,
+                (size_t)new_cap * sizeof(struct seg_event));
+            if (!next) {
+                part->oom = true;
+                return false;
+            }
+        }
+        part->events = next;
+        part->cap = new_cap;
+    }
+    part->events[part->nevents++] = (struct seg_event){
+        .key = key,
+        .delta = delta,
+        .flip = flip,
+    };
+    return true;
+}
+
+static bool seg_partition_add_collinear(struct seg_partition *part,
+    struct tg_point c, struct tg_point d)
+{
+    double kc = seg_point_key(c, part->use_x, part->sign);
+    double kd = seg_point_key(d, part->use_x, part->sign);
+    double lo_k = kc;
+    double hi_k = kd;
+    if (kd < kc) {
+        lo_k = kd;
+        hi_k = kc;
+    }
+    if (!(hi_k >= part->key_a && lo_k <= part->key_b)) {
+        return true;
+    }
+    part->touched = true;
+    if (lo_k < part->key_a) {
+        lo_k = part->key_a;
+    }
+    if (hi_k > part->key_b) {
+        hi_k = part->key_b;
+    }
+    if (lo_k < hi_k) {
+        return seg_partition_push(part, lo_k, 1, 0) &&
+            seg_partition_push(part, hi_k, -1, 0);
+    }
+    return true;
+}
+
+static bool seg_partition_iter(struct tg_segment edge, int index,
+    void *udata)
+{
+    (void)index;
+    struct seg_partition *part = udata;
+    struct tg_point a = part->seg.a;
+    struct tg_point b = part->seg.b;
+    struct tg_point c = edge.a;
+    struct tg_point d = edge.b;
+    if (pteq(c, d)) {
+        return true;
+    }
+    int oc = orient(a, b, c);
+    int od = orient(a, b, d);
+    if (oc == 0 && od == 0) {
+        return seg_partition_add_collinear(part, c, d);
+    }
+    if ((oc > 0 && od > 0) || (oc < 0 && od < 0)) {
+        return true;
+    }
+    int oa = orient(c, d, a);
+    int ob = orient(c, d, b);
+    if ((oa > 0 && ob > 0) || (oa < 0 && ob < 0)) {
+        return true;
+    }
+    part->touched = true;
+    if (oc != 0 && od != 0 && oa != 0 && ob != 0) {
+        part->proper_crossing = true;
+        return false;
+    }
+    // Track even-odd parity along seg shifted infinitesimally to its left
+    // (orient > 0): an edge meeting seg at an interior vertex crosses that
+    // shifted line iff its other endpoint lies strictly on the left.
+    if (oc == 0 && od > 0) {
+        double kc = seg_point_key(c, part->use_x, part->sign);
+        if (kc > part->key_a && kc < part->key_b) {
+            return seg_partition_push(part, kc, 0, 1);
+        }
+    } else if (od == 0 && oc > 0) {
+        double kd = seg_point_key(d, part->use_x, part->sign);
+        if (kd > part->key_a && kd < part->key_b) {
+            return seg_partition_push(part, kd, 0, 1);
+        }
+    }
+    return true;
+}
+
+static int seg_event_cmp(const void *a, const void *b) {
+    double ka = ((const struct seg_event *)a)->key;
+    double kb = ((const struct seg_event *)b)->key;
+    return (ka > kb) - (ka < kb);
+}
+
+struct seg_start_ctx {
+    struct tg_segment seg;
+    int sy;
+    bool in;
+};
+
+static bool seg_start_eval_edge(struct tg_segment edge, int index,
+    void *udata)
+{
+    (void)index;
+    struct seg_start_ctx *ctx = udata;
+    struct tg_point e0 = edge.a;
+    struct tg_point e1 = edge.b;
+    if (e0.y == e1.y) {
+        return true;
+    }
+    if (e1.y < e0.y) {
+        struct tg_point tmp = e0;
+        e0 = e1;
+        e1 = tmp;
+    }
+    struct tg_point a = ctx->seg.a;
+    if (ctx->sy > 0) {
+        if (a.y < e0.y || a.y >= e1.y) {
+            return true;
+        }
+    } else {
+        if (a.y <= e0.y || a.y > e1.y) {
+            return true;
+        }
+    }
+    double xmin = fmin0(e0.x, e1.x);
+    if (a.x < xmin) {
+        ctx->in = !ctx->in;
+        return true;
+    }
+    double xmax = fmax0(e0.x, e1.x);
+    if (a.x > xmax) {
+        return true;
+    }
+    int o = orient(e0, e1, a);
+    if (o == 0) {
+        o = orient(e0, e1, ctx->seg.b);
+        if (o == 0) {
+            o = ctx->seg.b.y > a.y ? 1 : -1;
+        }
+    }
+    if (o > 0) {
+        ctx->in = !ctx->in;
+    }
+    return true;
+}
+
+// Exact point-in-ring test for a + d1*(b-a) + d2*left_normal(b-a) as
+// 0 < d2 << d1 -> 0, matching the left-shifted sweep parity.
+static bool ring_contains_seg_start(const struct tg_ring *ring,
+    struct tg_segment seg)
+{
+    struct tg_point a = seg.a;
+    if (!(a.x >= ring->rect.min.x && a.x <= ring->rect.max.x &&
+          a.y >= ring->rect.min.y && a.y <= ring->rect.max.y))
+    {
+        return false;
+    }
+    int sy = seg.b.y != a.y ? (seg.b.y > a.y ? 1 : -1)
+                            : (seg.b.x > a.x ? 1 : -1);
+    if ((sy > 0 && a.y == ring->rect.max.y) ||
+        (sy < 0 && a.y == ring->rect.min.y))
+    {
+        return false;
+    }
+    struct seg_start_ctx ctx = {
+        .seg = seg,
+        .sy = sy,
+        .in = false,
+    };
+    struct tg_rect ray = {
+        .min = { a.x, a.y },
+        .max = { ring->rect.max.x, a.y },
+    };
+    tg_ring_search(ring, ray, seg_start_eval_edge, &ctx);
+    return ctx.in;
+}
+
+static bool seg_partition_any_uncovered(struct seg_partition *part,
+    bool in_start, bool want_in)
+{
+    int n = part->nevents;
+    if (n > 2) {
+        if (n <= 16) {
+            for (int i = 1; i < n; i++) {
+                struct seg_event ev = part->events[i];
+                int j = i - 1;
+                while (j >= 0 && part->events[j].key > ev.key) {
+                    part->events[j + 1] = part->events[j];
+                    j--;
+                }
+                part->events[j + 1] = ev;
+            }
+        } else {
+            qsort(part->events, (size_t)n, sizeof(struct seg_event),
+                seg_event_cmp);
+        }
+    }
+    int depth = 0;
+    bool in = in_start;
+    int i = 0;
+    while (i < n) {
+        double cur_key = part->events[i].key;
+        while (i < n && part->events[i].key == cur_key) {
+            depth += part->events[i].delta;
+            if (part->events[i].flip) {
+                in = !in;
+            }
+            i++;
+        }
+        if (i < n && depth == 0 && in == want_in) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool tg_ring_contains_segment(const struct tg_ring *ring,
@@ -2966,93 +3215,25 @@ bool tg_ring_contains_segment(const struct tg_ring *ring,
     // The ring is concave so it's possible that the segment crosses over the
     // edge of the ring.
     if (allow_on_edge) {
-        // do some logic around seg points that are on the edge of the ring.
-        if (res_a.idx != -1) {
-           // seg A is on a ring segment
-            if (res_b.idx != -1) {
-                // seg B is on a ring segment
-                if (res_b.idx == res_a.idx) {
-                    // seg A and B share the same ring segment, so it must be
-                    // on the inside.
-                    return true;
-                }
-
-                // seg A and seg B are on different segments.
-                // determine if the space that the seg passes over is inside or
-                // outside of the ring. To do so we create a ring from the two
-                // ring segments and check if that ring winding order matches
-                // the winding order of the ring.
-                // -- create a ring
-
-                struct tg_segment r_seg_a = ring_segment_at(ring, res_a.idx);
-                struct tg_segment r_seg_b = ring_segment_at(ring, res_b.idx);
-                if (pteq(r_seg_a.a, seg.a) || pteq(r_seg_a.b, seg.a) ||
-                    pteq(r_seg_b.a, seg.a) || pteq(r_seg_b.b, seg.a) ||
-                    pteq(r_seg_a.a, seg.b) || pteq(r_seg_a.b, seg.b) ||
-                    pteq(r_seg_b.a, seg.b) || pteq(r_seg_b.b, seg.b))
-                {
-                    return true;
-                }
-
-                // fix the order of the
-                if (res_b.idx < res_a.idx) {
-                    struct tg_segment tmp = r_seg_a;
-                    r_seg_a = r_seg_b;
-                    r_seg_b = tmp;
-                }
-
-                struct tg_point pts[] = {
-                    r_seg_a.a, r_seg_a.b, r_seg_b.a, r_seg_b.b, r_seg_a.a
-                };
-                // -- calc winding order
-                double cwc = 0.0;
-                for (int i = 0; i < 4; i++) {
-                    struct tg_point a = pts[i];
-                    struct tg_point b = pts[i+1];
-                    cwc += (b.x - a.x) * (b.y + a.y);
-                }
-                bool clockwise = cwc > 0;
-                if (clockwise != ring->clockwise) {
-                    // -- on the outside
-                    return false;
-                }
-                // the passover space is on the inside of the ring.
-                // check if seg intersects any ring segments where A and B are
-                // not on.
-                struct contsegiterctx ctx = {
-                    .intersects = false,
-                    .seg = seg,
-                };
-                tg_ring_search(ring, tg_segment_rect(seg), contsegiter1, &ctx);
-                return !ctx.intersects;
-            }
-            // case (4)
-            // seg A is on a ring segment, but seg B is not.
-            // check if seg intersects any ring segments where A is not on.
-            struct contsegiterctx ctx = {
-                .intersects = false,
-                .seg = seg,
-            };
-            tg_ring_search(ring, tg_segment_rect(seg), contsegiter4, &ctx);
-            return !ctx.intersects;
-        } else if (res_b.idx != -1) {
-            // case (2)
-            // seg B is on a ring segment, but seg A is not.
-            // check if seg intersects any ring segments where B is not on.
-            struct contsegiterctx ctx = {
-                .intersects = false,
-                .seg = seg,
-            };
-            tg_ring_search(ring, tg_segment_rect(seg), contsegiter2, &ctx);
-            return !ctx.intersects;
+        if (res_a.idx != -1 && res_b.idx == res_a.idx) {
+            return true;
         }
-        // case (5) (15)
-        struct contsegiterctx ctx = {
-            .intersects = false,
-            .seg = seg,
-        };
-        tg_ring_search(ring, tg_segment_rect(seg), contsegiter5, &ctx);
-        return !ctx.intersects;
+        struct seg_partition part;
+        if (!seg_partition_init(&part, seg)) {
+            return false;
+        }
+        tg_ring_search(ring, tg_segment_rect(seg), seg_partition_iter, &part);
+        bool contained;
+        if (part.oom || part.proper_crossing) {
+            contained = false;
+        } else if (!part.touched && res_a.idx == -1 && res_b.idx == -1) {
+            contained = true;
+        } else {
+            bool in_start = ring_contains_seg_start(ring, seg);
+            contained = !seg_partition_any_uncovered(&part, in_start, false);
+        }
+        seg_partition_free(&part);
+        return contained;
     }
     // allow_on_edge is false. (not allow on edge)
     struct contsegiterctx ctx = {
@@ -3063,96 +3244,6 @@ bool tg_ring_contains_segment(const struct tg_ring *ring,
     return !ctx.intersects;
 }
 
-struct intersegiterctx {
-    const struct tg_ring *ring;
-    struct tg_segment seg;
-    int count;
-    bool allow_on_edge;
-    bool seg_a_on;
-    bool seg_b_on;
-    bool has_intersection;
-    double intersection_t;
-    // bool yes;
-};
-
-static bool ring_vertex_is_convex_tangent(const struct tg_ring *ring,
-    int index, struct tg_segment seg)
-{
-    // A line through a convex vertex is tangent when both incident ring
-    // edges stay on the same side of the line. A reflex vertex or incident
-    // edges on opposite sides expose polygon interior to the line.
-    int nsegs = ring->nsegs;
-    struct tg_point prev = ring->points[(index+nsegs-1)%nsegs];
-    struct tg_point vertex = ring->points[index];
-    struct tg_point next = ring->points[(index+1)%nsegs];
-    int turn = orient(prev, vertex, next);
-    bool convex = ring->clockwise ? turn < 0 : turn > 0;
-    if (!convex) {
-        return false;
-    }
-    int prev_side = orient(seg.a, seg.b, prev);
-    int next_side = orient(seg.a, seg.b, next);
-    return (prev_side <= 0 && next_side <= 0) ||
-           (prev_side >= 0 && next_side >= 0);
-}
-
-static bool intersegiter(struct tg_segment seg, int index, void *udata) {
-    struct intersegiterctx *ctx = udata;
-
-    if (!tg_segment_intersects_segment(ctx->seg, seg)) {
-        return true;
-    }
-    if (ctx->allow_on_edge) {
-        ctx->count++;
-        return ctx->count < 2;
-    }
-
-    struct tg_point a = ctx->seg.a;
-    struct tg_point b = ctx->seg.b;
-    struct tg_point c = seg.a;
-    struct tg_point d = seg.b;
-
-    bool ccol = orient(a, b, c) == 0;
-    bool dcol = orient(a, b, d) == 0;
-
-    if (ccol && dcol) {
-        // lines are parallel.
-        ctx->count = 0;
-        ctx->has_intersection = false;
-    } else if (!ccol || !dcol) {
-        if (!ctx->seg_a_on) {
-            if (pteq(a, c) || pteq(a, d)) {
-                ctx->seg_a_on = true;
-                return true;
-            }
-        }
-        if (!ctx->seg_b_on) {
-            if (pteq(b, c) || pteq(b, d)) {
-                ctx->seg_b_on = true;
-                return true;
-            }
-        }
-        if (ccol || dcol) {
-            int vertex = ccol ? index : (index+1)%ctx->ring->nsegs;
-            if (ring_vertex_is_convex_tangent(ctx->ring, vertex, ctx->seg)) {
-                return true;
-            }
-        }
-        double rx = b.x-a.x;
-        double ry = b.y-a.y;
-        double sx = d.x-c.x;
-        double sy = d.y-c.y;
-        double t = ((c.x-a.x)*sy-(c.y-a.y)*sx) / (rx*sy-ry*sx);
-        if (ctx->has_intersection && t == ctx->intersection_t) {
-            return true;
-        }
-        ctx->has_intersection = true;
-        ctx->intersection_t = t;
-        ctx->count++;
-    }
-    return ctx->count < 2;
-}
-
 bool tg_ring_intersects_segment(const struct tg_ring *ring,
     struct tg_segment seg, bool allow_on_edge)
 {
@@ -3160,22 +3251,50 @@ bool tg_ring_intersects_segment(const struct tg_ring *ring,
         return false;
     }
     // Quick check that either point is inside of the ring
-    if (tg_ring_contains_point(ring, seg.a, allow_on_edge).hit ||
-        tg_ring_contains_point(ring, seg.b, allow_on_edge).hit)
-    {
+    struct ring_result res_a = tg_ring_contains_point(ring, seg.a,
+        allow_on_edge);
+    if (res_a.hit) {
+        return true;
+    }
+    if (pteq(seg.a, seg.b)) {
+        return false;
+    }
+    struct ring_result res_b = tg_ring_contains_point(ring, seg.b,
+        allow_on_edge);
+    if (res_b.hit) {
         return true;
     }
 
-    // Neither point A or B is inside of the ring. It's possible that both
-    // are on the outside and are passing over segments. If the segment passes
-    // over at least two ring segments then it's intersecting.
-    struct intersegiterctx ctx = {
-        .ring = ring,
-        .seg = seg,
-        .allow_on_edge = allow_on_edge,
-    };
-    tg_ring_search(ring, tg_segment_rect(seg), intersegiter, &ctx);
-    return ctx.count >= 2;
+    if (allow_on_edge) {
+        struct contsegiterctx ctx = {
+            .intersects = false,
+            .seg = seg,
+        };
+        tg_ring_search(ring, tg_segment_rect(seg), contsegiter3, &ctx);
+        return ctx.intersects;
+    }
+
+    if (res_a.idx != -1 && res_b.idx == res_a.idx) {
+        return false;
+    }
+    struct seg_partition part;
+    if (!seg_partition_init(&part, seg)) {
+        return false;
+    }
+    tg_ring_search(ring, tg_segment_rect(seg), seg_partition_iter, &part);
+    bool intersects;
+    if (part.oom) {
+        intersects = false;
+    } else if (part.proper_crossing) {
+        intersects = true;
+    } else if (!part.touched && res_a.idx == -1 && res_b.idx == -1) {
+        intersects = false;
+    } else {
+        bool in_start = ring_contains_seg_start(ring, seg);
+        intersects = seg_partition_any_uncovered(&part, in_start, true);
+    }
+    seg_partition_free(&part);
+    return intersects;
 }
 
 // tg_ring_empty returns true when the ring is NULL, or does not form a closed
@@ -3256,7 +3375,7 @@ bool tg_ring_intersects_ring(const struct tg_ring *ring,
             return true;
         }
     }
-    return false;
+    return tg_ring_contains_ring(other, ring, true);
 }
 
 bool tg_ring_contains_line(const struct tg_ring *a, const struct tg_line *b,
@@ -3274,32 +3393,21 @@ bool tg_ring_contains_line(const struct tg_ring *a, const struct tg_line *b,
         return false;
     }
 
-    // if (a->convex && !respect_boundaries) {
-    //     // outer ring is convex so test that all inner points are inside of
-    //     // the outer ring
-    //     int npoints = tg_line_num_points(b);
-    //     const struct tg_point *points = tg_line_points(b);
-    //     for (int i = 0; i < npoints; i++) {
-    //         if (!tg_ring_contains_point(a, points[i], allow_on_edge).hit) {
-    //             // point is on the outside the outer ring
-    //             return false;
-    //         }
-    //     }
-    // } else
-
     if (!allow_on_edge && respect_boundaries) {
-        // outer ring is concave so let's make sure that all inner segments are
-        // fully contained inside of the outer ring.
         int nsegs = tg_line_num_segments(b);
+        bool intersects_interior = false;
         for (int i = 0; i < nsegs; i++) {
             struct tg_segment seg = line_segment_at(b, i);
             if (!tg_ring_contains_segment(a, seg, true)) {
                 return false;
             }
-            if (!tg_ring_intersects_segment(a, seg, false)) {
-                return false;
+            if (!intersects_interior &&
+                tg_ring_intersects_segment(a, seg, false))
+            {
+                intersects_interior = true;
             }
         }
+        return intersects_interior;
     } else {
         // outer ring is concave so let's make sure that all inner segments are
         // fully contained inside of the outer ring.
@@ -4139,25 +4247,68 @@ bool tg_poly_covers_line(const struct tg_poly *a, const struct tg_line *b) {
     return true;
 }
 
+static bool poly_segment_intersects_interior(const struct tg_poly *poly,
+    struct tg_segment seg)
+{
+    if (tg_poly_contains_point(poly, seg.a)) {
+        return true;
+    }
+    if (pteq(seg.a, seg.b)) {
+        return false;
+    }
+    if (tg_poly_contains_point(poly, seg.b)) {
+        return true;
+    }
+    struct seg_partition part;
+    if (!seg_partition_init(&part, seg)) {
+        return false;
+    }
+    struct tg_rect seg_rect = tg_segment_rect(seg);
+    const struct tg_ring *ext = tg_poly_exterior(poly);
+    tg_ring_search(ext, seg_rect, seg_partition_iter, &part);
+    int nholes = tg_poly_num_holes(poly);
+    for (int i = 0; i < nholes && !part.oom && !part.proper_crossing; i++) {
+        const struct tg_ring *hole = tg_poly_hole_at(poly, i);
+        if (tg_rect_intersects_rect(tg_ring_rect(hole), seg_rect)) {
+            tg_ring_search(hole, seg_rect, seg_partition_iter, &part);
+        }
+    }
+    bool inside;
+    if (part.oom) {
+        inside = false;
+    } else if (part.proper_crossing) {
+        inside = true;
+    } else {
+        bool in_start = ring_contains_seg_start(ext, seg);
+        for (int i = 0; i < nholes; i++) {
+            if (ring_contains_seg_start(tg_poly_hole_at(poly, i), seg)) {
+                in_start = !in_start;
+            }
+        }
+        inside = seg_partition_any_uncovered(&part, in_start, true);
+    }
+    seg_partition_free(&part);
+    return inside;
+}
+
 bool tg_poly_contains_line(const struct tg_poly *a, const struct tg_line *b) {
     if (tg_poly_empty(a) || tg_line_empty(b)) {
         return false;
     }
-    if (!tg_ring_contains_line(tg_poly_exterior(a), b, false, true)) {
+    const struct tg_ring *ext = tg_poly_exterior(a);
+    if (tg_poly_num_holes(a) == 0) {
+        return tg_ring_contains_line(ext, b, false, true);
+    }
+    if (!tg_poly_covers_line(a, b)) {
         return false;
     }
-    int nholes = tg_poly_num_holes(a);
-    for (int i = 0; i < nholes; i++) {
-        const struct tg_ring *hole = tg_poly_hole_at(a, i);
-        // A line wholly on a hole boundary is covered, but has no interior
-        // inside the polygon and therefore is not contained.
-        if (tg_ring_intersects_line(hole, b, false) ||
-            tg_ring_contains_line(hole, b, true, false))
-        {
-            return false;
+    int nsegs = tg_line_num_segments(b);
+    for (int i = 0; i < nsegs; i++) {
+        if (poly_segment_intersects_interior(a, line_segment_at(b, i))) {
+            return true;
         }
     }
-    return true;
+    return false;
 }
 
 /// Tests whether a polygon intersects a line.

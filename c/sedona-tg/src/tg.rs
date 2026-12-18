@@ -878,6 +878,361 @@ mod test {
     }
 
     #[test]
+    fn line_along_polygon_boundary() {
+        let check = |poly: &str, line: &str, contains: bool, covers: bool| {
+            test_predicate::<Contains>(poly, line, contains);
+            test_predicate::<Within>(line, poly, contains);
+            test_predicate::<Covers>(poly, line, covers);
+            test_predicate::<CoveredBy>(line, poly, covers);
+        };
+
+        let square = "POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))";
+        for (line, contains, covers) in [
+            ("LINESTRING (0 0, 1 0, 1 1)", true, true),
+            ("LINESTRING (0 1, 0 0, 2 0, 1.5 0.5)", true, true),
+            ("LINESTRING (0 0, 1 0, 1 2)", true, true),
+            ("LINESTRING (0 0, 2 0, 1 1, 0 0)", true, true),
+            ("LINESTRING (0 0, 0 0, 1 1)", true, true),
+            ("LINESTRING (1 1, 1 1)", true, true),
+            ("LINESTRING (0 0, 2 0)", false, true),
+            ("LINESTRING (0 0, 2 0, 2 2, 0 2, 0 0)", false, true),
+            ("LINESTRING (0 0, 0 0)", false, true),
+            ("LINESTRING (0 0, 1 0, 1 1, 1 3)", false, false),
+        ] {
+            check(square, line, contains, covers);
+        }
+
+        let split_edge_square = "POLYGON ((1 0, 2 0, 2 2, 0 2, 0 0, 1 0))";
+        check(split_edge_square, "LINESTRING (0 0, 2 0)", false, true);
+        check(split_edge_square, "LINESTRING (0 0, 2 0, 1 1)", true, true);
+
+        for l_shape in [
+            "POLYGON ((0 0, 2 0, 2 2, 1 2, 1 1, 0 1, 0 0))",
+            "POLYGON ((1 2, 2 2, 2 0, 0 0, 0 1, 1 1, 1 2))",
+            "POLYGON ((1 1, 0 1, 0 0, 2 0, 2 2, 1 2, 1 1))",
+        ] {
+            for (line, contains, covers) in [
+                ("LINESTRING (0 1, 1 1, 1.5 1.5)", true, true),
+                ("LINESTRING (1 0, 1 2)", true, true),
+                ("LINESTRING (1 2, 1 0)", true, true),
+                ("LINESTRING (0 0, 1 0, 1 2)", true, true),
+                ("LINESTRING (0.5 0.5, 1 0, 1 2)", true, true),
+                ("LINESTRING (0 1, 2 1)", true, true),
+                ("LINESTRING (0 1, 1 1, 1 2)", false, true),
+                ("LINESTRING (0 1, 1 2)", false, false),
+                ("LINESTRING (0 0, 0 1, 1 2)", false, false),
+            ] {
+                check(l_shape, line, contains, covers);
+            }
+            test_predicate::<Touches>(l_shape, "LINESTRING (1 0, 1 2)", false);
+            test_predicate::<Touches>(l_shape, "LINESTRING (1 2, 1 0)", false);
+        }
+
+        for c_shape in [
+            "POLYGON ((0 0, 3 0, 3 1, 1 1, 1 2, 3 2, 3 3, 0 3, 0 0))",
+            "POLYGON ((0 0, 4 0, 3 1, 1 1, 1 2, 3 2, 4 3, 0 3, 0 0))",
+        ] {
+            check(c_shape, "LINESTRING (3 1, 3 2)", false, false);
+        }
+
+        for (poly, line, contains, covers) in [
+            (
+                "POLYGON ((0 0, 4 0, 4 4, 2 2, 0 4, 0 0))",
+                "LINESTRING (0 2, 4 2)",
+                true,
+                true,
+            ),
+            (
+                "POLYGON ((0 0, 4 0, 4 4, 3 4, 3.5 2, 2 2, 1 4, 0 4, 0 0))",
+                "LINESTRING (1 0, 3 4)",
+                false,
+                false,
+            ),
+            (
+                "POLYGON ((0 0, 5 0, 5 4, 2 4, 2 2, 1 2, 1 4, 0 4, 0 0))",
+                "LINESTRING (0.5 3, 4.5 3)",
+                false,
+                false,
+            ),
+        ] {
+            check(poly, line, contains, covers);
+        }
+
+        let with_hole = "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), (1 1, 3 1, 3 3, 1 3, 1 1))";
+        check(with_hole, "LINESTRING (0 0, 2 0, 2 0.5)", true, true);
+        check(with_hole, "LINESTRING (1 1, 3 1, 3.5 1)", true, true);
+        check(with_hole, "LINESTRING (1 1, 4 1)", true, true);
+        check(with_hole, "LINESTRING (3 3, 0 3)", true, true);
+        check(with_hole, "LINESTRING (0 1, 3 1)", true, true);
+        check(with_hole, "LINESTRING (1 1, 3 1, 3 3)", false, true);
+
+        check(
+            "POLYGON ((0 0, 5 0, 5 5, 0 5, 0 0), (1 1, 2 1, 2 2, 1 2, 1 1))",
+            "LINESTRING (0.5 1.5, 4.5 1.5)",
+            false,
+            false,
+        );
+        check(
+            "POLYGON ((0 0, 4 0, 4 4, 2 4, 2 2, 0 2, 0 0), \
+             (2.5 0.5, 3.5 0.5, 3.5 1.5, 2.5 1.5, 2.5 0.5))",
+            "LINESTRING (0 2, 4 2)",
+            true,
+            true,
+        );
+
+        let with_concave_hole =
+            "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), (1 1, 3 1, 3 3, 2 3, 2 2, 1 2, 1 1))";
+        for (line, contains, covers) in [
+            ("LINESTRING (2 1, 2 2)", false, false),
+            ("LINESTRING (2 1, 2 3)", false, false),
+            ("LINESTRING (2 2, 3 2)", false, false),
+            ("LINESTRING (0 0, 2 0, 2 1, 2 2)", false, false),
+            ("LINESTRING (1 2, 2 3)", true, true),
+        ] {
+            check(with_concave_hole, line, contains, covers);
+        }
+
+        let touching_concave_holes = "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), \
+            (1 1, 3 1, 3 3, 2 3, 2 2, 1 2, 1 1), \
+            (0.5 2, 1 2, 1 2.5, 0.5 2.5, 0.5 2))";
+        check(
+            touching_concave_holes,
+            "LINESTRING (0.5 2, 1 2, 2 3)",
+            true,
+            true,
+        );
+        let concave_hole_touches_ext = "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), \
+            (0 2, 1 1, 3 1, 3 3, 2 3, 2 2, 0 2))";
+        check(
+            concave_hole_touches_ext,
+            "LINESTRING (0 0, 0 2, 2 3)",
+            true,
+            true,
+        );
+
+        for (poly, line, contains, covers, touches) in [
+            (
+                "POLYGON ((0 0, 1 5, 0 7, 0 0))",
+                "LINESTRING (0 0, 0.2 1, 1 5)",
+                false,
+                false,
+                true,
+            ),
+            (
+                "POLYGON ((0 0, 1 5, 0 7, 0 0))",
+                "LINESTRING (0 0, 0.2 1, 0.6 3, 1 5)",
+                false,
+                false,
+                false,
+            ),
+            (
+                "POLYGON ((1 5, 0 7, 0 0, 1 5))",
+                "LINESTRING (0 0, 0.2 1, 0.6 3, 1 5)",
+                false,
+                false,
+                false,
+            ),
+            (
+                "POLYGON ((0 0, 1 5, 0 7, 0 0))",
+                "LINESTRING (0.2 1, 0.6 3)",
+                false,
+                false,
+                false,
+            ),
+            (
+                "POLYGON ((0 0, 1 5, 5 5, 5 0, 0 0))",
+                "LINESTRING (0.2 1, 0.4 2)",
+                true,
+                true,
+                false,
+            ),
+            (
+                "POLYGON ((0 0, 1 5, 5 5, 5 0, 0 0), (2 2, 3 2, 3 3, 2 3, 2 2))",
+                "LINESTRING (0.2 1, 0.4 2)",
+                true,
+                true,
+                false,
+            ),
+            (
+                "POLYGON ((0 0, 3 1, 3 4, 0 4, 0 0))",
+                "LINESTRING (0 0, 1 0.3333333333333333, 3 1)",
+                false,
+                false,
+                true,
+            ),
+            (
+                "POLYGON ((0 0, 3 1, 3 4, 2 4, 2 3, 1 3, 1 4, 0 4, 0 0))",
+                "LINESTRING (0 0, 1 0.3333333333333333, 3 1)",
+                false,
+                false,
+                true,
+            ),
+            (
+                "POLYGON ((0 0, 1 5, 0 7, 0 0))",
+                "LINESTRING (0 0, 0.25 1.25, 0.5 2.5, 1 5)",
+                false,
+                true,
+                true,
+            ),
+            (
+                "POLYGON ((0 0, 1 5, 0 7, 0 0))",
+                "LINESTRING (0.25 1.25, 0.75 3.75)",
+                false,
+                true,
+                true,
+            ),
+            (
+                "POLYGON ((0 0, 1 5, 0 7, 0 0))",
+                "LINESTRING (0 0, 0.25 1.25, 0.25 3)",
+                true,
+                true,
+                false,
+            ),
+            (
+                "POLYGON ((0 0, 888238788 695405216, 0 695405216, 0 0))",
+                "LINESTRING (0 0, 623512599 488150168, 888238788 695405216)",
+                false,
+                true,
+                true,
+            ),
+            (
+                "POLYGON ((0 0, 888238788 695405216, 0 695405216, 0 0))",
+                "LINESTRING (0 0, 623512599 488150168, 400000000 500000000)",
+                true,
+                true,
+                false,
+            ),
+        ] {
+            check(poly, line, contains, covers);
+            test_predicate::<Touches>(poly, line, touches);
+        }
+
+        let hole_touches_ext = "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), (0 2, 2 1, 2 3, 0 2))";
+        check(hole_touches_ext, "LINESTRING (0 0, 0 2, 2 1)", false, true);
+        check(
+            hole_touches_ext,
+            "LINESTRING (0 0, 0 2, 2 1, 2 0.5)",
+            true,
+            true,
+        );
+
+        let two_touching_holes = "POLYGON ((0 0, 6 0, 6 6, 0 6, 0 0), \
+            (1 1, 3 1, 3 3, 1 3, 1 1), (3 3, 5 3, 5 5, 3 5, 3 3))";
+        check(
+            two_touching_holes,
+            "LINESTRING (1 3, 3 3, 5 3)",
+            false,
+            true,
+        );
+        check(two_touching_holes, "LINESTRING (1 3, 5 3)", false, true);
+        check(two_touching_holes, "LINESTRING (1 3, 5.5 3)", true, true);
+
+        let notch_midpoint = "POLYGON ((0 0, 2 0, 2 4, 1 4, 0.7 2, 0 4, 0 0))";
+        for line in ["LINESTRING (0.4 0, 1 4)", "LINESTRING (1 4, 0.4 0)"] {
+            check(notch_midpoint, line, true, true);
+            test_predicate::<Touches>(notch_midpoint, line, false);
+        }
+        let ulp_slit = "POLYGON ((0 0, 3 0, 3 2, 1.0000000000000002 2, \
+            1.0000000000000002 1, 1 1, 1 2, 0 2, 0 0))";
+        check(ulp_slit, "LINESTRING (0 2, 3 2)", false, false);
+        test_predicate::<Touches>(ulp_slit, "LINESTRING (0 2, 3 2)", true);
+
+        let concave_hole_outer = "POLYGON ((-1 -1, 5 -1, 5 5, -1 5, -1 -1), \
+            (0 0, 4 0, 4 4, 2 2, 0 4, 0 0))";
+        for (inner, expected) in [
+            ("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))", false),
+            ("POLYGON ((0 0, 4 0, 4 4, 2 2, 0 4, 0 0))", false),
+            ("POLYGON ((0 4, 2 2, 4 4, 0 4))", true),
+            (
+                "POLYGON ((-0.5 -0.5, 4.5 -0.5, 4.5 4.5, -0.5 4.5, -0.5 -0.5), \
+                 (0 0, 4 0, 4 4, 0 4, 0 0))",
+                true,
+            ),
+            (
+                "POLYGON ((-0.5 -0.5, 4.5 -0.5, 4.5 4.5, -0.5 4.5, -0.5 -0.5), \
+                 (1 0.5, 3 0.5, 3 1.5, 1 1.5, 1 0.5))",
+                false,
+            ),
+        ] {
+            check(concave_hole_outer, inner, expected, expected);
+        }
+
+        let multi_poly = "MULTIPOLYGON (((0 0, 2 0, 2 2, 0 2, 0 0)), \
+            ((10 0, 12 0, 12 2, 10 2, 10 0)))";
+        check(multi_poly, "LINESTRING (0 0, 1 0, 1 1)", true, true);
+        check(
+            multi_poly,
+            "MULTILINESTRING ((0 0, 1 0), (10 0, 11 0, 11 1))",
+            true,
+            true,
+        );
+        check(
+            multi_poly,
+            "MULTILINESTRING ((0 0, 1 0), (10 0, 11 0))",
+            false,
+            true,
+        );
+
+        let mut pts = Vec::new();
+        for i in 0..16 {
+            pts.push(format!("{} 0", 2.0 * i as f64 / 16.0));
+        }
+        for i in 0..16 {
+            pts.push(format!("2 {}", 2.0 * i as f64 / 16.0));
+        }
+        for i in 0..16 {
+            pts.push(format!("{} 2", 2.0 - 2.0 * i as f64 / 16.0));
+        }
+        for i in 0..16 {
+            pts.push(format!("0 {}", 2.0 - 2.0 * i as f64 / 16.0));
+        }
+        pts.push("0 0".to_string());
+        let indexed_square = format!("POLYGON (({}))", pts.join(", "));
+        let mut comb_pts = vec!["0 0".to_string(), "42 0".to_string(), "42 4".to_string()];
+        for k in (1..=20).rev() {
+            let x = k * 2;
+            comb_pts.push(format!("{x} 4"));
+            comb_pts.push(format!("{x} 2"));
+            comb_pts.push(format!("{} 2", x - 1));
+            comb_pts.push(format!("{} 4", x - 1));
+        }
+        comb_pts.push("0 4".to_string());
+        comb_pts.push("0 0".to_string());
+        let comb = format!("POLYGON (({}))", comb_pts.join(", "));
+        for index_type in [
+            IndexType::Unindexed,
+            IndexType::Natural,
+            IndexType::YStripes,
+        ] {
+            let poly = Geom::parse_wkt(&indexed_square, index_type).unwrap();
+            let inside = Geom::parse_wkt("LINESTRING (0 0, 1 0, 1 1)", index_type).unwrap();
+            let on_edge = Geom::parse_wkt("LINESTRING (0 0, 2 0)", index_type).unwrap();
+            assert!(Contains::evaluate(&poly, &inside).unwrap());
+            assert!(Within::evaluate(&inside, &poly).unwrap());
+            assert!(!Contains::evaluate(&poly, &on_edge).unwrap());
+            assert!(!Within::evaluate(&on_edge, &poly).unwrap());
+            assert!(Covers::evaluate(&poly, &on_edge).unwrap());
+
+            let comb_geom = Geom::parse_wkt(&comb, index_type).unwrap();
+            let comb_in = Geom::parse_wkt("LINESTRING (0 2, 42 2)", index_type).unwrap();
+            let comb_gaps = Geom::parse_wkt("LINESTRING (0 4, 42 4)", index_type).unwrap();
+            assert!(Contains::evaluate(&comb_geom, &comb_in).unwrap());
+            assert!(Within::evaluate(&comb_in, &comb_geom).unwrap());
+            assert!(Covers::evaluate(&comb_geom, &comb_in).unwrap());
+            assert!(!Touches::evaluate(&comb_geom, &comb_in).unwrap());
+            assert!(!Contains::evaluate(&comb_geom, &comb_gaps).unwrap());
+            assert!(!Covers::evaluate(&comb_geom, &comb_gaps).unwrap());
+            assert!(Touches::evaluate(&comb_geom, &comb_gaps).unwrap());
+
+            let hole_outer = Geom::parse_wkt(concave_hole_outer, index_type).unwrap();
+            let hole_env =
+                Geom::parse_wkt("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))", index_type).unwrap();
+            assert!(!Contains::evaluate(&hole_outer, &hole_env).unwrap());
+            assert!(!Covers::evaluate(&hole_outer, &hole_env).unwrap());
+        }
+    }
+
+    #[test]
     fn robust_orientation_underflow_and_overflow() {
         // Underflow in determinant products: different slopes meeting only at (0, 0)
         let l1 = wkb_line(2, &[(0.0, 0.0), (2e-200, 2e-200)]);
