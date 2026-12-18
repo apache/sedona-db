@@ -18,34 +18,26 @@
 //! PyO3 shim around `sedona-raster-zarr`. Exposes:
 //! - `PyZarrChunkReader`: a single-use `__arrow_c_stream__` wrapper consumed by
 //!   the Python-side `ZarrFormatSpec`.
-//! - `ZarrRasterLoader`: a Python class implementing the raster loader interface
-//!   that can be registered with `sedonadb` via `py_raster_loader`.
+//!
+//! Bands read from Zarr decode through `sedonadb`'s built-in `sedona.zarr`
+//! codec, so this package registers no loader of its own.
 
 use std::sync::{Mutex, OnceLock};
 
+use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyBytesMethods, PyCapsule, PyDict};
-use sedona_raster::view_entries::{ViewEntries, ViewEntry};
-use sedona_raster_zarr::{
-    object_store_for_uri, open_storage_from_uri, ZarrChunkReader, ZarrLoader,
-};
+use pyo3::types::PyCapsule;
+use sedona_raster_zarr::{object_store_for_uri, open_storage_from_uri, ZarrChunkReader};
 use tokio::runtime::{Builder, Runtime};
 
 /// Process-wide tokio runtime backing the sync Python FFI bridge.
 ///
-/// `ZarrChunkReader::try_new` and `ZarrLoader::load` are async, but the
-/// Python entry points are sync by contract, so we `block_on` here. One
-/// shared runtime serves every open and every load in the package;
-/// `next()` on a reader is pure CPU and never touches it.
-///
-/// Multi-thread rather than current-thread: `load` is called from one
-/// blocking thread per DataFusion partition at once, and on a
-/// current-thread runtime every caller's I/O readiness is delivered by
-/// whichever caller happens to own the driver, so a CPU-bound chunk decode
-/// on that thread stalls the others' fetches. With workers owning the
-/// driver, each `block_on` only drives its own future.
+/// `ZarrChunkReader::try_new` is async, but the Python entry points are
+/// sync by contract, so we `block_on` here. One shared runtime serves every
+/// open in the package; `next()` on a reader is pure CPU and never touches
+/// it. Multi-thread so that the workers, not the blocked caller, drive I/O.
 ///
 /// Like any tokio runtime held in a Python process, the workers do not
 /// survive `fork()`: a forked child that inherits an initialized runtime
@@ -118,258 +110,20 @@ impl PyZarrChunkReader {
     }
 }
 
-/// Result from a Zarr raster load operation.
-///
-/// This type matches the interface expected by `py_raster_loader` from `sedonadb`:
-/// - `bytes`: raw pixel data
-/// - `source_shape`: shape of the returned data
-/// - `view`: view entries (identity when returning full source)
-#[pyclass]
-pub struct ZarrLoadResult {
-    #[pyo3(get)]
-    pub bytes: Py<PyBytes>,
-    #[pyo3(get)]
-    pub source_shape: Vec<i64>,
-    #[pyo3(get)]
-    pub view: Vec<ZarrViewEntry>,
-}
-
-#[pymethods]
-impl ZarrLoadResult {
-    fn __repr__(&self, py: Python<'_>) -> String {
-        let bytes_len = self.bytes.bind(py).as_bytes().len();
-        format!(
-            "ZarrLoadResult(bytes_len={}, source_shape={:?})",
-            bytes_len, self.source_shape
-        )
-    }
-}
-
-/// View entry for Zarr load results.
-#[pyclass]
-#[derive(Clone, Copy)]
-pub struct ZarrViewEntry {
-    #[pyo3(get)]
-    pub source_axis: i64,
-    #[pyo3(get)]
-    pub start: i64,
-    #[pyo3(get)]
-    pub step: i64,
-    #[pyo3(get)]
-    pub steps: i64,
-}
-
-#[pymethods]
-impl ZarrViewEntry {
-    fn __repr__(&self) -> String {
-        format!(
-            "ZarrViewEntry(source_axis={}, start={}, step={}, steps={})",
-            self.source_axis, self.start, self.step, self.steps
-        )
-    }
-}
-
-/// Zarr-backed raster loader for use with `sedonadb.py_raster_loader`.
-///
-/// This class implements the raster loader interface that `py_raster_loader`
-/// expects. Use it with sedonadb like:
-#[pyclass]
-pub struct PyZarrRasterLoader {
-    loader: ZarrLoader,
-}
-
-#[pymethods]
-impl PyZarrRasterLoader {
-    /// `io_concurrency` is the loader's I/O budget: chunk reads in flight
-    /// at once across every concurrent `RS_EnsureLoaded` call in the
-    /// session. `None` keeps the loader's default.
-    #[new]
-    #[pyo3(signature = (io_concurrency=None))]
-    fn new(io_concurrency: Option<usize>) -> Self {
-        let mut loader = ZarrLoader::new();
-        if let Some(n) = io_concurrency {
-            loader = loader.with_concurrency(n);
-        }
-        Self { loader }
-    }
-
-    /// The configured I/O budget (see `io_concurrency` on the constructor).
-    fn io_concurrency(&self) -> usize {
-        self.loader.concurrency()
-    }
-
-    /// Returns the loader name ("zarr").
-    fn name(&self) -> &str {
-        use sedona_raster::raster_loader::AsyncRasterLoader;
-        self.loader.name()
-    }
-
-    /// Check if this loader supports a given format.
-    ///
-    /// Returns True only for "zarr" format; None and other formats
-    /// fall through to GDAL.
-    fn supports_format(&self, format: Option<&str>) -> bool {
-        use sedona_raster::raster_loader::AsyncRasterLoader;
-        self.loader.supports_format(format)
-    }
-
-    /// Hit and miss counters for the handles kept across `load` calls: the
-    /// object store client per scheme and authority, and the opened array
-    /// per store and array path. An array miss is a metadata round trip; a
-    /// store miss builds a client.
-    fn handle_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let stats = self.loader.handle_stats();
-        let dict = PyDict::new(py);
-        dict.set_item("store_hits", stats.store_hits)?;
-        dict.set_item("store_misses", stats.store_misses)?;
-        dict.set_item("array_hits", stats.array_hits)?;
-        dict.set_item("array_misses", stats.array_misses)?;
-        Ok(dict)
-    }
-
-    /// Load raster data from Zarr stores.
-    ///
-    /// Takes a list of request objects with attributes:
-    /// - uri: str
-    /// - dim_names: list[str]
-    /// - source_shape: list[int]
-    /// - view: list[ViewEntry-like]
-    /// - data_type: BandDataType-like with .name and .byte_size
-    ///
-    /// Returns a list of ZarrLoadResult objects.
-    fn load(
-        &self,
-        py: Python<'_>,
-        requests: Vec<Bound<'_, PyAny>>,
-    ) -> PyResult<Vec<ZarrLoadResult>> {
-        use sedona_raster::raster_loader::AsyncRasterLoader;
-        use sedona_schema::raster::BandDataType;
-
-        // Extract data from Python request objects into owned structures
-        let mut owned_requests: Vec<OwnedLoadRequest> = Vec::with_capacity(requests.len());
-        for req in &requests {
-            let uri: String = req.getattr("uri")?.extract()?;
-            let dim_names: Vec<String> = req.getattr("dim_names")?.extract()?;
-            let source_shape: Vec<i64> = req.getattr("source_shape")?.extract()?;
-
-            // Extract view entries
-            let view_list = req.getattr("view")?;
-            let mut view = Vec::new();
-            for v in view_list.try_iter()? {
-                let v = v?;
-                let source_axis: i64 = v.getattr("source_axis")?.extract()?;
-                let start: i64 = v.getattr("start")?.extract()?;
-                let step: i64 = v.getattr("step")?.extract()?;
-                let steps: i64 = v.getattr("steps")?.extract()?;
-                view.push(ViewEntry {
-                    source_axis,
-                    start,
-                    step,
-                    steps,
-                });
-            }
-
-            // Extract data type
-            let data_type_obj = req.getattr("data_type")?;
-            let dtype_name: String = data_type_obj.getattr("name")?.extract()?;
-            let data_type = match dtype_name.as_str() {
-                "int8" => BandDataType::Int8,
-                "uint8" => BandDataType::UInt8,
-                "int16" => BandDataType::Int16,
-                "uint16" => BandDataType::UInt16,
-                "int32" => BandDataType::Int32,
-                "uint32" => BandDataType::UInt32,
-                "int64" => BandDataType::Int64,
-                "uint64" => BandDataType::UInt64,
-                "float32" => BandDataType::Float32,
-                "float64" => BandDataType::Float64,
-                other => return Err(PyValueError::new_err(format!("Unknown data type: {other}"))),
-            };
-
-            owned_requests.push(OwnedLoadRequest {
-                uri,
-                dim_names,
-                source_shape,
-                view: ViewEntries::new(view),
-                data_type,
-            });
-        }
-
-        // Build RasterLoadRequest references
-        let dim_names_refs: Vec<Vec<&str>> = owned_requests
-            .iter()
-            .map(|r| r.dim_names.iter().map(|s| s.as_str()).collect())
-            .collect();
-        let rust_requests: Vec<sedona_raster::raster_loader::RasterLoadRequest<'_>> =
-            owned_requests
-                .iter()
-                .zip(dim_names_refs.iter())
-                .map(
-                    |(req, dim_refs)| sedona_raster::raster_loader::RasterLoadRequest {
-                        uri: &req.uri,
-                        dim_names: dim_refs,
-                        source_shape: &req.source_shape,
-                        view: &req.view,
-                        data_type: req.data_type,
-                    },
-                )
-                .collect();
-
-        let request_refs: Vec<&sedona_raster::raster_loader::RasterLoadRequest<'_>> =
-            rust_requests.iter().collect();
-
-        // Run the async load on the shared runtime
-        let results = py
-            .detach(|| shared_runtime().block_on(async { self.loader.load(&request_refs).await }));
-
-        let results = results.map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-
-        // The buffer protocol did not join Python's Limited API until 3.11.
-        // Materialize a built-in bytes object so this extension can use abi3
-        // while retaining Python 3.9 support. This performs one copy at the
-        // Rust/Python boundary.
-        let py_results: PyResult<Vec<ZarrLoadResult>> = results
-            .into_iter()
-            .map(|r| {
-                Ok(ZarrLoadResult {
-                    bytes: PyBytes::new(py, r.bytes.as_slice()).unbind(),
-                    source_shape: r.source_shape,
-                    view: r
-                        .view
-                        .iter()
-                        .map(|v| ZarrViewEntry {
-                            source_axis: v.source_axis,
-                            start: v.start,
-                            step: v.step,
-                            steps: v.steps,
-                        })
-                        .collect(),
-                })
-            })
-            .collect();
-
-        py_results
-    }
-
-    fn __repr__(&self) -> String {
-        format!("ZarrRasterLoader(name='{}')", self.name())
-    }
-}
-
-/// Owned version of RasterLoadRequest for temporary storage.
-struct OwnedLoadRequest {
-    uri: String,
-    dim_names: Vec<String>,
-    source_shape: Vec<i64>,
-    view: ViewEntries,
-    data_type: sedona_schema::raster::BandDataType,
+/// The schema every Zarr reader produces, as an Arrow schema capsule,
+/// so planning a scan does not open the group.
+#[pyfunction]
+fn zarr_schema(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
+    let schema =
+        ZarrChunkReader::output_schema().map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let ffi = FFI_ArrowSchema::try_from(schema.as_ref())
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    PyCapsule::new_with_value(py, ffi, c"arrow_schema")
 }
 
 #[pymodule(gil_used = false)]
 fn _lib(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyZarrChunkReader>()?;
-    m.add_class::<PyZarrRasterLoader>()?;
-    m.add_class::<ZarrLoadResult>()?;
-    m.add_class::<ZarrViewEntry>()?;
+    m.add_function(wrap_pyfunction!(zarr_schema, m)?)?;
     Ok(())
 }
