@@ -147,7 +147,7 @@ mod tests {
 
     use datafusion_execution::object_store::{DefaultObjectStoreRegistry, ObjectStoreRegistry};
     use sedona_raster::chunk::{BandChunk, zarr_codecs};
-    use sedona_raster::io_budget::RasterIoBudget;
+    use sedona_raster::fetch_limits::FetchLimits;
     use sedona_raster::view_entries::{ViewEntries, ViewEntry};
     use sedona_schema::raster::BandDataType;
     use tempfile::TempDir;
@@ -186,7 +186,7 @@ mod tests {
     fn io() -> ChunkIo {
         ChunkIo::new(
             Arc::new(DefaultObjectStoreRegistry::new()),
-            RasterIoBudget::default(),
+            FetchLimits::default(),
         )
     }
 
@@ -238,12 +238,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn zarr_codec_reuses_an_opened_array_across_loads() {
+        // The session wraps each store to limit its requests; the array
+        // opened by one load is still found by the next.
+        let tmp = TempDir::new().unwrap();
+        let path = build_store(&tmp, 10);
+        let codecs = zarr_codecs("temperature");
+        let view = ViewEntries::identity_for_shape(&[2, 6]);
+        let req = ChunkLoadRequest {
+            chunk: BandChunk::whole_object(&path),
+            codecs: &codecs,
+            dim_names: &["y", "x"],
+            source_shape: &[2, 6],
+            view: &view,
+            data_type: BandDataType::UInt8,
+            fill_value: None,
+        };
+        let (codec, io) = (ZarrCodec::new(), io());
+        for _ in 0..3 {
+            codec.load(&[&req], &io).await.unwrap();
+        }
+        let stats = codec.loader.handle_stats();
+        assert_eq!((stats.array_misses, stats.array_hits), (1, 2));
+    }
+
+    #[tokio::test]
     async fn zarr_codec_reopens_an_array_when_its_store_is_replaced() {
         let (first, second) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         build_store(&first, 10);
         build_store(&second, 50);
         let registry = Arc::new(DefaultObjectStoreRegistry::new());
-        let io = ChunkIo::new(registry.clone(), RasterIoBudget::default());
+        let io = ChunkIo::new(registry.clone(), FetchLimits::default());
         let url = url::Url::parse("mem://bucket").unwrap();
         let codecs = zarr_codecs("temperature");
         let view = ViewEntries::identity_for_shape(&[2, 6]);
