@@ -303,6 +303,47 @@ mod test {
         assert!(geom.memsize() > 0);
     }
 
+    #[test]
+    fn contains_with_shared_polygon() {
+        unsafe extern "C" {
+            fn tg_geom_copy(geom: *const tg_geom) -> *mut tg_geom;
+        }
+        const READERS: usize = 8;
+        let inner = Geom::parse_wkt("POLYGON ((1 4,5 4,5 5,1 5,1 4))", IndexType::Natural).unwrap();
+        for (wkt, expected) in [
+            ("POLYGON ((0 0,6 0,6 6,0 6,0 0))", true),
+            // All inner vertices lie in the two arms, but the edges cross the notch.
+            ("POLYGON ((0 0,6 0,6 6,4 6,4 2,2 2,2 6,0 6,0 0))", false),
+            (
+                "POLYGON ((0 0,6 0,6 6,0 6,0 0),(2 4,4 4,4 5,2 5,2 4))",
+                false,
+            ),
+        ] {
+            let outer = Geom::parse_wkt(wkt, IndexType::Natural).unwrap();
+            let start = std::sync::Barrier::new(READERS);
+            let read = |worker: usize| {
+                start.wait();
+                for round in 0..16 {
+                    let copy;
+                    let polygon = if (worker + round).is_multiple_of(2) {
+                        &outer
+                    } else {
+                        // The source lives for the entire scope. The copy is independently owned.
+                        copy = unsafe { Geom::try_new(tg_geom_copy(outer.inner)) }.unwrap();
+                        &copy
+                    };
+                    assert_eq!(Contains::evaluate(polygon, &inner).unwrap(), expected);
+                }
+            };
+            std::thread::scope(|scope| {
+                for worker in 0..READERS {
+                    let read = &read;
+                    scope.spawn(move || read(worker));
+                }
+            });
+        }
+    }
+
     fn test_predicate<Op: BinaryPredicate>(lhs: &str, rhs: &str, expected: bool) {
         let lhs_geom = Geom::parse_wkt(lhs, Default::default()).unwrap();
         let rhs_geom = Geom::parse_wkt(rhs, Default::default()).unwrap();

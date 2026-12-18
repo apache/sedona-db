@@ -604,6 +604,10 @@ struct head {
     uint8_t flags;  // enum flags
 };
 
+// Coordinates are immutable once a ring is published. Multiple readers may
+// independently compute the same value when they first need it.
+enum convexity { NONCONVEX, CONVEX, CONVEXITY_UNKNOWN };
+
 /// A ring is series of tg_segment which creates a shape that does not
 /// self-intersect and is fully closed, where the start and end points are the
 /// exact same value.
@@ -629,12 +633,16 @@ struct head {
 /// @see PolyFuncs
 struct tg_ring {
     struct head head;
-    size_t allocsize;
-    double area;
+#ifdef TG_NOATOMICS
+    unsigned char convexity;
+#else
+    atomic_uchar convexity;
+#endif
     bool closed;
     bool clockwise;
-    bool convex;
     int npoints;
+    size_t allocsize;
+    double area;
     int nsegs;
     struct tg_rect rect;
     struct index *index;
@@ -1913,6 +1921,8 @@ struct tg_rect tg_rect_expand_point(struct tg_rect rect, struct tg_point point)
     return rect;
 }
 
+static void ring_init_convexity(struct tg_ring *ring, enum convexity state);
+
 // rect_to_ring fills the ring with rect data.
 static void rect_to_ring(struct tg_rect rect, struct tg_ring *ring) {
     memset(ring, 0, sizeof(struct tg_ring));
@@ -1920,7 +1930,7 @@ static void rect_to_ring(struct tg_rect rect, struct tg_ring *ring) {
     ring->head.type = TG_POLYGON;
     ring->rect = rect;
     ring->closed = true;
-    ring->convex = true;
+    ring_init_convexity(ring, CONVEX);
     ring->npoints = 5;
     ring->nsegs = 4;
     for (int i = 0; i < 5; i++) {
@@ -2187,6 +2197,18 @@ static bool ring_is_convex(const struct tg_point *points, int nsegs) {
     return dir != 0;
 }
 
+static void ring_init_convexity(struct tg_ring *ring, enum convexity state) {
+#ifdef TG_NOATOMICS
+    // Keep read-only access safe even when the cache cannot be atomic.
+    if (state == CONVEXITY_UNKNOWN) {
+        state = ring_is_convex(ring->points, ring->nsegs) ? CONVEX : NONCONVEX;
+    }
+    ring->convexity = state;
+#else
+    atomic_init(&ring->convexity, state);
+#endif
+}
+
 static struct tg_ring *series_new(const struct tg_point *points, int npoints,
     bool closed, enum tg_index ix)
 {
@@ -2252,11 +2274,11 @@ static struct tg_ring *series_new(const struct tg_point *points, int npoints,
     ring->points[npoints] = ring->points[0];
 
     if (closed) {
-        ring->convex = ring_is_convex(ring->points, ring->nsegs);
+        ring_init_convexity(ring, CONVEXITY_UNKNOWN);
         ring->head.base = BASE_RING;
         ring->head.type = TG_POLYGON;
     } else {
-        ring->convex = false;
+        ring_init_convexity(ring, NONCONVEX);
         ring->head.base = BASE_LINE;
         ring->head.type = TG_LINESTRING;
     }
@@ -2855,7 +2877,14 @@ struct ring_result tg_ring_contains_point(const struct tg_ring *ring,
 /// @see RingFuncs
 bool tg_ring_convex(const struct tg_ring *ring) {
     if (!ring) return false;
-    return ring->convex;
+    enum convexity state = ring->convexity;
+#ifndef TG_NOATOMICS
+    if (state == CONVEXITY_UNKNOWN) {
+        state = ring_is_convex(ring->points, ring->nsegs) ? CONVEX : NONCONVEX;
+        atomic_store(&((struct tg_ring*)ring)->convexity, state);
+    }
+#endif
+    return state == CONVEX;
 }
 
 /// Returns true if winding order is clockwise.
@@ -3205,7 +3234,7 @@ bool tg_ring_contains_segment(const struct tg_ring *ring,
         // seg B is not inside ring
         return false;
     }
-    if (ring->convex) {
+    if (tg_ring_convex(ring)) {
         // ring is convex so the segment must be contained
         return true;
     }
@@ -3314,7 +3343,7 @@ bool tg_ring_contains_ring(const struct tg_ring *a, const struct tg_ring *b,
         // contain the inner ring
         return false;
     }
-    if (a->convex) {
+    if (tg_ring_convex(a)) {
         // outer ring is convex so test that all inner points are inside of
         // the outer ring
         for (int i = 0; i < b->npoints; i++) {
@@ -15877,6 +15906,16 @@ static void fixup_index_pointers(struct index *dst, const struct index *src) {
     }
 }
 
+// Give a deep copy its own reference count without reading the shared count.
+static void copy_head(struct head *dst, const struct head *src) {
+    rc_init(&dst->rc);
+    rc_retain(&dst->rc);
+    dst->noheap = 0;
+    dst->base = src->base;
+    dst->type = src->type;
+    dst->flags = src->flags;
+}
+
 // Copy a ring from src to dst. It's expected that dst is an allocation that
 // is exactly the same size as src. Also if dst has ystripes then that must
 // be a defined pointer that is set to dst->ystripes before calling this
@@ -15885,11 +15924,13 @@ static void fixup_index_pointers(struct index *dst, const struct index *src) {
 static void ring_copy(struct tg_ring *dst, const struct tg_ring *src,
     size_t size)
 {
-    struct ystripes *dst_ystripes = dst->ystripes;
-    memcpy(dst, src, size);
-    rc_init(&dst->head.rc);
-    rc_retain(&dst->head.rc);
-    dst->head.noheap = 0;
+    struct ystripes *dst_ystripes = src->ystripes ? dst->ystripes : NULL;
+    // Only the immutable suffix can be copied with memcpy while another
+    // thread is retaining the ring or computing its convexity.
+    size_t off = offsetof(struct tg_ring, closed);
+    memcpy((char*)dst+off, (const char*)src+off, size-off);
+    copy_head(&dst->head, &src->head);
+    ring_init_convexity(dst, src->convexity);
     if (src->ystripes && dst_ystripes) {
         memcpy(dst_ystripes, src->ystripes, src->ystripes->memsz);
         fixup_ystripes_pointers(dst_ystripes, src->ystripes);
@@ -15959,10 +16000,7 @@ struct tg_poly *tg_poly_copy(const struct tg_poly *poly) {
         goto fail;
     }
     memset(poly2, 0, sizeof(struct tg_poly));
-    memcpy(&poly2->head, &poly->head, sizeof(struct head));
-    rc_init(&poly2->head.rc);
-    rc_retain(&poly2->head.rc);
-    poly2->head.noheap = 0;
+    copy_head(&poly2->head, &poly->head);
     poly2->exterior = tg_ring_copy(poly->exterior);
     if (!poly2->exterior) {
         goto fail;
@@ -15993,10 +16031,7 @@ static struct tg_geom *geom_copy(const struct tg_geom *geom) {
         return NULL;
     }
     memset(geom2, 0, sizeof(struct tg_geom));
-    memcpy(&geom2->head, &geom->head, sizeof(struct head));
-    rc_init(&geom2->head.rc);
-    rc_retain(&geom2->head.rc);
-    geom2->head.noheap = 0;
+    copy_head(&geom2->head, &geom->head);
     switch (geom->head.type) {
     case TG_POINT:
         geom2->point.x = geom->point.x;
