@@ -365,7 +365,7 @@ impl ScalarUdfTester {
         let return_type = return_type.unwrap_or_else(|| self.return_type().unwrap());
         let actual = Self::scalar_lit(actual, &return_type).unwrap();
         let expected = Self::scalar_lit(expected, &return_type).unwrap();
-        assert_scalar_equal(&actual, &expected);
+        assert_scalar_equal(&actual, &expected, &return_type);
     }
 
     /// Compute the return type
