@@ -89,6 +89,7 @@ pub fn default_function_set() -> FunctionSet {
         crate::st_point::st_geogpoint_udf,
         crate::st_point::st_point_udf,
         crate::st_pointn::st_pointn_udf,
+        crate::st_points::st_linefrommultipoint_udf,
         crate::st_points::st_npoints_udf,
         crate::st_points::st_points_udf,
         crate::st_pointzm::st_pointm_udf,

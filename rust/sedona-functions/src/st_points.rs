@@ -16,7 +16,7 @@
 // under the License.
 use arrow_array::builder::{BinaryBuilder, UInt64Builder};
 use arrow_schema::DataType;
-use datafusion_common::error::Result;
+use datafusion_common::{DataFusionError, error::Result, exec_err};
 use datafusion_expr::{ColumnarValue, Volatility};
 use geo_traits::{
     CoordTrait, Dimensions, GeometryCollectionTrait, GeometryTrait, LineStringTrait,
@@ -30,8 +30,8 @@ use sedona_expr::{
 use sedona_geometry::{
     error::SedonaGeometryError,
     wkb_factory::{
-        WKB_MIN_PROBABLE_BYTES, write_wkb_coord, write_wkb_multipoint_header,
-        write_wkb_point_header,
+        WKB_MIN_PROBABLE_BYTES, write_wkb_coord, write_wkb_linestring_header,
+        write_wkb_multipoint_header, write_wkb_point_header,
     },
 };
 use sedona_schema::{
@@ -108,6 +108,72 @@ impl SedonaScalarKernel for STPoints {
     }
 }
 
+/// Join the non-empty points of a MultiPoint in their original order.
+pub fn st_linefrommultipoint_udf() -> SedonaScalarUDF {
+    SedonaScalarUDF::new(
+        "st_linefrommultipoint",
+        ItemCrsKernel::wrap_impl(vec![
+            Arc::new(STLineFromMultiPoint {
+                matcher: ArgMatcher::new(vec![ArgMatcher::is_geometry()], WKB_GEOMETRY),
+            }),
+            Arc::new(STLineFromMultiPoint {
+                matcher: ArgMatcher::new(vec![ArgMatcher::is_geography()], WKB_GEOGRAPHY),
+            }),
+        ]),
+        Volatility::Immutable,
+    )
+}
+
+#[derive(Debug)]
+struct STLineFromMultiPoint {
+    matcher: ArgMatcher,
+}
+
+impl SedonaScalarKernel for STLineFromMultiPoint {
+    fn return_type(&self, args: &[SedonaType]) -> Result<Option<SedonaType>> {
+        self.matcher.match_args(args)
+    }
+
+    fn invoke_batch(
+        &self,
+        arg_types: &[SedonaType],
+        args: &[ColumnarValue],
+    ) -> Result<ColumnarValue> {
+        let executor = WkbExecutor::new(arg_types, args);
+        let mut builder = BinaryBuilder::with_capacity(
+            executor.num_iterations(),
+            WKB_MIN_PROBABLE_BYTES * executor.num_iterations(),
+        );
+
+        executor.execute_wkb_void(|maybe_wkb| {
+            if let Some(wkb) = maybe_wkb
+                && let geo_traits::GeometryType::MultiPoint(points) = wkb.as_type()
+            {
+                // Empty members have no vertex. Count before writing the LineString header.
+                let (count, dims) = count_points_and_output_dims(wkb);
+                if count == 1 {
+                    return exec_err!("ST_LineFromMultiPoint requires zero or at least two points");
+                }
+
+                write_wkb_linestring_header(&mut builder, dims, count)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                for point in points.points() {
+                    if let Some(coord) = point.coord() {
+                        write_coord_in_dims(&mut builder, coord, dims)
+                            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    }
+                }
+                builder.append_value([]);
+            } else {
+                builder.append_null();
+            }
+            Ok(())
+        })?;
+
+        executor.finish(Arc::new(builder.finish()))
+    }
+}
+
 /// ST_NPoints() scalar UDF
 ///
 /// Native implementation to count all the points of a geometry
@@ -171,7 +237,7 @@ fn dims_from_flags(has_z: bool, has_m: bool) -> Dimensions {
     }
 }
 
-/// Count points and compute the MultiPoint output dimension in one pass.
+/// Count points and compute the output dimension in one pass.
 ///
 /// Point/LineString/Polygon use the geometry header only (no part walk).
 /// Multi*/GeometryCollection accumulate each part's dimensions while counting,
@@ -246,13 +312,21 @@ fn count_points_and_output_dims(wkb: &wkb::reader::Wkb<'_>) -> (usize, Dimension
     }
 }
 
-/// Extract Z/M for `target`, filling a missing ordinate with NaN (GEOS / Shapely style).
 fn write_wkb_point_from_coord(
     buf: &mut impl Write,
     coord: impl CoordTrait<T = f64>,
     target: Dimensions,
 ) -> Result<(), SedonaGeometryError> {
     write_wkb_point_header(buf, target)?;
+    write_coord_in_dims(buf, coord, target)
+}
+
+/// Extract Z/M for `target`, filling a missing ordinate with NaN (GEOS / Shapely style).
+fn write_coord_in_dims(
+    buf: &mut impl Write,
+    coord: impl CoordTrait<T = f64>,
+    target: Dimensions,
+) -> Result<(), SedonaGeometryError> {
     let src = coord.dim();
     let x = coord.x();
     let y = coord.y();
@@ -366,6 +440,75 @@ mod tests {
         let st_npoints_udf: ScalarUDF = st_npoints_udf().into();
         assert_eq!(st_npoints_udf.name(), "st_npoints");
         assert!(st_npoints_udf.documentation().is_none());
+    }
+
+    #[rstest]
+    fn linefrommultipoint_array(#[values(WKB_GEOMETRY, WKB_GEOGRAPHY)] sedona_type: SedonaType) {
+        let tester =
+            ScalarUdfTester::new(st_linefrommultipoint_udf().into(), vec![sedona_type.clone()]);
+        tester.assert_return_type(sedona_type.clone());
+        let input = create_array(
+            &[
+                Some("MULTIPOINT (4 3, 4 3, 1 2)"),
+                Some("MULTIPOINT Z (1 2 3, 4 5 6)"),
+                Some("MULTIPOINT M (1 2 7, 4 5 8)"),
+                Some("MULTIPOINT ZM (1 2 3 7, 4 5 6 8)"),
+                Some("MULTIPOINT EMPTY"),
+                Some("POINT (1 2)"),
+                Some("LINESTRING (1 2, 3 4)"),
+                None,
+            ],
+            &sedona_type,
+        );
+        let expected = create_array(
+            &[
+                Some("LINESTRING (4 3, 4 3, 1 2)"),
+                Some("LINESTRING Z (1 2 3, 4 5 6)"),
+                Some("LINESTRING M (1 2 7, 4 5 8)"),
+                Some("LINESTRING ZM (1 2 3 7, 4 5 6 8)"),
+                Some("LINESTRING EMPTY"),
+                None,
+                None,
+                None,
+            ],
+            &sedona_type,
+        );
+        let result = tester.invoke_array(input).unwrap();
+        assert_array_equal(&result, &expected, &sedona_type);
+    }
+
+    #[rstest]
+    fn linefrommultipoint_scalar(
+        #[values(WKB_GEOMETRY_ITEM_CRS.clone(), WKB_GEOGRAPHY_ITEM_CRS.clone())]
+        sedona_type: SedonaType,
+    ) {
+        let tester =
+            ScalarUdfTester::new(st_linefrommultipoint_udf().into(), vec![sedona_type.clone()]);
+        tester.assert_return_type(sedona_type);
+        let result = tester
+            .invoke_scalar("MULTIPOINT (10 40, 40 30, 20 20, 30 10)")
+            .unwrap();
+        tester.assert_scalar_result_equals(result, "LINESTRING (10 40, 40 30, 20 20, 30 10)");
+    }
+
+    #[test]
+    fn linefrommultipoint_skips_empty_members() {
+        use datafusion_common::ScalarValue;
+        use sedona_geometry::wkb_factory::{write_wkb_empty_point, write_wkb_point};
+
+        let tester = ScalarUdfTester::new(st_linefrommultipoint_udf().into(), vec![WKB_GEOMETRY]);
+        let mut input = Vec::new();
+        write_wkb_multipoint_header(&mut input, Dimensions::Xy, 3).unwrap();
+        write_wkb_point(&mut input, (1.0, 2.0)).unwrap();
+        write_wkb_empty_point(&mut input, Dimensions::Xy).unwrap();
+        write_wkb_point(&mut input, (3.0, 4.0)).unwrap();
+        let result = tester
+            .invoke_scalar(ScalarValue::Binary(Some(input)))
+            .unwrap();
+        tester.assert_scalar_result_equals(result, "LINESTRING (1 2, 3 4)");
+
+        let err = tester.invoke_scalar("MULTIPOINT (1 2)").unwrap_err();
+        assert!(err.message().contains("zero or at least two points"));
     }
 
     #[test]
