@@ -115,6 +115,32 @@ impl SpatialJoinProvider for RasterJoinProvider {
         )
     }
 
+    fn estimate_index_and_prepared_build_memory_usage(
+        &self,
+        geo_stats: &GeoStatistics,
+        spatial_predicate: &SpatialPredicate,
+        options: &SpatialJoinOptions,
+    ) -> (usize, usize) {
+        self.default.estimate_index_and_prepared_build_memory_usage(
+            geo_stats,
+            spatial_predicate,
+            &pin_refiner_to_tg(options.clone()),
+        )
+    }
+
+    fn may_prepare_build_geometries(
+        &self,
+        build_stats: &GeoStatistics,
+        spatial_predicate: &SpatialPredicate,
+        options: &SpatialJoinOptions,
+    ) -> bool {
+        self.default.may_prepare_build_geometries(
+            build_stats,
+            spatial_predicate,
+            &pin_refiner_to_tg(options.clone()),
+        )
+    }
+
     fn evaluated_array_factory(&self) -> Arc<dyn EvaluatedGeometryArrayFactory> {
         Arc::new(RasterGeometryArrayFactory {
             target_crs: self.target_crs.clone(),
@@ -347,6 +373,46 @@ mod test {
     /// separately with a mock engine below), so any engine works here.
     fn test_engine() -> Arc<dyn CrsEngine + Send + Sync> {
         Arc::new(LazyProjEngine)
+    }
+
+    // The estimates follow the refiner the join uses, pinned to `tg`: for `Intersects`, tg
+    // prepares build polygons of 40 points on average, GEOS does not.
+    #[test]
+    fn prepared_build_memory_follows_the_tg_refiner() {
+        use datafusion_physical_expr::expressions::Column;
+        use sedona_query_planner::spatial_predicate::{RelationPredicate, SpatialRelationType};
+
+        let provider = RasterJoinProvider::new(None, test_engine());
+        let predicate = SpatialPredicate::Relation(RelationPredicate::new(
+            Arc::new(Column::new("raster", 0)),
+            Arc::new(Column::new("geom", 0)),
+            SpatialRelationType::Intersects,
+        ));
+        let geos = SpatialJoinOptions {
+            spatial_library: SpatialLibrary::Geos,
+            ..Default::default()
+        };
+        let stats = GeoStatistics::empty()
+            .with_total_geometries(100)
+            .with_total_points(100 * 40)
+            .with_polygonal_count(100)
+            .with_total_size_bytes(100 * (13 + 16 * 40));
+
+        let (index, prepared) =
+            provider.estimate_index_and_prepared_build_memory_usage(&stats, &predicate, &geos);
+        assert!(prepared > 0);
+        assert_eq!(
+            (index, prepared),
+            DefaultSpatialJoinProvider.estimate_index_and_prepared_build_memory_usage(
+                &stats,
+                &predicate,
+                &pin_refiner_to_tg(geos.clone())
+            )
+        );
+        assert!(provider.may_prepare_build_geometries(&stats, &predicate, &geos));
+        assert!(
+            !DefaultSpatialJoinProvider.may_prepare_build_geometries(&stats, &predicate, &geos)
+        );
     }
 
     #[test]

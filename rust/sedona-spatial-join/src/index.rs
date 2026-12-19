@@ -50,3 +50,48 @@ pub struct QueryResultMetrics {
     pub count: usize,
     pub candidate_count: usize,
 }
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use std::iter::zip;
+    use std::sync::Arc;
+
+    use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+    use sedona_geometry::wkb_factory::wkb_polygon;
+
+    /// WKB of a polygon around (`x` 0) whose ring has `points` points, the last closing it.
+    pub(crate) fn polygon_wkb(x: f64, points: usize) -> Vec<u8> {
+        let vertices = points - 1;
+        let ring: Vec<(f64, f64)> = (0..points)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * (i % vertices) as f64 / vertices as f64;
+                (x + angle.cos(), angle.sin())
+            })
+            .collect();
+        wkb_polygon(ring.into_iter()).unwrap()
+    }
+
+    /// The name of the memory consumer of the `k`th reservation of the build side.
+    pub(crate) fn build_side_consumer(k: usize) -> String {
+        format!("SpatialJoinCollectBuildSide[{k}]")
+    }
+
+    /// Reservations of the build side from `pool` that hold `sizes`. Every consumer registers
+    /// before any grows, so a fair pool gives each its final share.
+    pub(crate) fn build_side_reservations(
+        pool: &Arc<dyn MemoryPool>,
+        sizes: &[usize],
+    ) -> Vec<MemoryReservation> {
+        let reservations: Vec<MemoryReservation> = (0..sizes.len())
+            .map(|k| {
+                MemoryConsumer::new(build_side_consumer(k))
+                    .with_can_spill(true)
+                    .register(pool)
+            })
+            .collect();
+        for (reservation, size) in zip(&reservations, sizes) {
+            reservation.try_grow(*size).unwrap();
+        }
+        reservations
+    }
+}
