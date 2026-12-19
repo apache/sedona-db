@@ -4859,16 +4859,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pretty_env_logger"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "adaec1cf216bffa4408c0c54050a8588408b293c4a9b0dbd22f442f6191e42ac"
-dependencies = [
- "env_logger",
- "log",
-]
-
-[[package]]
 name = "prettyplease"
 version = "0.2.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5158,16 +5148,6 @@ name = "rand_core"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c8d0fd677905edcbeedbf2edb6494d676f0e98d54d5cf9bda0b061cb8fb8aba"
-
-[[package]]
-name = "rand_distr"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d431c2703ccf129de4d45253c03f49ebb22b97d6ad79ee3ecfc7e3f4862c1d8"
-dependencies = [
- "num-traits",
- "rand 0.10.1",
-]
 
 [[package]]
 name = "rand_pcg"
@@ -5933,7 +5913,6 @@ dependencies = [
  "sedona-schema",
  "sedona-testing",
  "serde_json",
- "tokio",
  "wkb",
  "wkt 0.15.0",
 ]
@@ -5988,9 +5967,6 @@ dependencies = [
  "geo-types",
  "log",
  "num-traits",
- "pretty_env_logger",
- "rand 0.10.1",
- "rand_distr",
  "robust",
  "sedona-geo-traits-ext",
  "sedona-testing",
@@ -6082,7 +6058,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "url",
  "wkb",
 ]
 
@@ -6120,8 +6095,6 @@ dependencies = [
  "bindgen 0.73.2",
  "cmake",
  "geo",
- "sedona-expr",
- "sedona-geos",
  "sedona-schema",
  "sedona-testing",
  "thiserror 2.0.20",
@@ -6328,7 +6301,6 @@ dependencies = [
  "datafusion-expr",
  "regex",
  "rstest",
- "sedona",
  "sedona-common",
  "sedona-expr",
  "sedona-extension",
@@ -6370,7 +6342,6 @@ dependencies = [
  "datafusion-expr",
  "datafusion-physical-expr",
  "datafusion-physical-plan",
- "env_logger",
  "fastrand",
  "float_next_after 2.0.0",
  "futures",
@@ -6437,16 +6408,12 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "async-trait",
- "criterion",
  "datafusion",
  "datafusion-common",
  "datafusion-physical-expr",
- "env_logger",
  "futures",
  "log",
  "parking_lot",
- "rand 0.10.1",
- "rstest",
  "sedona-common",
  "sedona-expr",
  "sedona-functions",
@@ -6458,7 +6425,6 @@ dependencies = [
  "sedona-testing",
  "tokio",
  "wkb",
- "wkt 0.15.0",
 ]
 
 [[package]]
@@ -6525,7 +6491,6 @@ dependencies = [
  "datafusion-expr",
  "geo",
  "rstest",
- "sedona",
  "sedona-expr",
  "sedona-functions",
  "sedona-schema",
@@ -6588,14 +6553,12 @@ dependencies = [
  "arrow-schema",
  "datafusion",
  "datafusion-common",
- "datafusion-execution",
  "datafusion-expr",
  "datafusion-ffi",
  "savvy",
  "savvy-ffi",
  "sedona",
  "sedona-adbc",
- "sedona-expr",
  "sedona-extension",
  "sedona-gdal",
  "sedona-geometry",

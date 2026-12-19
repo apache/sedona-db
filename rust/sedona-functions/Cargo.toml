@@ -37,7 +37,6 @@ rstest = { workspace = true }
 sedona-proj = { workspace = true, features = ["proj-sys"] }
 sedona-testing = { workspace = true, features = ["criterion"] }
 datafusion = { workspace = true }
-tokio = { workspace = true, features = ["rt", "macros"] }
 
 [dependencies]
 arrow-schema = { workspace = true }

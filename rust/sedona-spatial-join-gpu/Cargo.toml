@@ -56,11 +56,6 @@ wkb = { workspace = true }
 log = { workspace = true }
 
 [dev-dependencies]
-criterion = { workspace = true }
 datafusion = { workspace = true, features = ["sql"] }
-rstest = { workspace = true }
 sedona-testing = { workspace = true }
-wkt = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
-rand = { workspace = true }
-env_logger = { workspace = true }
