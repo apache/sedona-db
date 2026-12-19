@@ -905,6 +905,7 @@ impl ExecutionPlan for RasterBatchSplitExec {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use sedona_raster::chunk::BandChunk;
     use std::hash::{Hash, Hasher};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -996,8 +997,8 @@ pub(crate) mod tests {
             )
             .unwrap();
             b.start_band(StartBandArgs {
-                outdb_uri: Some("mock://tile"),
-                outdb_format: Some("mock"),
+                chunk: Some(BandChunk::whole_object("mock://tile")),
+                codecs: Some(r#"["mock"]"#),
                 ..StartBandArgs::new(&["y", "x"], &[*side, *side], BandDataType::UInt8)
             })
             .unwrap();

@@ -172,8 +172,12 @@ extension metadata and a fixed five-field Arrow `Struct` layout:
   `name`, `dim_names`, `source_shape`, `data_type` (`UInt32` discriminant of
   `BandDataType`: 8/16/32/64-bit signed/unsigned integers and 32/64-bit
   floats), `nodata`, nullable `view` (a list of `(source_axis, start, step,
-  steps)` descriptors where `NULL` means the identity view), `outdb_uri`,
-  `outdb_format`, and `data` (`BinaryView`).
+  steps)` descriptors where `NULL` means the identity view), nullable `codecs`
+  (a JSON list of Zarr v3 codecs that decode the band's chunk), nullable `chunk`
+  (where its encoded bytes are: `uri`, `offset`, `size`, `content_type`,
+  `checksum`, and `inline`), nullable `fill_value` (the value of elements the
+  chunk does not hold), and `data` (`BinaryView`, the decoded pixels; empty for
+  a band that has not been loaded).
 
 ## Logical argument types: `ArgMatcher`
 
