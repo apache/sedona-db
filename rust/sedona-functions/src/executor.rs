@@ -176,18 +176,22 @@ impl<'a, 'b, Factory0: GeometryFactory, Factory1: GeometryFactory>
             (ColumnarValue::Array(array), ColumnarValue::Scalar(scalar_value)) => {
                 let peer = scalar_value.scalar_as_wkb_bytes()?;
                 let wkb1 = self.factory1.try_from_maybe_wkb(peer)?;
-                array.iter_as_wkb_bytes(&self.arg_types[0], self.num_iterations(), |item| {
-                    let geom = self.factory0.try_from_array_wkb(item, peer)?;
-                    func(geom.as_ref(), wkb1.as_ref())
-                })
+                array.iter_with_factory(
+                    &Factory0::for_wkb_peer(peer),
+                    &self.arg_types[0],
+                    self.num_iterations(),
+                    |geom| func(geom, wkb1.as_ref()),
+                )
             }
             (ColumnarValue::Scalar(scalar_value), ColumnarValue::Array(array)) => {
                 let peer = scalar_value.scalar_as_wkb_bytes()?;
                 let wkb0 = self.factory0.try_from_maybe_wkb(peer)?;
-                array.iter_as_wkb_bytes(&self.arg_types[1], self.num_iterations(), |item| {
-                    let geom = self.factory1.try_from_array_wkb(item, peer)?;
-                    func(wkb0.as_ref(), geom.as_ref())
-                })
+                array.iter_with_factory(
+                    &Factory1::for_wkb_peer(peer),
+                    &self.arg_types[1],
+                    self.num_iterations(),
+                    |geom| func(wkb0.as_ref(), geom),
+                )
             }
             (ColumnarValue::Scalar(scalar_value0), ColumnarValue::Scalar(scalar_value1)) => {
                 let wkb0 = scalar_value0.scalar_from_factory(&self.factory0)?;
@@ -251,7 +255,12 @@ pub trait GeometryFactory: Default {
     /// Parse bytes of WKB or EWKB into [GeometryFactory::Geom]
     fn try_from_wkb<'a>(&self, wkb_bytes: &'a [u8]) -> Result<Self::Geom<'a>>;
 
-    /// Parse one array element for a binary operation. Factories may use the
+    /// Configure array element parsing for a given peer. A scalar peer is reused for the batch.
+    fn for_wkb_peer(_peer: Option<&[u8]>) -> Self {
+        Self::default()
+    }
+
+    /// Parse one array element paired with another array element. Factories may use the
     /// other operand to decide whether to prepare this geometry.
     fn try_from_array_wkb<'a>(
         &self,
