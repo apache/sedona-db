@@ -66,6 +66,7 @@ mod st_rotate;
 mod st_scale;
 mod st_segmentize;
 pub mod st_setsrid;
+mod st_shiftlongitude;
 mod st_srid;
 mod st_start_point;
 mod st_togeomgeog;

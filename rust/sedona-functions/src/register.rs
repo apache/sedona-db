@@ -102,6 +102,7 @@ pub fn default_function_set() -> FunctionSet {
         crate::st_segmentize::st_segmentize_udf,
         crate::st_setsrid::st_set_crs_udf,
         crate::st_setsrid::st_set_srid_udf,
+        crate::st_shiftlongitude::st_shiftlongitude_udf,
         crate::st_srid::st_crs_udf,
         crate::st_srid::st_srid_udf,
         crate::st_start_point::st_end_point_udf,
