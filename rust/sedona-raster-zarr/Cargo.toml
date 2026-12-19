@@ -62,11 +62,3 @@ tower-http = { workspace = true, features = ["fs"] }
 # Test fixtures write Zarr groups to a temp dir; the loader itself
 # reads everything through object_store, so this is dev-only.
 zarrs_filesystem = { workspace = true }
-
-[[bench]]
-name = "zarr_loader"
-harness = false
-
-[[bench]]
-name = "zarr_io_concurrency"
-harness = false

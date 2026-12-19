@@ -34,13 +34,17 @@ from typing import Any, Mapping, Optional
 
 from sedonadb.context import SedonaContext
 from sedonadb.datasource import ExternalFormatSpec
-from sedonadb.raster_loader import RasterLoader
 from sedonadb.utility import sedona  # noqa: F401
 
-from sedonadb_zarr._lib import (
-    PyZarrChunkReader,
-    PyZarrRasterLoader,
-)
+from sedonadb_zarr._lib import PyZarrChunkReader, zarr_schema
+
+
+class _ZarrSchema:
+    """The fixed Zarr scan schema, exported through the Arrow PyCapsule
+    interface."""
+
+    def __arrow_c_schema__(self):
+        return zarr_schema()
 
 
 class ZarrExtension:
@@ -55,24 +59,13 @@ class ZarrExtension:
         >>> sd.register(ZarrExtension())
     """
 
-    def __init__(self, io_concurrency: Optional[int] = None) -> None:
-        #: The loader's I/O budget: Zarr chunk reads in flight at once across
-        #: every concurrent ``RS_EnsureLoaded`` call in the session, whatever
-        #: the number of partitions. ``None`` keeps the loader's default.
-        self.io_concurrency = io_concurrency
-        #: The ``ZarrRasterLoader`` registered by this extension, set on
-        #: registration; its ``handle_stats()`` reports handle reuse.
-        self.loader: Optional[ZarrRasterLoader] = None
-
     def __sedonadb_extension__(self, sd: SedonaContext, **kwargs) -> None:
         if kwargs:
             raise ValueError("Registration options not supported for ZarrExtension")
 
-        # Register the ZarrRasterLoader, keeping it reachable for diagnostics
-        self.loader = ZarrRasterLoader(io_concurrency=self.io_concurrency)
-        sd.register(self.loader)
-
-        # Register the Zarr() format as a FileFormatFactory for SQL and .read(..., format="zarr")
+        # Register the Zarr() format as a FileFormatFactory for SQL and
+        # .read(..., format="zarr"). The bands it reads load through
+        # SedonaDB's built-in `sedona.zarr` codec.
         sd.register(Zarr())
 
 
@@ -121,6 +114,11 @@ class Zarr(ExternalFormatSpec):
         merged = {**self._options, **options}
         return Zarr(merged)
 
+    def infer_schema(self, src):
+        # Every Zarr scan yields one `raster` column, so planning needs no
+        # read of the group (opening a tiled group reads its shard indexes).
+        return _ZarrSchema()
+
     def open_reader(self, args: Any) -> PyZarrChunkReader:
         uri = args.src.to_url()
         if uri is None:
@@ -140,42 +138,6 @@ class Zarr(ExternalFormatSpec):
             )
         batch_size = args.batch_size if args.batch_size is not None else 8192
         return PyZarrChunkReader(uri, arrays, batch_size, tile)
-
-
-class ZarrRasterLoader(RasterLoader):
-    """Zarr RasterLoader implementation
-
-    This is registered automatically when registering the ZarrExtension
-    and enables RS_EnsureLoaded() can resolve pixels of a Zarr.
-    """
-
-    def __init__(self, io_concurrency: Optional[int] = None):
-        self._impl = PyZarrRasterLoader(io_concurrency)
-
-    def io_concurrency(self) -> int:
-        """The loader's I/O budget: chunk reads in flight at once across every
-        concurrent ``RS_EnsureLoaded`` call, shared by all partitions."""
-        return self._impl.io_concurrency()
-
-    def name(self):
-        return self._impl.name()
-
-    def supports_format(self, format):
-        return self._impl.supports_format(format)
-
-    def load(self, requests):
-        return self._impl.load(requests)
-
-    def handle_stats(self) -> dict:
-        """Hit and miss counters for the handles this loader keeps across
-        ``RS_EnsureLoaded`` calls.
-
-        ``store_hits`` / ``store_misses`` count the object store client per
-        scheme and authority (a miss builds a client);
-        ``array_hits`` / ``array_misses`` count the opened array per store
-        and array path (a miss is a metadata round trip).
-        """
-        return self._impl.handle_stats()
 
 
 __all__ = ["Zarr", "ZarrExtension"]

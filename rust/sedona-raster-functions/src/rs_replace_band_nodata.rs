@@ -157,6 +157,10 @@ fn replace_band_nodata(
                 data: Override::Set(data),
                 view: Override::Clear,
                 source_shape: Some(band.shape()),
+                // The chunk still holds the old pixels.
+                chunk: Override::Clear,
+                codecs: Override::Clear,
+                fill_value: Override::Clear,
                 nodata: Override::Set(&new_nodata),
                 ..Default::default()
             },

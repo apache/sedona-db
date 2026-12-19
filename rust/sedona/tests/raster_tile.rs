@@ -111,10 +111,31 @@ use arrow_buffer::Buffer;
 use arrow_schema::ArrowError;
 use async_trait::async_trait;
 use sedona_raster::array::RasterStructArray;
-use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoadRequest, RasterLoadResult};
+use sedona_raster::chunk_codec::{ChunkCodec, ChunkLoadRequest, FetchedChunk};
+use sedona_raster::raster_loader::RasterLoadResult;
 use sedona_raster::traits::RasterRef;
 use sedona_raster::view_entries::ViewEntries;
 use std::sync::Mutex;
+
+/// The out-db bands' chunk: an empty object the session serves
+/// ([`serve_source`]); [`RecordingLoader`] makes the pixels.
+const SOURCE: &str = "mem://tiles/source";
+
+/// Serve [`SOURCE`] from the session's object stores.
+async fn serve_source(ctx: &SedonaContext) {
+    use object_store::ObjectStoreExt;
+    let store = Arc::new(object_store::memory::InMemory::new());
+    store
+        .put(
+            &object_store::path::Path::from("source"),
+            object_store::PutPayload::new(),
+        )
+        .await
+        .unwrap();
+    ctx.ctx
+        .runtime_env()
+        .register_object_store(&url::Url::parse("mem://tiles").unwrap(), store);
+}
 
 /// Window-reading backend: each value is its flat index in the source shape.
 #[derive(Debug, Default)]
@@ -124,59 +145,47 @@ struct RecordingLoader {
 }
 
 #[async_trait]
-impl AsyncRasterLoader for RecordingLoader {
+impl ChunkCodec for RecordingLoader {
     fn name(&self) -> &str {
         "tile-test"
     }
-    fn supports_format(&self, format: Option<&str>) -> bool {
-        format == Some("tile-test")
-    }
-    async fn load(
+    async fn decode(
         &self,
-        requests: &[&RasterLoadRequest],
-    ) -> Result<Vec<RasterLoadResult>, ArrowError> {
+        req: &ChunkLoadRequest<'_>,
+        _chunk: FetchedChunk,
+    ) -> Result<RasterLoadResult, ArrowError> {
         self.load_bytes.lock().unwrap().push(
-            requests
+            req.view
+                .as_slice()
                 .iter()
-                .map(|req| {
-                    req.view
-                        .as_slice()
-                        .iter()
-                        .map(|v| v.steps as usize)
-                        .product::<usize>()
-                })
-                .sum(),
+                .map(|v| v.steps as usize)
+                .product::<usize>(),
         );
-        requests
-            .iter()
-            .map(|req| {
-                assert_eq!(req.uri, "missing://source#band=1");
+        assert_eq!(req.chunk.uri, Some(SOURCE));
 
-                self.requests.lock().unwrap().push(req.view.clone());
-                let v = req.view.as_slice();
-                let shape: Vec<i64> = v.iter().map(|axis| axis.steps).collect();
-                let count = shape.iter().product::<i64>();
-                let mut values = Vec::new();
-                for mut index in 0..count {
-                    let mut source_index = vec![0; shape.len()];
-                    for axis in (0..shape.len()).rev() {
-                        source_index[v[axis].source_axis as usize] =
-                            v[axis].start + (index % shape[axis]) * v[axis].step;
-                        index /= shape[axis];
-                    }
-                    let flat = source_index
-                        .iter()
-                        .zip(req.source_shape)
-                        .fold(0, |flat, (&index, &size)| flat * size + index);
-                    values.push(flat as u8);
-                }
-                Ok(RasterLoadResult {
-                    bytes: Buffer::from_vec(values),
-                    view: ViewEntries::identity_for_shape(&shape),
-                    source_shape: shape,
-                })
-            })
-            .collect()
+        self.requests.lock().unwrap().push(req.view.clone());
+        let v = req.view.as_slice();
+        let shape: Vec<i64> = v.iter().map(|axis| axis.steps).collect();
+        let count = shape.iter().product::<i64>();
+        let mut values = Vec::new();
+        for mut index in 0..count {
+            let mut source_index = vec![0; shape.len()];
+            for axis in (0..shape.len()).rev() {
+                source_index[v[axis].source_axis as usize] =
+                    v[axis].start + (index % shape[axis]) * v[axis].step;
+                index /= shape[axis];
+            }
+            let flat = source_index
+                .iter()
+                .zip(req.source_shape)
+                .fold(0, |flat, (&index, &size)| flat * size + index);
+            values.push(flat as u8);
+        }
+        Ok(RasterLoadResult {
+            bytes: Buffer::from_vec(values),
+            view: ViewEntries::identity_for_shape(&shape),
+            source_shape: shape,
+        })
     }
 }
 
@@ -189,13 +198,14 @@ async fn lazy_context() -> (SedonaContext, Arc<RecordingLoader>) {
         .await
         .unwrap();
     let loader = Arc::new(RecordingLoader::default());
-    ctx.register_raster_loader(loader.clone());
+    ctx.register_chunk_codec(loader.clone());
+    serve_source(&ctx).await;
     let raster = RasterSpec::d2(5, 3)
         .crs(None)
         .band(BandDataType::UInt8)
         .name("values")
         .nodata(255u8)
-        .outdb("missing://source#band=1", Some("tile-test"))
+        .outdb(SOURCE, Some(r#"["tile-test"]"#))
         .build();
     let schema = Arc::new(Schema::new(vec![SedonaType::Raster
         .to_storage_field("rast", false)
@@ -233,7 +243,7 @@ async fn scalar_lists_and_unnested_tiles_do_not_load_pixels() {
         assert_eq!(band.nodata(), Some([255u8].as_slice()));
         assert_eq!(band.view().as_slice()[0].start, 2);
         assert_eq!(band.view().as_slice()[1].start, 2);
-        assert_eq!(band.outdb_format(), Some("tile-test"));
+        assert_eq!(band.codecs(), Some(r#"["tile-test"]"#));
 
         let sql = format!(
             "SELECT RS_Width(t.tile) FROM (SELECT UNNEST(RS_LazyTile(rast, {args})) t FROM r)"
@@ -622,11 +632,12 @@ async fn nd_retiling_and_padding_use_composed_cached_views() {
     use sedona_raster::traits::{BandOverrides, Override};
     let ctx = SedonaContext::new_local_interactive().await.unwrap();
     let loader = Arc::new(RecordingLoader::default());
-    ctx.register_raster_loader(loader.clone());
+    ctx.register_chunk_codec(loader.clone());
+    serve_source(&ctx).await;
     let source = RasterSpec::nd(&["time", "y", "x"], &[3, 4, 5])
         .crs(None)
         .band(BandDataType::UInt8)
-        .outdb("missing://source#band=1", Some("tile-test"))
+        .outdb(SOURCE, Some(r#"["tile-test"]"#))
         .build();
     register_raster(&ctx, "full_source", source.clone());
     let warm = ctx
@@ -781,7 +792,7 @@ async fn gdal_default_cache_preserves_lazy_tile_descriptions_and_values() {
     })
     .unwrap();
     let ctx = SedonaContext::new_local_interactive().await.unwrap();
-    // Keep default caching and the context's real GdalLoader.
+    // Keep default caching and the context's real GdalCodec.
     let metadata = ctx
         .sql(&format!(
             "SELECT RS_FromPath('{}') AS rast",

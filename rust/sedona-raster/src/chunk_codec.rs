@@ -38,13 +38,13 @@ use arrow_schema::ArrowError;
 use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion_execution::object_store::ObjectStoreRegistry;
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt};
 use object_store::path::Path as ObjectPath;
 use object_store::{GetOptions, GetResult, ObjectStore};
 use sedona_schema::raster::BandDataType;
 use url::Url;
 
-use crate::chunk::{BandChunk, ETAG_CHECKSUM_PREFIX, decode_chunk};
+use crate::chunk::{BandChunk, ETAG_CHECKSUM_PREFIX, decode_chunk, fill_buffer};
 use crate::fetch_limits::{ByteReservation, FetchLimits};
 use crate::raster_loader::RasterLoadResult;
 use crate::view_entries::ViewEntries;
@@ -96,6 +96,14 @@ pub trait ChunkCodec: Send + Sync + fmt::Debug {
         req: &ChunkLoadRequest<'_>,
         chunk: FetchedChunk,
     ) -> Result<RasterLoadResult, ArrowError>;
+
+    /// Whether a band with a `fill_value` whose chunk is a whole object that
+    /// does not exist is all fill, as a chunk a Zarr writer left out is. A
+    /// codec whose chunk is a file or an array's metadata keeps the default:
+    /// that object missing is an error.
+    fn missing_object_is_fill(&self) -> bool {
+        false
+    }
 }
 
 /// The session's means of reading objects: its object stores, resolved by
@@ -385,7 +393,8 @@ impl<T> Drop for AbortOnDrop<T> {
 
 /// Fetch `chunks`, at most [`READ_AHEAD`] ahead of the one the caller is
 /// working on, yielding each with its index in `chunks` as it arrives,
-/// whatever the order. The caller decodes one chunk at a time between
+/// whatever the order, each with its own result so that the caller can
+/// tell which chunk failed. The caller decodes one chunk at a time between
 /// polls and drops it when done.
 ///
 /// While the caller decodes, the fetches already started go on (each runs
@@ -398,7 +407,7 @@ impl<T> Drop for AbortOnDrop<T> {
 pub fn fetch_ahead<'a>(
     io: &'a ChunkIo,
     chunks: Vec<BandChunk<'a>>,
-) -> impl Stream<Item = Result<(usize, FetchedChunk), ArrowError>> + 'a {
+) -> impl Stream<Item = (usize, Result<FetchedChunk, ArrowError>)> + 'a {
     // Futures do nothing until polled, so building them all up front
     // starts no fetch early.
     let fetches: Vec<_> = chunks
@@ -414,8 +423,8 @@ async fn fetch_indexed(
     io: &ChunkIo,
     idx: usize,
     chunk: BandChunk<'_>,
-) -> Result<(usize, FetchedChunk), ArrowError> {
-    io.fetch(&chunk).await.map(|fetched| (idx, fetched))
+) -> (usize, Result<FetchedChunk, ArrowError>) {
+    (idx, io.fetch(&chunk).await)
 }
 
 /// The `offset..offset + size` range of a validated chunk, if it has one.
@@ -459,7 +468,9 @@ fn parse_uri(uri: &str) -> Result<Url, ArrowError> {
 /// name it ([`fetch_ahead`]: a few ahead of the one being decoded, under
 /// the session's limits), and each of those bands is decoded from it in
 /// turn, one decode at a time, in the order the chunks arrive. A chunk's
-/// reservation goes once its last band is decoded.
+/// reservation goes once its last band is decoded. A band with a
+/// `fill_value` whose chunk is a whole object that does not exist is all
+/// fill if its codec says so ([`ChunkCodec::missing_object_is_fill`]).
 pub async fn load(
     io: &ChunkIo,
     reqs: &[(&dyn ChunkCodec, &ChunkLoadRequest<'_>)],
@@ -488,10 +499,23 @@ pub async fn load(
 
     let mut results: Vec<Option<RasterLoadResult>> = reqs.iter().map(|_| None).collect();
     let mut fetched = std::pin::pin!(fetch_ahead(io, chunks));
-    while let Some((idx, chunk)) = fetched.try_next().await? {
-        for &req_idx in &members[idx] {
-            let (codec, req) = reqs[req_idx];
-            results[req_idx] = Some(codec.decode(req, chunk.clone()).await?);
+    while let Some((idx, chunk)) = fetched.next().await {
+        match chunk {
+            Ok(chunk) => {
+                for &req_idx in &members[idx] {
+                    let (codec, req) = reqs[req_idx];
+                    results[req_idx] = Some(codec.decode(req, chunk.clone()).await?);
+                }
+            }
+            Err(e) => {
+                for &req_idx in &members[idx] {
+                    let (codec, req) = reqs[req_idx];
+                    if !codec.missing_object_is_fill() || !reads_as_fill(req, &e) {
+                        return Err(e);
+                    }
+                    results[req_idx] = Some(fill(req)?);
+                }
+            }
         }
     }
     Ok(results
@@ -510,6 +534,10 @@ pub struct StandardCodecs;
 impl ChunkCodec for StandardCodecs {
     fn name(&self) -> &str {
         "standard"
+    }
+
+    fn missing_object_is_fill(&self) -> bool {
+        true
     }
 
     /// Decode on the blocking pool, then let the chunk's reservation go.
@@ -542,6 +570,37 @@ impl ChunkCodec for StandardCodecs {
             view: req.view.clone(),
         })
     }
+}
+
+/// As in Zarr, a band with a `fill_value` whose chunk is a whole object
+/// that does not exist holds only fill: writers leave out chunks that
+/// would be all fill.
+fn reads_as_fill(req: &ChunkLoadRequest<'_>, e: &ArrowError) -> bool {
+    let whole_object = req.chunk.inline.is_none() && req.chunk.size.is_none();
+    whole_object && req.fill_value.is_some() && is_not_found(e)
+}
+
+/// The request's band, all fill.
+fn fill(req: &ChunkLoadRequest<'_>) -> Result<RasterLoadResult, ArrowError> {
+    let decoded = fill_buffer(req.source_shape, req.data_type, req.fill_value)
+        .map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?;
+    Ok(RasterLoadResult {
+        bytes: decoded,
+        source_shape: req.source_shape.to_vec(),
+        view: req.view.clone(),
+    })
+}
+
+/// Whether a read failed because the object does not exist.
+pub fn is_not_found(e: &ArrowError) -> bool {
+    matches!(
+        e,
+        ArrowError::ExternalError(source)
+            if matches!(
+                source.downcast_ref::<object_store::Error>(),
+                Some(object_store::Error::NotFound { .. })
+            )
+    )
 }
 
 #[cfg(test)]
@@ -1171,6 +1230,49 @@ mod tests {
         drop(held);
         let err = whole.await.unwrap_err().to_string();
         assert!(err.contains("changed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_whole_object_with_a_fill_value_loads_as_fill() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("c/0/0");
+        let missing = missing.to_str().unwrap();
+        let io = ChunkIo::new(
+            Arc::new(DefaultObjectStoreRegistry::new()),
+            FetchLimits::default(),
+        );
+        let view = ViewEntries::identity_for_shape(&[2, 2]);
+        let req = ChunkLoadRequest {
+            chunk: BandChunk::whole_object(missing),
+            codecs: r#"[{"name":"bytes","configuration":{"endian":"little"}}]"#,
+            dim_names: &["y", "x"],
+            source_shape: &[2, 2],
+            view: &view,
+            data_type: BandDataType::UInt16,
+            fill_value: Some(&[7, 0]),
+        };
+        let results = load(&io, &[(&StandardCodecs, &req)]).await.unwrap();
+        assert_eq!(results[0].bytes.as_slice(), [7, 0].repeat(4).as_slice());
+
+        // Without a fill value, or for a byte range, a missing object is
+        // an error.
+        let no_fill = ChunkLoadRequest {
+            fill_value: None,
+            ..req
+        };
+        assert!(load(&io, &[(&StandardCodecs, &no_fill)]).await.is_err());
+        let range = ChunkLoadRequest {
+            chunk: BandChunk {
+                offset: Some(0),
+                size: Some(8),
+                ..BandChunk::whole_object(missing)
+            },
+            ..req
+        };
+        assert!(load(&io, &[(&StandardCodecs, &range)]).await.is_err());
+        // So is a file missing for a codec that reads whole files.
+        let file_codec = NamedCodec("test.container");
+        assert!(load(&io, &[(&file_codec, &req)]).await.is_err());
     }
 
     #[derive(Debug)]

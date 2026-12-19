@@ -194,8 +194,9 @@ def test_read_geotiff_outdb_from_directory_with_spaces(con, tmp_path):
     outdb.to_view("geotiff_space_path", overwrite=True)
     raster = outdb.to_arrow_table()["raster"][0].as_py()
     band = raster.bands[0]
-    assert "folder with spaces" in band.outdb_uri
-    assert band.outdb_uri.endswith("pixels.tif#band=1")
+    assert "folder with spaces" in band.chunk["uri"]
+    assert band.chunk["uri"].endswith("pixels.tif")
+    assert band.codecs == '[{"configuration":{"band":1},"name":"sedona.gdal"}]'
     assert len(band.source_data) == 0
 
     loaded = con.sql(

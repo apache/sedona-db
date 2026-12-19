@@ -462,10 +462,12 @@ pub fn assert_raster_equal(raster1: &impl RasterRef, raster2: &impl RasterRef) {
             band2.nodata(),
             "Band nodata values do not match"
         );
+        assert_eq!(band1.codecs(), band2.codecs(), "Band codecs do not match");
+        assert_eq!(band1.chunk(), band2.chunk(), "Band chunks do not match");
         assert_eq!(
-            band1.outdb_uri(),
-            band2.outdb_uri(),
-            "Band outdb URIs do not match"
+            band1.fill_value(),
+            band2.fill_value(),
+            "Band fill values do not match"
         );
 
         assert_eq!(
@@ -534,7 +536,7 @@ mod tests {
             assert_eq!(band.data_type(), BandDataType::UInt16);
             assert_eq!(band.nodata(), Some(&[0u8, 0u8][..]));
             assert!(band.is_indb());
-            assert_eq!(band.outdb_uri(), None);
+            assert_eq!(band.chunk(), None);
 
             let band_data = band.nd_buffer().unwrap().as_contiguous().unwrap();
             let expected_pixel_count = (i + 1) * (i + 2); // width * height

@@ -6258,8 +6258,11 @@ dependencies = [
  "async-trait",
  "criterion",
  "datafusion-common",
+ "datafusion-execution",
  "datafusion-expr",
+ "futures",
  "geo-traits",
+ "object_store",
  "rstest",
  "sedona-common",
  "sedona-expr",
@@ -6271,6 +6274,7 @@ dependencies = [
  "sedona-tg",
  "serde_json",
  "tokio",
+ "url",
  "wkb",
 ]
 

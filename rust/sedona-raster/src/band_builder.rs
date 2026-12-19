@@ -31,6 +31,7 @@ use arrow_schema::DataType;
 use sedona_schema::raster::RasterSchema;
 
 use crate::builder::StartBandArgs;
+use crate::chunk::BandChunk;
 use crate::error::RasterError;
 
 /// Maximum byte length of an inline `BinaryViewArray` view. Views this short
@@ -123,8 +124,9 @@ pub struct BandArrayBuilder {
     // the canonical representation of an identity view. `true` means the row
     // carries an explicit view in the four parallel value builders.
     view_validity: Vec<bool>,
-    outdb_uri: StringBuilder,
-    outdb_format: StringViewBuilder,
+    codecs: StringViewBuilder,
+    chunk: ChunkArrayBuilder,
+    fill_value: BinaryBuilder,
     data: BinaryViewBuilder,
 
     // Track band data count at the start of each band for finish_band validation.
@@ -154,8 +156,9 @@ impl BandArrayBuilder {
             view_steps_values: Int64Builder::with_capacity(capacity * 2),
             view_offsets: vec![0],
             view_validity: Vec::with_capacity(capacity),
-            outdb_uri: StringBuilder::with_capacity(capacity, capacity),
-            outdb_format: StringViewBuilder::with_capacity(capacity),
+            codecs: StringViewBuilder::with_capacity(capacity),
+            chunk: ChunkArrayBuilder::new(capacity),
+            fill_value: BinaryBuilder::with_capacity(capacity, capacity),
             data: BinaryViewBuilder::with_capacity(capacity),
 
             data_count_at_start: 0,
@@ -192,9 +195,13 @@ impl BandArrayBuilder {
             view,
             data_type,
             nodata,
-            outdb_uri,
-            outdb_format,
+            codecs,
+            chunk,
+            fill_value,
         } = args;
+        if let Some(chunk) = &chunk {
+            chunk.validate()?;
+        }
 
         // A caller-supplied view is validated against source_shape. An identity
         // view falls through to the null-sentinel storage path below (identical
@@ -261,14 +268,7 @@ impl BandArrayBuilder {
                 self.view_offsets.push(next);
                 self.view_validity.push(true);
 
-                match outdb_uri {
-                    Some(uri) => self.outdb_uri.append_value(uri),
-                    None => self.outdb_uri.append_null(),
-                }
-                match outdb_format {
-                    Some(format) => self.outdb_format.append_value(format),
-                    None => self.outdb_format.append_null(),
-                }
+                self.append_pointer(codecs, chunk, fill_value);
 
                 self.data_count_at_start = self.data.len();
 
@@ -328,17 +328,7 @@ impl BandArrayBuilder {
         self.view_offsets.push(next);
         self.view_validity.push(false);
 
-        // OutDb URI
-        match outdb_uri {
-            Some(uri) => self.outdb_uri.append_value(uri),
-            None => self.outdb_uri.append_null(),
-        }
-
-        // OutDb format
-        match outdb_format {
-            Some(format) => self.outdb_format.append_value(format),
-            None => self.outdb_format.append_null(),
-        }
+        self.append_pointer(codecs, chunk, fill_value);
 
         self.data_count_at_start = self.data.len();
 
@@ -347,6 +337,18 @@ impl BandArrayBuilder {
             dim_names.iter().map(|s| s.to_string()).collect(),
             source_shape.to_vec(),
         ))
+    }
+
+    /// Append the band's out-db pointer: its codecs, chunk and fill value.
+    fn append_pointer(
+        &mut self,
+        codecs: Option<&str>,
+        chunk: Option<BandChunk<'_>>,
+        fill_value: Option<&[u8]>,
+    ) {
+        self.codecs.append_option(codecs);
+        self.chunk.append(chunk);
+        self.fill_value.append_option(fill_value);
     }
 
     /// Append the current band's data as a **zero-copy** view into an
@@ -479,11 +481,73 @@ impl BandArrayBuilder {
             Arc::new(self.datatype.finish()),
             Arc::new(self.nodata.finish()),
             Arc::new(view_list),
-            Arc::new(self.outdb_uri.finish()),
-            Arc::new(self.outdb_format.finish()),
+            Arc::new(self.codecs.finish()),
+            Arc::new(self.chunk.finish()?),
+            Arc::new(self.fill_value.finish()),
             Arc::new(self.data.finish()),
         ];
         Ok(StructArray::new(band_fields, band_arrays, None))
+    }
+}
+
+/// Column builders for the band's `chunk` struct, one row per band. A null
+/// row (an in-memory band) appends nulls to every child.
+struct ChunkArrayBuilder {
+    uri: StringViewBuilder,
+    offset: Int64Builder,
+    size: Int64Builder,
+    content_type: StringViewBuilder,
+    checksum: StringViewBuilder,
+    inline: BinaryViewBuilder,
+    validity: Vec<bool>,
+}
+
+impl ChunkArrayBuilder {
+    fn new(capacity: usize) -> Self {
+        Self {
+            uri: StringViewBuilder::with_capacity(capacity),
+            offset: Int64Builder::with_capacity(capacity),
+            size: Int64Builder::with_capacity(capacity),
+            content_type: StringViewBuilder::with_capacity(capacity),
+            checksum: StringViewBuilder::with_capacity(capacity),
+            inline: BinaryViewBuilder::with_capacity(capacity),
+            validity: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn append(&mut self, chunk: Option<BandChunk<'_>>) {
+        let chunk_ref = chunk.as_ref();
+        self.uri.append_option(chunk_ref.and_then(|c| c.uri));
+        self.offset.append_option(chunk_ref.and_then(|c| c.offset));
+        self.size.append_option(chunk_ref.and_then(|c| c.size));
+        // Always null: the band's codecs alone decide decoding.
+        self.content_type.append_null();
+        self.checksum
+            .append_option(chunk_ref.and_then(|c| c.checksum));
+        self.inline.append_option(chunk_ref.and_then(|c| c.inline));
+        self.validity.push(chunk.is_some());
+    }
+
+    fn finish(mut self) -> Result<StructArray, RasterError> {
+        let DataType::Struct(fields) = RasterSchema::chunk_type() else {
+            return Err(RasterError::Invalid(
+                "Expected struct type for chunk".to_string(),
+            ));
+        };
+        let nulls = if self.validity.iter().all(|&b| b) {
+            None
+        } else {
+            Some(NullBuffer::from_iter(self.validity.iter().copied()))
+        };
+        let children: Vec<ArrayRef> = vec![
+            Arc::new(self.uri.finish()),
+            Arc::new(self.offset.finish()),
+            Arc::new(self.size.finish()),
+            Arc::new(self.content_type.finish()),
+            Arc::new(self.checksum.finish()),
+            Arc::new(self.inline.finish()),
+        ];
+        Ok(StructArray::try_new(fields, children, nulls)?)
     }
 }
 

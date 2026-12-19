@@ -97,7 +97,7 @@ use sedona_query_planner::{
 use sedona_raster::chunk_cache::{InMemoryChunkCache, RasterChunkCache};
 use sedona_raster::chunk_codec::ChunkCodec;
 use sedona_raster::io_budget::RasterIoBudget;
-use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoaderConfig, RasterLoaderRegistry};
+use sedona_raster::raster_loader::{RasterLoaderConfig, RasterLoaderRegistry};
 
 /// Sedona SessionContext wrapper
 ///
@@ -109,11 +109,11 @@ pub struct SedonaContext {
     pub ctx: SessionContext,
     catalogs: Arc<SedonaCatalogRegistry>,
     functions: RwLock<FunctionSet>,
-    /// Per-session registry of async raster byte loaders, keyed by
-    /// `outdb_format`. Held behind an `Arc<RwLock<…>>` so the registered
+    /// Per-session registry of chunk codecs, dispatched by a band's first
+    /// codec name. Held behind an `Arc<RwLock<…>>` so the registered
     /// `RS_EnsureLoaded` UDF instance and any extension crates' `register(&ctx)`
     /// entry points observe the same map. See
-    /// [`SedonaContext::register_raster_loader`].
+    /// [`SedonaContext::register_chunk_codec`].
     raster_loader_registry: Arc<RwLock<RasterLoaderRegistry>>,
     /// Per-session cache of loaded OutDb band bytes, shared with the
     /// `RS_EnsureLoaded` UDF through the same config extension as the
@@ -429,14 +429,14 @@ impl SedonaContext {
         // registry reachable at the UDF's invocation site. Mirrors how
         // `SedonaRuntime` works inside `SedonaOptions`.
         //
-        // Writes through `SedonaContext::register_raster_loader` (which
+        // Writes through `SedonaContext::register_chunk_codec` (which
         // mutates the Arc held in `out.raster_loader_registry`) are immediately
         // visible to UDF reads through this config extension because
         // both handles share the same `RwLock`.
         //
-        // The same extension carries the session's I/O budget, which the GDAL
-        // loader registered below also draws on, so `RS_FromPath`'s header
-        // opens and the loader's pixel reads are capped together.
+        // The same extension carries the session's I/O budget, which caps
+        // `RS_FromPath`'s header opens, and the fetch limits every chunk
+        // read goes through.
         //
         // `install` sizes the budget and the cache from
         // `sedona.raster.gdal_open_concurrency` and `sedona.raster.cache_max_bytes`
@@ -464,16 +464,10 @@ impl SedonaContext {
         out.ctx
             .register_udf(ScalarUDF::new_from_impl(RsEnsureLoaded::new()));
 
-        // Register the GDAL raster byte loader. `sedona-raster-gdal` is a
-        // mandatory dep on `sedona`, but libgdal itself is dlopen'd
-        // lazily by `sedona-gdal` (workspace-default-features = false),
-        // so this registration is safe on systems without libgdal —
-        // the loader's `load()` call will surface a clean "libgdal not
-        // found" error when first invoked, but registration and import
-        // succeed regardless.
-        out.register_raster_loader(Arc::new(
-            sedona_raster_gdal::GdalLoader::new().with_budget(out.raster_io_budget.clone()),
-        ));
+        // The container codecs. libgdal is dlopen'd lazily by `sedona-gdal`
+        // (workspace-default-features = false), so registering the GDAL
+        // codec is safe on systems without libgdal: its first load surfaces
+        // a clean "libgdal not found" error.
         out.register_chunk_codec(Arc::new(sedona_raster_gdal::GdalCodec::new()));
         // `sedona.zarr` reads its array's chunks while decoding, through the
         // session's stores and request slots but its own byte budget.
@@ -537,28 +531,6 @@ impl SedonaContext {
         self.register_aggregate_udfs(sedona_s2geography::register::aggregate_udfs().into_iter())?;
 
         Ok(())
-    }
-
-    /// Register an async raster byte loader under a `format` key.
-    ///
-    /// Each loader declares the band `outdb_format` values it handles via
-    /// `AsyncRasterLoader::supports_format`. At query time the
-    /// `RS_EnsureLoaded` UDF matches each OutDb band's format against the
-    /// registered loaders (most-recently-registered first) and dispatches
-    /// the byte fetch through the first that accepts it.
-    ///
-    /// Used by both compiled-in backends (`sedona-raster-gdal`, the catch-all,
-    /// registered first at bootstrap) and out-of-tree extensions
-    /// (`sedona-raster-zarr::register(&ctx)` from user code after
-    /// construction). Loaders registered later win for the formats they
-    /// claim, so registration order matters: the catch-all goes first.
-    pub fn register_raster_loader(&self, loader: Arc<dyn AsyncRasterLoader>) {
-        // Lock poisoning here would mean a previous registrant panicked
-        // mid-write — recover-by-ignoring matches how DataFusion handles
-        // session-state writes elsewhere.
-        if let Ok(mut guard) = self.raster_loader_registry.write() {
-            guard.register(loader);
-        }
     }
 
     /// Register a [`ChunkCodec`] for the codec name it reports. Bands whose
@@ -1299,6 +1271,7 @@ mod tests {
     use datafusion::{assert_batches_eq, datasource::file_format::csv::CsvFormatFactory};
     use sedona_datasource::spec::{Object, OpenReaderArgs};
     use sedona_geometry::types::Edges;
+    use sedona_raster::chunk::BandChunk;
     use sedona_schema::{crs::deserialize_crs, datatypes::SedonaType, schema::SedonaSchema};
     use sedona_testing::data::test_geoparquet;
     use tempfile::tempdir;
@@ -1424,57 +1397,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn outdb_registry_has_gdal_at_bootstrap_and_accepts_runtime_registration() {
+    async fn codec_registry_has_the_containers_at_bootstrap_and_accepts_runtime_registration() {
         use arrow_buffer::Buffer;
-        use sedona_raster::raster_loader::{
-            AsyncRasterLoader, RasterLoadRequest, RasterLoadResult,
-        };
+        use sedona_raster::chunk_codec::{ChunkCodec, ChunkLoadRequest, FetchedChunk};
+        use sedona_raster::raster_loader::RasterLoadResult;
 
-        let ctx = SedonaContext::new();
-        // GDAL is the catch-all backend, registered at bootstrap: it resolves
-        // any format, including the unset `None` that RS_FromPath emits.
-        // Extension backends like Zarr add themselves later via
-        // `register_raster_loader`.
-        {
+        let name_for = |ctx: &SedonaContext, codec: &str| {
             let reg = ctx.raster_loader_registry.read().unwrap();
-            let loader = reg
-                .get(None)
-                .expect("fresh SedonaContext should register the GDAL backend at bootstrap");
-            assert_eq!(loader.name(), "gdal");
-        }
+            reg.codec_for(&format!(r#"[{{"name":"{codec}"}}]"#))
+                .unwrap()
+                .name()
+                .to_string()
+        };
+        let ctx = SedonaContext::new();
+        // The container codecs are registered at bootstrap; any other codec
+        // decodes with the standard codecs.
+        assert_eq!(name_for(&ctx, "sedona.gdal"), "sedona.gdal");
+        assert_eq!(name_for(&ctx, "sedona.zarr"), "sedona.zarr");
+        assert_eq!(name_for(&ctx, "mock"), "standard");
 
         // Mock runtime registration on top of the bootstrap state.
         #[derive(Debug)]
         struct MockLoader;
         #[async_trait]
-        impl AsyncRasterLoader for MockLoader {
+        impl ChunkCodec for MockLoader {
             fn name(&self) -> &str {
                 "mock"
             }
-            fn supports_format(&self, format: Option<&str>) -> bool {
-                format == Some("mock")
-            }
-            async fn load(
+            async fn decode(
                 &self,
-                reqs: &[&RasterLoadRequest],
-            ) -> std::result::Result<Vec<RasterLoadResult>, arrow_schema::ArrowError> {
-                Ok(reqs
-                    .iter()
-                    .map(|req| {
-                        RasterLoadResult::unresolved(Buffer::from_vec(Vec::<u8>::new()), req)
-                    })
-                    .collect())
+                req: &ChunkLoadRequest<'_>,
+                _chunk: FetchedChunk,
+            ) -> std::result::Result<RasterLoadResult, arrow_schema::ArrowError> {
+                Ok(RasterLoadResult {
+                    bytes: Buffer::from_vec(Vec::<u8>::new()),
+                    source_shape: req.source_shape.to_vec(),
+                    view: req.view.clone(),
+                })
             }
         }
-        ctx.register_raster_loader(Arc::new(MockLoader));
-        {
-            let reg = ctx.raster_loader_registry.read().unwrap();
-            // The mock wins for its own format (most-recently-registered)...
-            assert_eq!(reg.get(Some("mock")).unwrap().name(), "mock");
-            // ...while everything else, including the unset `None`, still
-            // falls through to the GDAL catch-all.
-            assert_eq!(reg.get(None).unwrap().name(), "gdal");
-        }
+        ctx.register_chunk_codec(Arc::new(MockLoader));
+        assert_eq!(name_for(&ctx, "mock"), "mock");
+        assert_eq!(name_for(&ctx, "sedona.gdal"), "sedona.gdal");
+        assert_eq!(name_for(&ctx, "unclaimed"), "standard");
 
         // RS_EnsureLoaded is registered as a UDF at session bootstrap.
         let udf = ctx
@@ -1497,9 +1462,8 @@ mod tests {
         use datafusion::arrow::util::pretty::pretty_format_batches;
         use datafusion::datasource::MemTable;
         use sedona_raster::builder::{RasterBuilder, StartBandArgs};
-        use sedona_raster::raster_loader::{
-            AsyncRasterLoader, RasterLoadRequest, RasterLoadResult,
-        };
+        use sedona_raster::chunk_codec::{ChunkCodec, ChunkLoadRequest, FetchedChunk};
+        use sedona_raster::raster_loader::RasterLoadResult;
         use sedona_schema::datatypes::SedonaType;
         use sedona_schema::raster::BandDataType;
         use std::sync::Mutex;
@@ -1508,29 +1472,26 @@ mod tests {
         /// correctly sized zero buffers.
         #[derive(Debug, Default)]
         struct CountingLoader {
-            calls: Mutex<Vec<usize>>,
+            decodes: Mutex<usize>,
         }
         #[async_trait]
-        impl AsyncRasterLoader for CountingLoader {
+        impl ChunkCodec for CountingLoader {
             fn name(&self) -> &str {
                 "mock"
             }
-            fn supports_format(&self, format: Option<&str>) -> bool {
-                format == Some("mock")
-            }
-            async fn load(
+            async fn decode(
                 &self,
-                reqs: &[&RasterLoadRequest],
-            ) -> std::result::Result<Vec<RasterLoadResult>, arrow_schema::ArrowError> {
-                self.calls.lock().unwrap().push(reqs.len());
-                Ok(reqs
-                    .iter()
-                    .map(|req| {
-                        let elements: i64 = req.source_shape.iter().product();
-                        let len = elements as usize * req.data_type.byte_size();
-                        RasterLoadResult::unresolved(Buffer::from_vec(vec![0u8; len]), req)
-                    })
-                    .collect())
+                req: &ChunkLoadRequest<'_>,
+                _chunk: FetchedChunk,
+            ) -> std::result::Result<RasterLoadResult, arrow_schema::ArrowError> {
+                *self.decodes.lock().unwrap() += 1;
+                let elements: i64 = req.source_shape.iter().product();
+                let len = elements as usize * req.data_type.byte_size();
+                Ok(RasterLoadResult {
+                    bytes: Buffer::from_vec(vec![0u8; len]),
+                    source_shape: req.source_shape.to_vec(),
+                    view: req.view.clone(),
+                })
             }
         }
 
@@ -1538,7 +1499,9 @@ mod tests {
         // rules (`new()` only wraps an existing SessionContext).
         let ctx = SedonaContext::new_local_interactive().await.unwrap();
         let loader = Arc::new(CountingLoader::default());
-        ctx.register_raster_loader(loader.clone());
+        ctx.register_chunk_codec(loader.clone());
+        let uris: Vec<String> = (0..6).map(|i| format!("mock://tile/{i}")).collect();
+        serve_empty_objects(&ctx, &uris).await;
 
         // Six 16 × 16 UInt8 OutDb rasters: 256 bytes each once loaded. Each
         // has its own URI: identical requests are deduplicated within a
@@ -1555,8 +1518,8 @@ mod tests {
             )
             .unwrap();
             b.start_band(StartBandArgs {
-                outdb_uri: Some(&uri),
-                outdb_format: Some("mock"),
+                chunk: Some(BandChunk::whole_object(&uri)),
+                codecs: Some(r#"["mock"]"#),
                 ..StartBandArgs::new(&["y", "x"], &[16, 16], BandDataType::UInt8)
             })
             .unwrap();
@@ -1614,8 +1577,8 @@ mod tests {
             .unwrap();
         let rows: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
         assert_eq!(rows, vec![2, 2, 2]);
-        // Each slice reaches the loader as one bundled call carrying its rows.
-        assert_eq!(*loader.calls.lock().unwrap(), vec![2, 2, 2]);
+        // Every band is decoded once.
+        assert_eq!(*loader.decodes.lock().unwrap(), 6);
     }
 
     #[tokio::test]
@@ -2481,8 +2444,32 @@ mod tests {
     }
 
     /// Builds a one-row table `t(rast)` whose raster has one OutDb band
-    /// served by `format`, registered on `ctx`.
-    async fn register_outdb_table(ctx: &SedonaContext, uri: &str, format: &str) {
+    /// served by `codec`, registered on `ctx`.
+    /// Serve each of `uris` from the session's object stores as an empty
+    /// object, for mock codecs that decode from the request alone.
+    async fn serve_empty_objects(ctx: &SedonaContext, uris: &[impl AsRef<str>]) {
+        use object_store::ObjectStoreExt;
+        let mut stores = std::collections::HashMap::new();
+        for uri in uris {
+            let url = url::Url::parse(uri.as_ref()).unwrap();
+            let base = url::Url::parse(&format!("{}://{}", url.scheme(), url.authority())).unwrap();
+            let store = stores.entry(base.clone()).or_insert_with(|| {
+                let store = Arc::new(object_store::memory::InMemory::new());
+                ctx.ctx
+                    .runtime_env()
+                    .register_object_store(&base, Arc::clone(&store) as _);
+                store
+            });
+            let path = object_store::path::Path::from_url_path(url.path()).unwrap();
+            store
+                .put(&path, object_store::PutPayload::new())
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn register_outdb_table(ctx: &SedonaContext, uri: &str, codec: &str) {
+        serve_empty_objects(ctx, &[uri]).await;
         use arrow_array::RecordBatch;
         use sedona_raster::builder::{RasterBuilder, StartBandArgs};
         use sedona_schema::raster::BandDataType;
@@ -2492,8 +2479,8 @@ mod tests {
             .unwrap();
         b.start_band(StartBandArgs {
             name: Some("band0"),
-            outdb_uri: Some(uri),
-            outdb_format: Some(format),
+            chunk: Some(BandChunk::whole_object(uri)),
+            codecs: Some(&format!(r#"["{codec}"]"#)),
             ..StartBandArgs::new(&["y", "x"], &[4, 8], BandDataType::UInt8)
         })
         .unwrap();
@@ -2547,9 +2534,8 @@ mod tests {
     #[tokio::test]
     async fn rs_ensureloaded_serves_repeated_queries_from_the_chunk_cache() {
         use arrow_buffer::Buffer;
-        use sedona_raster::raster_loader::{
-            AsyncRasterLoader, RasterLoadRequest, RasterLoadResult,
-        };
+        use sedona_raster::chunk_codec::{ChunkCodec, ChunkLoadRequest, FetchedChunk};
+        use sedona_raster::raster_loader::RasterLoadResult;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         /// Counts the requests it serves.
@@ -2558,29 +2544,28 @@ mod tests {
             requests: AtomicUsize,
         }
         #[async_trait]
-        impl AsyncRasterLoader for CountingLoader {
+        impl ChunkCodec for CountingLoader {
             fn name(&self) -> &str {
                 "counting"
             }
-            fn supports_format(&self, format: Option<&str>) -> bool {
-                format == Some("counting")
-            }
-            async fn load(
+            async fn decode(
                 &self,
-                reqs: &[&RasterLoadRequest],
-            ) -> std::result::Result<Vec<RasterLoadResult>, arrow_schema::ArrowError> {
-                self.requests.fetch_add(reqs.len(), Ordering::Relaxed);
-                Ok(reqs
-                    .iter()
-                    .map(|req| RasterLoadResult::unresolved(Buffer::from_vec(vec![9u8; 32]), req))
-                    .collect())
+                req: &ChunkLoadRequest<'_>,
+                _chunk: FetchedChunk,
+            ) -> std::result::Result<RasterLoadResult, arrow_schema::ArrowError> {
+                self.requests.fetch_add(1, Ordering::Relaxed);
+                Ok(RasterLoadResult {
+                    bytes: Buffer::from_vec(vec![9u8; 32]),
+                    source_shape: req.source_shape.to_vec(),
+                    view: req.view.clone(),
+                })
             }
         }
 
         let ctx = SedonaContext::new();
         let loader = Arc::new(CountingLoader::default());
-        ctx.register_raster_loader(loader.clone());
-        register_outdb_table(&ctx, "counting://a", "counting").await;
+        ctx.register_chunk_codec(loader.clone());
+        register_outdb_table(&ctx, "counting://a/chunk", "counting").await;
 
         let run = |ctx: &SedonaContext| {
             let ctx = ctx.ctx.clone();
@@ -2622,35 +2607,33 @@ mod tests {
     #[tokio::test]
     async fn a_query_planned_before_set_keeps_the_new_raster_limits() {
         use arrow_buffer::Buffer;
-        use sedona_raster::raster_loader::{
-            AsyncRasterLoader, RasterLoadRequest, RasterLoadResult,
-        };
+        use sedona_raster::chunk_codec::{ChunkCodec, ChunkLoadRequest, FetchedChunk};
+        use sedona_raster::raster_loader::RasterLoadResult;
 
         /// Serves every band with the same bytes.
         #[derive(Debug)]
         struct ConstantLoader;
         #[async_trait]
-        impl AsyncRasterLoader for ConstantLoader {
+        impl ChunkCodec for ConstantLoader {
             fn name(&self) -> &str {
                 "constant"
             }
-            fn supports_format(&self, format: Option<&str>) -> bool {
-                format == Some("constant")
-            }
-            async fn load(
+            async fn decode(
                 &self,
-                reqs: &[&RasterLoadRequest],
-            ) -> std::result::Result<Vec<RasterLoadResult>, arrow_schema::ArrowError> {
-                Ok(reqs
-                    .iter()
-                    .map(|req| RasterLoadResult::unresolved(Buffer::from_vec(vec![9u8; 32]), req))
-                    .collect())
+                req: &ChunkLoadRequest<'_>,
+                _chunk: FetchedChunk,
+            ) -> std::result::Result<RasterLoadResult, arrow_schema::ArrowError> {
+                Ok(RasterLoadResult {
+                    bytes: Buffer::from_vec(vec![9u8; 32]),
+                    source_shape: req.source_shape.to_vec(),
+                    view: req.view.clone(),
+                })
             }
         }
 
         let ctx = SedonaContext::new();
-        ctx.register_raster_loader(Arc::new(ConstantLoader));
-        register_outdb_table(&ctx, "constant://a", "constant").await;
+        ctx.register_chunk_codec(Arc::new(ConstantLoader));
+        register_outdb_table(&ctx, "constant://a/chunk", "constant").await;
 
         // Planned under the default limits, run after both are changed.
         let planned = ctx
