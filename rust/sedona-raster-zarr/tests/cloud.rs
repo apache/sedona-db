@@ -26,13 +26,13 @@ use std::sync::Arc;
 use arrow_array::StructArray;
 use arrow_array::cast::AsArray;
 use axum::Router;
+use datafusion_execution::object_store::{DefaultObjectStoreRegistry, ObjectStoreRegistry};
 use object_store::ObjectStore;
 use sedona_raster::array::RasterStructArray;
-use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoadRequest};
+use sedona_raster::chunk_codec::{ChunkIo, ChunkLoadRequest, StandardCodecs, load};
+use sedona_raster::fetch_limits::FetchLimits;
 use sedona_raster::traits::RasterRef;
-use sedona_raster_zarr::{
-    ZarrChunkReader, ZarrLoader, object_store_for_uri, open_storage_from_uri,
-};
+use sedona_raster_zarr::{ZarrChunkReader, object_store_for_uri, open_storage_from_uri};
 use tokio::task::JoinHandle;
 use tower_http::services::ServeDir;
 
@@ -113,19 +113,26 @@ fn assert_fixture(array: &StructArray, expected: &FixtureExpectation) {
     );
 }
 
-async fn load_first_band(array: &StructArray) -> Vec<u8> {
+/// Load the first row's first band, a native chunk reference, through the
+/// standard codecs with `store` registered for `uri`'s origin.
+async fn load_first_band(array: &StructArray, uri: &str, store: Arc<dyn ObjectStore>) -> Vec<u8> {
     let rasters = RasterStructArray::try_new(array).unwrap();
     let raster = rasters.get(0).unwrap();
     let band = raster.band(0).unwrap();
     let dim_names = band.dim_names();
-    let request = RasterLoadRequest {
-        uri: band.outdb_uri().unwrap(),
+    let stores = DefaultObjectStoreRegistry::new();
+    stores.register_store(&url::Url::parse(uri).unwrap(), store);
+    let io = ChunkIo::new(Arc::new(stores), FetchLimits::default());
+    let request = ChunkLoadRequest {
+        chunk: band.chunk().unwrap(),
+        codecs: band.codecs().unwrap(),
         dim_names: &dim_names,
         source_shape: band.raw_source_shape(),
         view: band.view(),
         data_type: band.data_type(),
+        fill_value: band.fill_value(),
     };
-    let result = ZarrLoader::new().load(&[&request]).await.unwrap();
+    let result = load(&io, &[(&StandardCodecs, &request)]).await.unwrap();
     result[0].bytes.to_vec()
 }
 
@@ -254,9 +261,9 @@ async fn reads_v2_fixture_over_http() {
     let server = StaticHttpServer::start(fixture_root()).await;
     let uri = server.uri(expected.name);
     let store = object_store_for_uri(&uri).unwrap();
-    let array = read_all(&uri, store, Some(expected.raster_arrays)).await;
+    let array = read_all(&uri, Arc::clone(&store), Some(expected.raster_arrays)).await;
     assert_fixture(&array, &expected);
-    let bytes = load_first_band(&array).await;
+    let bytes = load_first_band(&array, &uri, store).await;
     let pixels = bytes
         .as_chunks::<2>()
         .0

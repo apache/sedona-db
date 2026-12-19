@@ -26,6 +26,7 @@ use std::sync::Arc;
 use sedona_schema::raster::{BandDataType, RasterSchema};
 
 use crate::band_builder::{BandArrayBuilder, BandWriter};
+use crate::chunk::BandChunk;
 use crate::error::RasterError;
 use crate::traits::{BandOverrides, BandRef, Override, RasterRef};
 use crate::view_entries::ViewEntries;
@@ -120,13 +121,18 @@ pub struct StartBandArgs<'a> {
     pub view: Option<&'a ViewEntries>,
     pub data_type: BandDataType,
     pub nodata: Option<&'a [u8]>,
-    pub outdb_uri: Option<&'a str>,
-    pub outdb_format: Option<&'a str>,
+    /// Codec list JSON for decoding the chunk (see
+    /// [`crate::chunk::parse_codecs`]).
+    pub codecs: Option<&'a str>,
+    /// Where the band's encoded bytes live. `None` for an in-memory band.
+    pub chunk: Option<BandChunk<'a>>,
+    /// One pixel of `data_type`, little-endian, that a missing chunk holds.
+    pub fill_value: Option<&'a [u8]>,
 }
 
 impl<'a> StartBandArgs<'a> {
     /// The required band descriptors; the optional fields (`name`, `view`,
-    /// `nodata`, `outdb_uri`, `outdb_format`) default to `None`. Override any of
+    /// `nodata`, `codecs`, `chunk`, `fill_value`) default to `None`. Override any of
     /// them with struct-update syntax, e.g.
     /// `StartBandArgs { nodata: Some(&nd), ..StartBandArgs::new(dims, shape, dtype) }`.
     pub fn new(dim_names: &'a [&'a str], source_shape: &'a [i64], data_type: BandDataType) -> Self {
@@ -137,8 +143,9 @@ impl<'a> StartBandArgs<'a> {
             view: None,
             data_type,
             nodata: None,
-            outdb_uri: None,
-            outdb_format: None,
+            codecs: None,
+            chunk: None,
+            fill_value: None,
         }
     }
 }
@@ -155,8 +162,6 @@ pub struct WithViewArgs<'a> {
     pub input: &'a dyn BandRef,
     pub view: &'a ViewEntries,
     pub nodata: Option<&'a [u8]>,
-    pub outdb_uri: Option<&'a str>,
-    pub outdb_format: Option<&'a str>,
 }
 
 impl RasterBuilder {
@@ -323,10 +328,8 @@ impl RasterBuilder {
 
     /// Start a new band with explicit N-D parameters.
     ///
-    /// `outdb_uri` is the *location* of the external resource (scheme is
-    /// resolved by an `ObjectStoreRegistry`). `outdb_format` is the *format*
-    /// used to interpret the bytes at that location (e.g. `"geotiff"`,
-    /// `"zarr"`). A null `outdb_format` means the band is in-memory — the
+    /// `chunk` is where an out-db band's encoded bytes live and `codecs` is
+    /// how to decode them. A null `chunk` means the band is in-memory — the
     /// band's `data` buffer is authoritative.
     ///
     /// `view` is a per-axis window of offsets/steps over `source_shape`.
@@ -378,7 +381,7 @@ impl RasterBuilder {
     ///   its backing `Buffer`); the composed view addresses the visible region
     ///   within them.
     /// - **OutDb input** → output is OutDb. The data column stays empty and the
-    ///   input's `outdb_uri` / `outdb_format` are inherited (unless overridden);
+    ///   input's `codecs`, `chunk` and `fill_value` are inherited;
     ///   the composed view lives alongside the same external pointer and loading
     ///   is deferred to whoever reads the visible bytes.
     ///
@@ -391,8 +394,6 @@ impl RasterBuilder {
             input,
             view,
             nodata,
-            outdb_uri,
-            outdb_format,
         } = args;
         // `copy_into` never composes the view, so compose the delta here:
         // `view` addresses `input`'s *visible* axes, and composing it onto
@@ -411,8 +412,9 @@ impl RasterBuilder {
                 name: name.map_or(Override::Keep, Override::Set),
                 dim_names: Some(dim_names),
                 nodata: nodata.map_or(Override::Keep, Override::Set),
-                outdb_uri: outdb_uri.map_or(Override::Keep, Override::Set),
-                outdb_format: outdb_format.map_or(Override::Keep, Override::Set),
+                codecs: Override::Keep,
+                chunk: Override::Keep,
+                fill_value: Override::Keep,
                 source_shape: None,
                 view: Override::Set(&composed),
                 data: Override::Keep,
@@ -605,7 +607,7 @@ impl RasterBuilder {
 
         // Build the flat band struct — delegated to `BandArrayBuilder`,
         // which owns all the per-band columns (name, dim_names, shape,
-        // datatype, nodata, view, outdb_uri/format, data).
+        // datatype, nodata, view, codecs, chunk, fill_value, data).
         let band_struct = self.bands.finish()?;
 
         // Build bands list
@@ -1062,11 +1064,12 @@ mod tests {
         builder.band_data_writer().append_value(&test_data);
         builder.finish_band().unwrap();
 
-        // Test OutDbRef band: an out-db location is carried as an `outdb_uri`
-        // with the SedonaDB `#band=N` fragment; the band's own `data` is empty.
+        // Test OutDbRef band: an out-db location is carried as a `chunk`
+        // with the codecs that decode it; the band's own `data` is empty.
         builder
             .start_band(StartBandArgs {
-                outdb_uri: Some("s3://mybucket/satellite_image.tif#band=2"),
+                chunk: Some(BandChunk::whole_object("s3://mybucket/satellite_image.tif")),
+                codecs: Some(r#"[{"name":"sedona.gdal","configuration":{"band":2}}]"#),
                 ..StartBandArgs::new(&["y", "x"], &[10, 10], BandDataType::Float32)
             })
             .unwrap();
@@ -1087,15 +1090,20 @@ mod tests {
         let indb_band = raster.band(0).unwrap();
         assert!(indb_band.is_indb());
         assert_eq!(indb_band.data_type(), BandDataType::UInt8);
-        assert!(indb_band.outdb_uri().is_none());
+        assert!(indb_band.chunk().is_none());
+        assert!(indb_band.codecs().is_none());
 
         // Test OutDbRef band
         let outdb_band = raster.band(1).unwrap();
         assert!(!outdb_band.is_indb());
         assert_eq!(outdb_band.data_type(), BandDataType::Float32);
         assert_eq!(
-            outdb_band.outdb_uri().unwrap(),
-            "s3://mybucket/satellite_image.tif#band=2"
+            outdb_band.chunk(),
+            Some(BandChunk::whole_object("s3://mybucket/satellite_image.tif"))
+        );
+        assert_eq!(
+            outdb_band.codecs(),
+            Some(r#"[{"name":"sedona.gdal","configuration":{"band":2}}]"#)
         );
     }
 
@@ -1995,8 +2003,6 @@ mod tests {
             input: input_band.as_ref(),
             view: &ViewEntries::new(vec![ve(0, 1, 2, 3)]),
             nodata: None,
-            outdb_uri: None,
-            outdb_format: None,
         })
         .unwrap();
         b.finish_band().unwrap();
@@ -2039,8 +2045,6 @@ mod tests {
             input: input_band.as_ref(),
             view: &ViewEntries::new(vec![ve(0, 1, 2, 4)]),
             nodata: None,
-            outdb_uri: None,
-            outdb_format: None,
         })
         .unwrap();
         b1.finish_band().unwrap();
@@ -2063,8 +2067,6 @@ mod tests {
             input: mid_band.as_ref(),
             view: &ViewEntries::new(vec![ve(0, 1, 1, 2)]),
             nodata: None,
-            outdb_uri: None,
-            outdb_format: None,
         })
         .unwrap();
         b2.finish_band().unwrap();
@@ -2088,13 +2090,14 @@ mod tests {
     fn with_view_on_outdb_input_produces_outdb_output_with_composed_view() {
         // Viewing an OutDb band doesn't need the source bytes — the output band
         // is itself OutDb, pointing at the same external resource via an
-        // inherited outdb_uri, with the composed view describing the slice.
+        // inherited chunk and codecs, with the composed view describing the
+        // slice.
         let mut b = RasterBuilder::new(1);
         b.start_raster_nd(&[0.0, 1.0, 0.0, 0.0, 0.0, -1.0], &["x"], &[8], None)
             .unwrap();
         b.start_band(StartBandArgs {
-            outdb_uri: Some("s3://bucket/file.tif#band=1"),
-            outdb_format: Some("geotiff"),
+            chunk: Some(BandChunk::whole_object("s3://bucket/file.tif")),
+            codecs: Some(r#"["geotiff"]"#),
             ..StartBandArgs::new(&["x"], &[8], BandDataType::UInt8)
         })
         .unwrap();
@@ -2117,8 +2120,6 @@ mod tests {
             input: input_band.as_ref(),
             view: &ViewEntries::new(vec![ve(0, 1, 2, 3)]),
             nodata: None,
-            outdb_uri: None,
-            outdb_format: None,
         })
         .unwrap();
         b2.finish_band().unwrap();
@@ -2133,8 +2134,11 @@ mod tests {
             !out_band.is_indb(),
             "output of OutDb-input with_view must be OutDb"
         );
-        assert_eq!(out_band.outdb_uri(), Some("s3://bucket/file.tif#band=1"));
-        assert_eq!(out_band.outdb_format(), Some("geotiff"));
+        assert_eq!(
+            out_band.chunk(),
+            Some(BandChunk::whole_object("s3://bucket/file.tif"))
+        );
+        assert_eq!(out_band.codecs(), Some(r#"["geotiff"]"#));
         // Input had identity view, so composed == supplied view verbatim.
         assert_eq!(out_band.view().as_slice(), &[ve(0, 1, 2, 3)]);
         assert_eq!(out_band.raw_source_shape(), &[8]);
@@ -2179,8 +2183,6 @@ mod tests {
             input: in_band.as_ref(),
             view: &ViewEntries::new(vec![ve(0, 0, 2, 2)]),
             nodata: None,
-            outdb_uri: None,
-            outdb_format: None,
         })
         .unwrap();
         ob.finish_band().unwrap();

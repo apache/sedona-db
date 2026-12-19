@@ -168,6 +168,10 @@ impl Codec {
     /// spelling whether or not serde_json's `preserve_order` feature is on
     /// in the build.
     pub fn to_list_json(&self) -> String {
+        codecs_json(std::slice::from_ref(self))
+    }
+
+    fn to_entry(&self) -> Value {
         let mut entry = Map::new();
         entry.insert("name".to_string(), Value::String(self.name.clone()));
         entry.insert(
@@ -177,9 +181,7 @@ impl Codec {
         if !self.must_understand {
             entry.insert("must_understand".to_string(), Value::Bool(false));
         }
-        let mut out = String::new();
-        write_canonical(&Value::Array(vec![Value::Object(entry)]), &mut out);
-        out
+        Value::Object(entry)
     }
 
     /// The optional integer configuration value `key`. Errors when it is
@@ -209,6 +211,48 @@ impl Codec {
             }),
         }
     }
+}
+
+/// The JSON text of a codec list, as stored in the band's `codecs` column:
+/// object keys sorted at every level, so equal lists have one spelling.
+pub fn codecs_json(codecs: &[Codec]) -> String {
+    let mut out = String::new();
+    write_canonical(
+        &Value::Array(codecs.iter().map(Codec::to_entry).collect()),
+        &mut out,
+    );
+    out
+}
+
+/// The decoded buffer of a chunk that holds no data: `shape` elements of
+/// `data_type`, each `fill_value` (little-endian; zero when `None`).
+pub fn fill_buffer(
+    shape: &[i64],
+    data_type: BandDataType,
+    fill_value: Option<&[u8]>,
+) -> Result<Buffer, RasterError> {
+    let element_size = data_type.byte_size();
+    let fill = match fill_value {
+        None => vec![0u8; element_size],
+        Some(fill) if fill.len() == element_size => fill.to_vec(),
+        Some(fill) => {
+            return Err(RasterError::Invalid(format!(
+                "fill value is {} bytes, but one {data_type:?} element is {element_size}",
+                fill.len()
+            )));
+        }
+    };
+    let elements = shape
+        .iter()
+        .try_fold(1usize, |n, &d| {
+            usize::try_from(d).ok().and_then(|d| n.checked_mul(d))
+        })
+        .filter(|&n| {
+            n.checked_mul(element_size)
+                .is_some_and(|b| b <= isize::MAX as usize)
+        })
+        .ok_or_else(|| RasterError::Invalid(format!("chunk shape {shape:?} is invalid")))?;
+    Ok(Buffer::from_vec(fill.repeat(elements)))
 }
 
 /// Parse a band's `codecs` JSON into its codec list.
@@ -421,6 +465,29 @@ fn zarr_data_type(data_type: BandDataType) -> DataType {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn codecs_json_is_canonical_and_round_trips() {
+        let json = r#"[{"name":"bytes","configuration":{"endian":"little"}},"gzip"]"#;
+        let codecs = super::parse_codecs(json).unwrap();
+        let canonical = super::codecs_json(&codecs);
+        assert_eq!(
+            canonical,
+            r#"[{"configuration":{"endian":"little"},"name":"bytes"},{"configuration":{},"name":"gzip"}]"#
+        );
+        assert_eq!(super::parse_codecs(&canonical).unwrap(), codecs);
+    }
+
+    #[test]
+    fn fill_buffer_repeats_the_fill_value() {
+        use sedona_schema::raster::BandDataType;
+        let buf = super::fill_buffer(&[2, 3], BandDataType::UInt16, Some(&[1, 2])).unwrap();
+        assert_eq!(buf.as_slice(), [1, 2].repeat(6).as_slice());
+        let zeros = super::fill_buffer(&[4], BandDataType::Float32, None).unwrap();
+        assert_eq!(zeros.as_slice(), [0u8; 16].as_slice());
+        assert!(super::fill_buffer(&[4], BandDataType::Float32, Some(&[1])).is_err());
+        assert!(super::fill_buffer(&[-1], BandDataType::UInt8, None).is_err());
+    }
+
     use super::*;
     use serde_json::json;
 

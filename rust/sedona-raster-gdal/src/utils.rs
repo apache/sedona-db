@@ -34,6 +34,7 @@ use arrow_schema::ArrowError;
 use sedona_common::sedona_internal_err;
 use sedona_raster::array::RasterRefImpl;
 use sedona_raster::builder::{RasterBuilder, StartBandArgs};
+use sedona_raster::chunk::{BandChunk, gdal_codecs};
 use sedona_raster::error::RasterResultExt;
 use sedona_raster::traits::RasterRef;
 use sedona_raster::view_entries::{ViewEntries, ViewEntry};
@@ -194,11 +195,13 @@ impl OutDbHeader {
 
         let (width, height) = (self.grid.width, self.grid.height);
         for (band_idx, band) in (1..).zip(&self.bands) {
-            // Out-db band: location + band selector in the `#band=N` URI; empty data.
-            let outdb_uri = format!("{path}#band={band_idx}");
+            // Out-db band: the file is the chunk and the `sedona.gdal` codec
+            // selects the band; empty data.
+            let codecs = gdal_codecs(band_idx);
             builder.start_band(StartBandArgs {
                 nodata: band.nodata.as_deref(),
-                outdb_uri: Some(&outdb_uri),
+                codecs: Some(&codecs),
+                chunk: Some(BandChunk::whole_object(path)),
                 ..StartBandArgs::new(&["y", "x"], &[height, width], band.data_type)
             })?;
             builder.band_data_writer().append_value([]);
@@ -216,6 +219,7 @@ impl OutDbHeader {
         let source_width = self.grid.width.max(0) as usize;
         let source_height = self.grid.height.max(0) as usize;
         let (block_width, block_height) = self.block_size;
+        let band_codecs: Vec<String> = (1..=self.bands.len() as i64).map(gdal_codecs).collect();
 
         for y in (0..source_height).step_by(block_height) {
             for x in (0..source_width).step_by(block_width) {
@@ -244,11 +248,11 @@ impl OutDbHeader {
                 ]);
                 let source_shape = [self.grid.height, self.grid.width];
 
-                for (band_idx, band) in (1..).zip(&self.bands) {
-                    let outdb_uri = format!("{path}#band={band_idx}");
+                for (codecs, band) in band_codecs.iter().zip(&self.bands) {
                     builder.start_band(StartBandArgs {
                         nodata: band.nodata.as_deref(),
-                        outdb_uri: Some(&outdb_uri),
+                        codecs: Some(codecs),
+                        chunk: Some(BandChunk::whole_object(path)),
                         view: Some(&view),
                         ..StartBandArgs::new(&["y", "x"], &source_shape, band.data_type)
                     })?;
@@ -652,8 +656,8 @@ pub(crate) struct BandHeader<'a> {
 /// the single-band GDAL reader ([`append_as_indb_raster`]), and RS_Clip's
 /// masked-crop output.
 ///
-/// The band is in-db (its `data` buffer is authoritative), so `outdb_uri` /
-/// `outdb_format` are `None`; out-db bands carry no pixel buffer and do not use
+/// The band is in-db (its `data` buffer is authoritative), so `chunk` /
+/// `codecs` are `None`; out-db bands carry no pixel buffer and do not use
 /// this path. An oversize (> u32 view limit) band is rejected with a descriptive
 /// error rather than a panic.
 pub(crate) fn append_band_from_buffer(
@@ -853,6 +857,7 @@ mod tests {
         BandHeader, append_as_indb_raster, append_as_outdb_raster, append_stacked_band,
         dataset_to_indb_raster,
     };
+    use sedona_raster::chunk::gdal_codecs;
 
     use arrow_array::StructArray;
     use datafusion_common::exec_datafusion_err;
@@ -1056,7 +1061,8 @@ mod tests {
 
         let band = raster.band(0).unwrap();
         assert!(!band.is_indb());
-        assert!(band.outdb_uri().unwrap().contains("test4.tiff"));
+        assert!(band.chunk().unwrap().uri.unwrap().ends_with("test4.tiff"));
+        assert_eq!(band.codecs(), Some(gdal_codecs(1).as_str()));
     }
 
     #[test]

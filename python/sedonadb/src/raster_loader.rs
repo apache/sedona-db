@@ -27,209 +27,145 @@ use pyo3::{
     Py, PyAny, Python,
 };
 use sedona_raster::{
-    raster_loader::{AsyncRasterLoader, RasterLoadRequest, RasterLoadResult},
+    chunk::parse_codecs,
+    chunk_codec::{ChunkCodec, ChunkLoadRequest, FetchedChunk},
+    raster_loader::RasterLoadResult,
     view_entries::{ViewEntries, ViewEntry},
 };
 use sedona_schema::raster::BandDataType;
 
-/// Python-backed raster loader.
+/// A chunk codec implemented in Python.
 ///
-/// This struct wraps Python callables that implement the raster loading logic.
-/// The Python class should provide:
-/// - `name() -> str`: Returns the loader name for diagnostics
-/// - `supports_format(format: Optional[str]) -> bool`: Whether this loader handles the format
-/// - `load(requests: List[PyRasterLoadRequest]) -> List[PyRasterLoadResult]`: Load the raster data
+/// Wraps the callables of a Python `RasterLoader`:
+/// - `name() -> str`: the codec name it decodes; bands whose `codecs` start
+///   with that name decode through it
+/// - `decode(request: PyRasterLoadRequest, data: bytes) -> PyRasterLoadResult`:
+///   called once per band with the band's chunk bytes, already fetched
+///   through the session's object stores
 #[derive(Debug)]
 pub struct PyRasterLoader {
-    /// Cached loader name (called once at construction)
+    /// The codec name, read once at construction.
     name: String,
-    /// Python callable that checks if a format is supported
-    py_supports_format: Py<PyAny>,
-    /// Python callable that loads raster data
-    py_load: Py<PyAny>,
+    /// Python callable that decodes one band's chunk. Shared, so an async
+    /// worker can hand it to the blocking pool without taking the GIL.
+    py_decode: Arc<Py<PyAny>>,
 }
 
 impl PyRasterLoader {
-    pub fn new(py_name: Py<PyAny>, py_supports_format: Py<PyAny>, py_load: Py<PyAny>) -> Self {
-        // Call py_name() once and cache the result
-        let name = Python::attach(|py| {
-            py_name
-                .call(py, (), None)
-                .and_then(|obj| obj.extract::<String>(py))
-                .unwrap_or_else(|_| "python".to_string())
-        });
-
+    pub fn new(name: String, py_decode: Py<PyAny>) -> Self {
         Self {
             name,
-            py_supports_format,
-            py_load,
+            py_decode: Arc::new(py_decode),
         }
     }
 }
 
 #[async_trait]
-impl AsyncRasterLoader for PyRasterLoader {
+impl ChunkCodec for PyRasterLoader {
     fn name(&self) -> &str {
         &self.name
     }
 
-    fn supports_format(&self, format: Option<&str>) -> bool {
-        Python::attach(|py| {
-            let result = self
-                .py_supports_format
-                .call(py, (format,), None)
-                .and_then(|obj| obj.extract::<bool>(py));
-            result.unwrap_or(false)
-        })
-    }
+    /// Calls the Python `decode` on the blocking pool. The chunk, and the
+    /// share of the session's buffer budget it holds, is released once
+    /// Python returns.
+    async fn decode(
+        &self,
+        req: &ChunkLoadRequest<'_>,
+        chunk: FetchedChunk,
+    ) -> Result<RasterLoadResult, ArrowError> {
+        let codec_name = parse_codecs(req.codecs)?
+            .into_iter()
+            .next()
+            .map(|codec| codec.name)
+            .unwrap_or_default();
+        let request = PyRasterLoadRequest {
+            uri: req.chunk.uri.map(str::to_string),
+            offset: req.chunk.offset,
+            size: req.chunk.size,
+            inline: req.chunk.inline.map(<[u8]>::to_vec),
+            codecs: req.codecs.to_string(),
+            codec_name,
+            dim_names: req.dim_names.iter().map(|s| s.to_string()).collect(),
+            source_shape: req.source_shape.to_vec(),
+            view: req
+                .view
+                .as_slice()
+                .iter()
+                .map(|v| PyViewEntry::from(*v))
+                .collect(),
+            data_type: PyBandDataType(req.data_type),
+        };
 
-    async fn load(&self, reqs: &[&RasterLoadRequest]) -> Result<Vec<RasterLoadResult>, ArrowError> {
-        // Convert requests to owned data for the blocking task
-        let owned_requests: Vec<OwnedPyLoadRequest> = reqs
-            .iter()
-            .map(|req| OwnedPyLoadRequest {
-                uri: req.uri.to_string(),
-                dim_names: req.dim_names.iter().map(|s| s.to_string()).collect(),
-                source_shape: req.source_shape.to_vec(),
-                view: req.view.as_slice().to_vec(),
-                data_type: req.data_type,
-            })
-            .collect();
-
-        let py_load = Python::attach(|py| self.py_load.clone_ref(py));
+        let py_decode = Arc::clone(&self.py_decode);
 
         // Spawn a blocking task to hold the GIL and call Python
-        let results = tokio::task::spawn_blocking(move || {
-            Python::attach(|py| -> Result<Vec<PyRasterLoadResultData>, ArrowError> {
-                // Helper to convert pyo3 errors to ArrowError
+        let result = tokio::task::spawn_blocking(move || {
+            Python::attach(|py| -> Result<PyRasterLoadResultData, ArrowError> {
                 fn py_err(e: impl std::fmt::Display) -> ArrowError {
                     ArrowError::InvalidArgumentError(format!("Python raster loader error: {e}"))
                 }
 
-                // Convert owned requests to Python objects
-                let py_requests: Vec<PyRasterLoadRequest> = owned_requests
-                    .iter()
-                    .map(|req| PyRasterLoadRequest {
-                        uri: req.uri.clone(),
-                        dim_names: req.dim_names.clone(),
-                        source_shape: req.source_shape.clone(),
-                        view: req.view.iter().map(|v| PyViewEntry::from(*v)).collect(),
-                        data_type: PyBandDataType(req.data_type),
-                    })
-                    .collect();
+                let data = PyBytes::new(py, chunk.bytes());
+                let result = py_decode.call1(py, (request, data)).map_err(py_err)?;
+                drop(chunk);
+                let item = result.bind(py);
 
-                let py_requests_list = PyList::new(py, py_requests).map_err(py_err)?;
-
-                // Call the Python load function
-                let result = py_load
-                    .call(py, (py_requests_list,), None)
+                // The buffer protocol did not join Python's Limited API
+                // until 3.11. Convert through the built-in bytes type so
+                // this extension can use abi3 while retaining Python 3.10
+                // support. `Bytes` takes ownership of the resulting Vec,
+                // so this performs one copy at the Python/Rust boundary.
+                let bytes_obj = item.getattr("bytes").map_err(py_err)?;
+                let py_bytes = py
+                    .get_type::<PyBytes>()
+                    .call1((bytes_obj,))
                     .map_err(py_err)?;
-                let result_list: &pyo3::Bound<'_, PyList> =
-                    result.bind(py).cast().map_err(py_err)?;
-
-                // Extract results
-                let mut results = Vec::new();
-                for item in result_list.iter() {
-                    let bytes_obj = item.getattr("bytes").map_err(py_err)?;
-
-                    // The buffer protocol did not join Python's Limited API
-                    // until 3.11. Convert through the built-in bytes type so
-                    // this extension can use abi3 while retaining Python 3.10
-                    // support. `Bytes` takes ownership of the resulting Vec,
-                    // so this performs one copy at the Python/Rust boundary.
-                    let py_bytes = py
-                        .get_type::<PyBytes>()
-                        .call1((bytes_obj,))
-                        .map_err(py_err)?;
-                    let bytes = Bytes::from(
-                        py_bytes
-                            .cast::<PyBytes>()
-                            .map_err(py_err)?
-                            .as_bytes()
-                            .to_vec(),
-                    );
-
-                    let source_shape: Vec<i64> = item
-                        .getattr("source_shape")
+                let bytes = Bytes::from(
+                    py_bytes
+                        .cast::<PyBytes>()
                         .map_err(py_err)?
-                        .extract()
-                        .map_err(py_err)?;
-                    let view_attr = item.getattr("view").map_err(py_err)?;
-                    let view_list: &pyo3::Bound<'_, PyList> = view_attr.cast().map_err(py_err)?;
+                        .as_bytes()
+                        .to_vec(),
+                );
 
-                    let mut view = Vec::new();
-                    for v in view_list.iter() {
-                        let source_axis: i64 = v
-                            .getattr("source_axis")
-                            .map_err(py_err)?
-                            .extract()
-                            .map_err(py_err)?;
-                        let start: i64 = v
-                            .getattr("start")
-                            .map_err(py_err)?
-                            .extract()
-                            .map_err(py_err)?;
-                        let step: i64 = v
-                            .getattr("step")
-                            .map_err(py_err)?
-                            .extract()
-                            .map_err(py_err)?;
-                        let steps: i64 = v
-                            .getattr("steps")
-                            .map_err(py_err)?
-                            .extract()
-                            .map_err(py_err)?;
-                        view.push(ViewEntry {
-                            source_axis,
-                            start,
-                            step,
-                            steps,
-                        });
-                    }
+                let source_shape: Vec<i64> = item
+                    .getattr("source_shape")
+                    .map_err(py_err)?
+                    .extract()
+                    .map_err(py_err)?;
+                let view_attr = item.getattr("view").map_err(py_err)?;
+                let view_list: &pyo3::Bound<'_, PyList> = view_attr.cast().map_err(py_err)?;
 
-                    results.push(PyRasterLoadResultData {
-                        bytes,
-                        source_shape,
-                        view,
+                let mut view = Vec::new();
+                for v in view_list.iter() {
+                    let field = |name: &str| -> Result<i64, ArrowError> {
+                        v.getattr(name).map_err(py_err)?.extract().map_err(py_err)
+                    };
+                    view.push(ViewEntry {
+                        source_axis: field("source_axis")?,
+                        start: field("start")?,
+                        step: field("step")?,
+                        steps: field("steps")?,
                     });
                 }
 
-                Ok(results)
+                Ok(PyRasterLoadResultData {
+                    bytes,
+                    source_shape,
+                    view,
+                })
             })
         })
         .await
         .map_err(|e| ArrowError::ExternalError(Box::new(e)))??;
 
-        if results.len() != reqs.len() {
-            return Err(ArrowError::InvalidArgumentError(format!(
-                "Python raster loader '{}' returned {} result(s) for {} request(s)",
-                self.name(),
-                results.len(),
-                reqs.len()
-            )));
-        }
-
-        // Convert to RasterLoadResult
-        let load_results = results
-            .into_iter()
-            .map(|r| RasterLoadResult {
-                bytes: Buffer::from(r.bytes),
-                source_shape: r.source_shape,
-                view: ViewEntries::new(r.view),
-            })
-            .collect();
-
-        Ok(load_results)
+        Ok(RasterLoadResult {
+            bytes: Buffer::from(result.bytes),
+            source_shape: result.source_shape,
+            view: ViewEntries::new(result.view),
+        })
     }
-}
-
-/// Owned version of RasterLoadRequest for passing to blocking task
-struct OwnedPyLoadRequest {
-    uri: String,
-    dim_names: Vec<String>,
-    source_shape: Vec<i64>,
-    view: Vec<ViewEntry>,
-    data_type: BandDataType,
 }
 
 /// Intermediate result data extracted from Python.
@@ -242,8 +178,27 @@ struct PyRasterLoadResultData {
 /// Python-visible raster load request
 #[pyclass]
 pub struct PyRasterLoadRequest {
+    /// The band's `chunk.uri`: the object to read, or `None` when the
+    /// chunk's bytes are inline.
     #[pyo3(get)]
-    pub uri: String,
+    pub uri: Option<String>,
+    /// Start of the chunk's byte range in `uri`, or `None` for the whole
+    /// object.
+    #[pyo3(get)]
+    pub offset: Option<i64>,
+    /// Length of the chunk's byte range in `uri`.
+    #[pyo3(get)]
+    pub size: Option<i64>,
+    /// The chunk's encoded bytes when the band holds them inline.
+    #[pyo3(get)]
+    pub inline: Option<Vec<u8>>,
+    /// The band's codecs as stored: a JSON list, the first of which is this
+    /// loader's.
+    #[pyo3(get)]
+    pub codecs: String,
+    /// The name of the band's first codec: the one the loader registered.
+    #[pyo3(get)]
+    pub codec_name: String,
     #[pyo3(get)]
     pub dim_names: Vec<String>,
     #[pyo3(get)]
@@ -256,10 +211,17 @@ pub struct PyRasterLoadRequest {
 
 #[pymethods]
 impl PyRasterLoadRequest {
+    /// The first codec's configuration, as a `dict`.
+    #[getter]
+    fn codec_configuration<'py>(&self, py: Python<'py>) -> pyo3::PyResult<pyo3::Bound<'py, PyAny>> {
+        let codecs = py.import("json")?.call_method1("loads", (&self.codecs,))?;
+        codecs.get_item(0)?.get_item("configuration")
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "PyRasterLoadRequest(uri={:?}, source_shape={:?})",
-            self.uri, self.source_shape
+            "PyRasterLoadRequest(uri={:?}, codecs={:?}, source_shape={:?})",
+            self.uri, self.codecs, self.source_shape
         )
     }
 }
@@ -396,15 +358,12 @@ impl PyRasterLoadResult {
     }
 }
 
-/// Create a Python-backed raster loader
+/// Create a chunk codec from a Python loader: `name` is the codec name it
+/// decodes and `py_decode` decodes one band's fetched chunk.
 #[pyfunction]
-pub fn py_raster_loader(
-    py_name: Py<PyAny>,
-    py_supports_format: Py<PyAny>,
-    py_load: Py<PyAny>,
-) -> PyRasterLoaderWrapper {
+pub fn py_raster_loader(name: String, py_decode: Py<PyAny>) -> PyRasterLoaderWrapper {
     PyRasterLoaderWrapper {
-        inner: Arc::new(PyRasterLoader::new(py_name, py_supports_format, py_load)),
+        inner: Arc::new(PyRasterLoader::new(name, py_decode)),
     }
 }
 
@@ -419,10 +378,6 @@ pub struct PyRasterLoaderWrapper {
 impl PyRasterLoaderWrapper {
     fn name(&self) -> &str {
         self.inner.name()
-    }
-
-    fn supports_format(&self, format: Option<&str>) -> bool {
-        self.inner.supports_format(format)
     }
 
     fn __repr__(&self) -> String {

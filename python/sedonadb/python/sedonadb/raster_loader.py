@@ -17,7 +17,7 @@
 
 """Raster loader interface for Python-backed raster data sources."""
 
-from typing import Any, Optional, Sequence, Union
+from typing import Any, Sequence, Union
 
 from sedonadb._lib import (
     PyRasterLoadRequest,
@@ -49,7 +49,7 @@ class RasterLoadResult:
             request: The original load request (view is preserved).
 
         Returns:
-            A :class:`PyRasterLoadResult` ready to return from :meth:`RasterLoader.load`.
+            A :class:`PyRasterLoadResult` ready to return from :meth:`RasterLoader.decode`.
         """
         return PyRasterLoadResult.unresolved(data, request)
 
@@ -65,7 +65,7 @@ class RasterLoadResult:
             shape: The shape of the returned array.
 
         Returns:
-            A :class:`PyRasterLoadResult` ready to return from :meth:`RasterLoader.load`.
+            A :class:`PyRasterLoadResult` ready to return from :meth:`RasterLoader.decode`.
         """
         # Identity view: each dimension maps 1:1 from source
         view = [
@@ -80,59 +80,57 @@ class RasterLoadResult:
 
 
 class RasterLoader:
-    """Abstract base class for Python-backed raster loaders.
+    """Abstract base class for codecs implemented in Python.
 
-    This class provides an interface for implementing custom raster data loaders
-    that can be registered with a SedonaDB context. Subclasses implement the
-    loading logic, and the wrapper is automatically created via
-    `__sedonadb_raster_loader__`.
+    A loader decodes the bands whose first codec is the one it names. Register
+    it with a SedonaDB context via `sd.register(loader)`; a later registration
+    for the same codec name replaces an earlier one, including a built-in codec.
+    Bands whose codecs no registered loader names decode with the standard
+    Zarr codecs.
 
     The loader is invoked during `RS_EnsureLoaded` to materialize out-of-database
-    (OutDb) raster references into in-memory data.
+    (OutDb) raster references into in-memory data. Codecs turn bytes into
+    pixels: SedonaDB fetches each band's chunk and hands the bytes to
+    :meth:`decode`; a loader does no I/O of its own.
     """
 
     def name(self) -> str:
-        """Return the loader name for diagnostics and identification.
+        """Return the name of the codec this loader decodes.
 
         Returns:
-            A string identifier for this loader.
+            A codec name, e.g. `"mycompany.format"`.
         """
         raise NotImplementedError()
 
-    def supports_format(self, format: Optional[str]) -> bool:
-        """Check whether this loader handles the given format.
+    def decode(self, request: PyRasterLoadRequest, data: bytes) -> PyRasterLoadResult:
+        """Decode one band's chunk.
+
+        SedonaDB fetches the band's chunk through the session's object stores
+        (or takes it from the band when held inline) and calls this once per
+        band with those bytes. Bands that share a chunk share one fetch.
 
         Args:
-            format: The format string from the OutDb URI (e.g., "zarr", "gdal"),
-                or `None` for a catch-all loader.
-
-        Returns:
-            `True` if this loader can handle the format, `False` otherwise.
-        """
-        raise NotImplementedError()
-
-    def load(
-        self, requests: Sequence[PyRasterLoadRequest]
-    ) -> Sequence[PyRasterLoadResult]:
-        """Load raster data for the given requests.
-
-        This method is called to materialize OutDb raster references. Each
-        request contains the URI, shape, view, and data type information needed
-        to load the raster data.
-
-        Args:
-            requests: A sequence of request objects, each with:
-                - `uri`: The source URI for the raster data
+            request: The band to decode, with:
+                - `uri`: The object the chunk was read from (the band's
+                  `chunk.uri`), or `None` when the chunk's bytes are inline
+                - `offset`, `size`: The chunk's byte range in `uri`, or `None`
+                  for the whole object
+                - `inline`: The chunk's encoded bytes when held inline, else
+                  `None`
+                - `codec_name`: The name of the band's first codec, this
+                  loader's
+                - `codec_configuration`: That codec's configuration, a `dict`
+                - `codecs`: The band's codecs as a JSON list
                 - `dim_names`: Dimension names
                 - `source_shape`: The shape of the source array
                 - `view`: A sequence of view entries describing the slice
                 - `data_type`: A data type object with `name` and `byte_size`
+            data: The chunk's encoded bytes.
 
         Returns:
-            A sequence of results, one per request.
-            Use :meth:`RasterLoadResult.unresolved` for simple cases where the
-            full source is loaded, or :meth:`RasterLoadResult.resolved` when
-            returning pre-sliced data.
+            The decoded band. Use :meth:`RasterLoadResult.unresolved` when
+            returning the full source, or :meth:`RasterLoadResult.resolved`
+            when returning pre-sliced data.
         """
         raise NotImplementedError()
 
@@ -142,8 +140,4 @@ class RasterLoader:
         This method is called automatically when registering the loader
         with a SedonaDB context via `sd.register(loader)`.
         """
-        return py_raster_loader(
-            self.name,
-            self.supports_format,
-            self.load,
-        )
+        return py_raster_loader(self.name(), self.decode)

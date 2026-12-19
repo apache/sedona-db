@@ -131,12 +131,8 @@ fn get_band_path(
                 let band = raster.band(band_index as usize - 1)?;
 
                 if !band.is_indb() {
-                    match band.outdb_uri() {
-                        Some(uri) => {
-                            let (base_url, _band_id) =
-                                sedona_raster::traits::split_outdb_band_fragment(uri)?;
-                            builder.append_value(base_url)
-                        }
+                    match band.chunk().and_then(|chunk| chunk.uri) {
+                        Some(uri) => builder.append_value(uri),
                         None => builder.append_null(),
                     }
                 } else {
@@ -271,14 +267,14 @@ mod tests {
             Some(
                 RasterSpec::d2(4, 4)
                     .band(BandDataType::Float32)
-                    .outdb("s3://bucket/raster_0.tif#band=1", None),
+                    .outdb_gdal("s3://bucket/raster_0.tif", 1),
             ),
             None,
             Some(
                 RasterSpec::d2(4, 4)
                     .band(BandDataType::UInt8)
                     .band(BandDataType::Float32)
-                    .outdb("s3://bucket/raster_2.tif#band=3", None),
+                    .outdb_gdal("s3://bucket/raster_2.tif", 3),
             ),
         ]
     }
@@ -330,7 +326,7 @@ mod tests {
 
         let spec = RasterSpec::d2(4, 4)
             .band(BandDataType::Float32)
-            .outdb("s3://bucket/raster_0.tif#band=1", None);
+            .outdb_gdal("s3://bucket/raster_0.tif", 1);
         let result = tester.invoke_raster_scalar(&spec).unwrap();
         tester.assert_scalar_result_equals(result, "s3://bucket/raster_0.tif");
     }
