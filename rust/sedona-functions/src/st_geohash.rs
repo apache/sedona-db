@@ -47,7 +47,7 @@ use sedona_schema::{
 use wkb::reader::Wkb;
 
 /// The base32 alphabet used by geohash encoding (Gustavo Niemeyer's specification)
-const BASE32: &[u8; 32] = b"0123456789bcdefghjkmnpqrstuvwxyz";
+pub(super) const BASE32: &[u8; 32] = b"0123456789bcdefghjkmnpqrstuvwxyz";
 
 /// The maximum number of geohash characters (matches Apache Sedona's
 /// PointGeoHashEncoder, which caps precision at 20)
@@ -520,7 +520,7 @@ fn ensure_wgs84_crs(arg_type: &SedonaType) -> Result<()> {
 /// exactly as a precision of 20 does, which is what the cap already promised.
 ///
 /// Every other integer width fits in an `i64` and is cast directly.
-fn precision_as_int64(arg: &ColumnarValue, num_rows: usize) -> Result<ArrayRef> {
+pub(super) fn precision_as_int64(arg: &ColumnarValue, num_rows: usize) -> Result<ArrayRef> {
     if !matches!(arg.data_type(), DataType::UInt64) {
         return arg.cast_to(&DataType::Int64, None)?.to_array(num_rows);
     }
