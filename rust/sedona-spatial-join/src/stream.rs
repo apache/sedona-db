@@ -52,7 +52,7 @@ use crate::operand_evaluator::create_operand_evaluator;
 use crate::partitioning::SpatialPartition;
 use crate::prepare::SpatialJoinComponents;
 use crate::probe::ProbeStreamMetrics;
-use crate::probe::knn_results_merger::KNNResultsMerger;
+use crate::probe::knn_results_merger::{KNNResultsMerger, KNNResultsOutputMode};
 use crate::probe::partitioned_stream_provider::PartitionedProbeStreamProvider;
 use crate::spatial_predicate::SpatialPredicate;
 use crate::utils::join_utils::{
@@ -444,16 +444,25 @@ impl SpatialJoinStream {
         if num_partitions > 1
             && let SpatialPredicate::KNearestNeighbors(knn) = &self.spatial_predicate
         {
-            self.knn_results_merger = Some(Box::new(KNNResultsMerger::try_new(
-                knn.k as usize,
-                knn.include_tie_breakers
-                    .unwrap_or(self.options.knn_include_tie_breakers),
-                self.target_output_batch_size,
-                Arc::clone(&self.runtime_env),
-                self.spill_compression,
-                self.schema.clone(),
-                SpillMetrics::new(&self.metrics_set, self.probe_partition_id),
-            )?));
+            let build_side = build_side_for_predicate(&self.spatial_predicate);
+            let output_mode = match emission_join_type(self.join_type, build_side) {
+                JoinType::RightSemi => KNNResultsOutputMode::OnePerMatchedProbe,
+                JoinType::RightAnti => KNNResultsOutputMode::UnmatchedOnly,
+                _ => KNNResultsOutputMode::AllMatches,
+            };
+            self.knn_results_merger = Some(Box::new(
+                KNNResultsMerger::try_new(
+                    knn.k as usize,
+                    knn.include_tie_breakers
+                        .unwrap_or(self.options.knn_include_tie_breakers),
+                    self.target_output_batch_size,
+                    Arc::clone(&self.runtime_env),
+                    self.spill_compression,
+                    self.schema.clone(),
+                    SpillMetrics::new(&self.metrics_set, self.probe_partition_id),
+                )?
+                .with_output_mode(output_mode),
+            ));
         }
 
         self.state = SpatialJoinStreamState::WaitBuildIndex(0, true);
@@ -1024,16 +1033,20 @@ impl ProbeProgress {
         // and we don't want to produce duplicate unmatched probe rows when the same
         // probe row P has multiple matches and we split probe_indices range into
         // multiple pieces containing P.
-        let should_skip_lastly_produced_probe_rows = matches!(
-            (build_side, join_type),
-            (
-                JoinSide::Left,
-                JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark
-            ) | (
-                JoinSide::Right,
-                JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark
-            )
-        );
+        // For partitioned KNN, keep all candidate rows for a probe row across batch
+        // boundaries so the merger sees every unfiltered distance and filtered match
+        // before applying top-K / semi / anti semantics after merging.
+        let should_skip_lastly_produced_probe_rows = self.knn.is_none()
+            && matches!(
+                (build_side, join_type),
+                (
+                    JoinSide::Left,
+                    JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark
+                ) | (
+                    JoinSide::Right,
+                    JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark
+                )
+            );
         if should_skip_lastly_produced_probe_rows {
             while self.pos < end
                 && self.probe_indices[self.pos] as i64 == self.last_produced_probe_idx
@@ -1391,15 +1404,23 @@ impl SpatialJoinBatchIterator {
             (Vec::new(), None)
         };
 
-        // Produce the final joined batch
+        // Produce the final joined batch. For partitioned KNN, emit matched rows
+        // with inner semantics into the merger; outer, semi, and anti semantics are
+        // applied after the final cross-partition merge.
         let batch = if !probe_indices_array.is_empty() {
             let probe_indices = probe_indices_array.values().as_ref();
             let probe_range = progress.next_probe_range(probe_indices);
+            let effective_join_type = if need_merge_knn_results {
+                JoinType::Inner
+            } else {
+                self.join_type
+            };
             self.build_joined_batch(
                 &build_partial_batch,
                 build_indices_array,
                 probe_indices_array.clone(),
                 probe_range,
+                effective_join_type,
             )?
         } else if need_merge_knn_results {
             // For KNN joins, it's possible that after filtering there is no matched result.
@@ -1520,6 +1541,7 @@ impl SpatialJoinBatchIterator {
             build_indices_array,
             probe_indices_array,
             probe_range,
+            self.join_type,
         )?;
 
         // Join types that don't produce unmatched probe rows (e.g. inner joins) end up
@@ -1534,7 +1556,10 @@ impl SpatialJoinBatchIterator {
 
     /// Whether this iterator's emission join type must keep unmatched probe rows.
     fn needs_unmatched_probe_emission(&self) -> bool {
-        matches!(self.join_type, JoinType::Right | JoinType::Full)
+        matches!(
+            self.join_type,
+            JoinType::Right | JoinType::Full | JoinType::RightAnti
+        )
     }
 
     /// Build null-padded outer-join rows for probe indices that finished KNN merge
@@ -1684,6 +1709,7 @@ impl SpatialJoinBatchIterator {
         build_indices: UInt64Array,
         probe_indices: UInt32Array,
         probe_range: Range<usize>,
+        join_type: JoinType,
     ) -> Result<RecordBatch> {
         // adjust the two side indices based on the join type
         let (build_indices, probe_indices) = {
@@ -1696,7 +1722,7 @@ impl SpatialJoinBatchIterator {
                 build_indices,
                 probe_indices,
                 probe_range,
-                self.join_type,
+                join_type,
                 self.probe_side_ordered,
                 visited_info,
                 self.produce_unmatched_probe_rows,
@@ -1712,7 +1738,7 @@ impl SpatialJoinBatchIterator {
             &probe_indices,
             &self.column_indices,
             self.build_side,
-            self.join_type,
+            join_type,
         )
     }
 

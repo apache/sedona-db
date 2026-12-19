@@ -609,11 +609,30 @@ impl SpilledBatchIndexArray {
     }
 }
 
+/// Controls how [`KNNResultsMerger`] emits rows during the final merge pass.
+///
+/// Intermediate spill passes always retain filtered candidate rows and top-K
+/// unfiltered distances so cross-partition top-K-before-filter semantics are
+/// preserved identically across join types.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum KNNResultsOutputMode {
+    /// Emit all surviving post-merge rows (inner and query-keeping outer joins).
+    #[default]
+    AllMatches,
+    /// Emit one row per probe row that has at least one surviving post-merge row
+    /// (query-keeping semi joins).
+    OnePerMatchedProbe,
+    /// Emit no matched rows; callers emit unmatched probe rows via
+    /// [`KNNResultsMerger::take_pending_unmatched_probe_indices`] (query-keeping anti joins).
+    UnmatchedOnly,
+}
+
 /// KNNResultsMerger handles the merging of KNN "nearest so far" results from multiple partitions.
 /// It maintains spill files to store intermediate results.
 pub struct KNNResultsMerger {
     k: usize,
     include_tie_breaker: bool,
+    output_mode: KNNResultsOutputMode,
     /// Schema for the intermediate spill files
     spill_schema: SchemaRef,
     /// Runtime env
@@ -670,6 +689,7 @@ impl KNNResultsMerger {
         Ok(Self {
             k,
             include_tie_breaker,
+            output_mode: KNNResultsOutputMode::default(),
             spill_schema,
             runtime_env,
             spill_compression,
@@ -684,6 +704,12 @@ impl KNNResultsMerger {
                 pending_unmatched_probe_indices: Vec::new(),
             },
         })
+    }
+
+    /// Configure how rows are emitted during the final merge pass.
+    pub(crate) fn with_output_mode(mut self, output_mode: KNNResultsOutputMode) -> Self {
+        self.output_mode = output_mode;
+        self
     }
 
     pub fn rotate(&mut self, probing_last_index: bool) -> Result<()> {
@@ -947,11 +973,12 @@ impl KNNResultsMerger {
             }
             None => {
                 // Produce output batch; also collect probes with no filtered rows
-                // so the stream can emit outer-join unmatched rows.
-                let (batch, empty_probes) = self
-                    .state
-                    .batch_builder
-                    .build_result_batch(ingested_array, &spilled_batches)?;
+                // so the stream can emit outer-join or anti-join unmatched rows.
+                let (batch, empty_probes) = self.state.batch_builder.build_result_batch(
+                    ingested_array,
+                    &spilled_batches,
+                    self.output_mode,
+                )?;
                 self.state
                     .pending_unmatched_probe_indices
                     .extend(empty_probes);
@@ -1222,10 +1249,12 @@ impl KNNResultBatchBuilder {
         &mut self,
         ingested_results: Option<&StructArray>,
         spilled_results: &[&StructArray],
+        output_mode: KNNResultsOutputMode,
     ) -> Result<(Option<RecordBatch>, Vec<usize>)> {
         let empty_probe_indices = std::mem::take(&mut self.empty_probe_indices);
 
         if self.index_array_builder.is_empty() {
+            debug_assert!(self.rows_selector.is_empty());
             return Ok((None, empty_probe_indices));
         }
 
@@ -1233,19 +1262,44 @@ impl KNNResultBatchBuilder {
         // when we only need to produce result batches, but it simplifies the code significantly and the performance impact is minimal.
         self.index_array_builder = UInt64Array::builder(self.capacity);
         self.dist_array_builder = Float64Array::builder(self.capacity);
-        self.row_array_offsets_builder = OffsetBufferBuilder::<i32>::new(self.capacity);
+        let row_array_offsets_builder = std::mem::replace(
+            &mut self.row_array_offsets_builder,
+            OffsetBufferBuilder::<i32>::new(self.capacity),
+        );
         self.unfiltered_dist_array_builder = Float64Array::builder(self.capacity);
         self.unfiltered_dist_offsets_builder = OffsetBufferBuilder::<i32>::new(self.capacity);
 
         // Build rows StructArray based on rows_selector
-        if self.rows_selector.is_empty() {
+        if output_mode == KNNResultsOutputMode::UnmatchedOnly || self.rows_selector.is_empty() {
+            self.rows_selector.clear();
             return Ok((None, empty_probe_indices));
         }
-        let rows_array = interleave_spill_and_ingested_rows(
-            ingested_results,
-            spilled_results,
-            &self.rows_selector,
-        )?;
+        let rows_array = match output_mode {
+            KNNResultsOutputMode::AllMatches => interleave_spill_and_ingested_rows(
+                ingested_results,
+                spilled_results,
+                &self.rows_selector,
+            )?,
+            KNNResultsOutputMode::OnePerMatchedProbe => {
+                let row_offsets = row_array_offsets_builder.finish();
+                let deduped_selectors: Vec<RowSelector> = row_offsets
+                    .windows(2)
+                    .filter_map(|w| {
+                        let start = w[0] as usize;
+                        let end = w[1] as usize;
+                        (end > start)
+                            .then(|| self.rows_selector.get(start).copied())
+                            .flatten()
+                    })
+                    .collect();
+                interleave_spill_and_ingested_rows(
+                    ingested_results,
+                    spilled_results,
+                    &deduped_selectors,
+                )?
+            }
+            KNNResultsOutputMode::UnmatchedOnly => unreachable!(),
+        };
         self.rows_selector.clear();
 
         let struct_array = rows_array.as_struct();
@@ -2385,5 +2439,125 @@ mod test {
         )
         .await
         .unwrap();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_knn_results_merger_semi_and_anti_output_modes(
+        #[values(1, 2, 100)] target_batch_size: usize,
+    ) -> Result<()> {
+        // 4 probe rows across 3 partitions (with spill and cross-partition eviction):
+        // - P0: partition 0 has 3 closer unfiltered (d=1.0, 2.0, 3.0, filtered out);
+        //       partition 1 has farther filtered (d=5.0, kept) -> evicted by top-3 merge (unmatched).
+        // - P1: partition 0 has filtered (d=2.0), partition 1 has filtered (d=3.0),
+        //       partition 2 has filtered (d=1.5) -> matched (3 surviving rows, semi emits once).
+        // - P2: zero raw candidates (empty_raw_probe_indices on final partition) -> unmatched.
+        // - P3: partition 0 has empty, partition 2 has filtered (d=4.0) -> matched (emits once).
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "query_id",
+            DataType::UInt64,
+            false,
+        )]));
+
+        for mode in [
+            KNNResultsOutputMode::OnePerMatchedProbe,
+            KNNResultsOutputMode::UnmatchedOnly,
+        ] {
+            let runtime_env = Arc::new(RuntimeEnv::default());
+            let metrics_set = ExecutionPlanMetricsSet::new();
+            let spill_metrics = SpillMetrics::new(&metrics_set, 0);
+            let mut merger = KNNResultsMerger::try_new(
+                3,
+                false,
+                target_batch_size,
+                runtime_env,
+                SpillCompression::Uncompressed,
+                Arc::clone(&schema),
+                spill_metrics,
+            )?
+            .with_output_mode(mode);
+
+            // Partition 0: P0 unfiltered [1.0, 2.0, 3.0] filtered []; P1 filtered [2.0].
+            let p0_batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(UInt64Array::from(vec![1]))],
+            )?;
+            assert!(
+                merger
+                    .ingest(
+                        p0_batch,
+                        vec![1],
+                        vec![2.0],
+                        vec![0, 0, 0, 1],
+                        vec![1.0, 2.0, 3.0, 2.0],
+                        vec![],
+                    )
+                    .await?
+                    .is_none()
+            );
+            assert!(merger.produce_batch_until(4).await?.is_none());
+
+            // Partition 1: P0 filtered [5.0] (evicted by [1.0, 2.0, 3.0]); P1 filtered [3.0].
+            merger.rotate(false)?;
+            let p1_batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(UInt64Array::from(vec![0, 1]))],
+            )?;
+            assert!(
+                merger
+                    .ingest(
+                        p1_batch,
+                        vec![0, 1],
+                        vec![5.0, 3.0],
+                        vec![0, 1],
+                        vec![5.0, 3.0],
+                        vec![],
+                    )
+                    .await?
+                    .is_none()
+            );
+            assert!(merger.produce_batch_until(4).await?.is_none());
+
+            // Partition 2 (final): P1 filtered [1.5]; P2 zero-raw; P3 filtered [4.0].
+            merger.rotate(true)?;
+            let p2_batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(UInt64Array::from(vec![1, 3]))],
+            )?;
+            let mut out_batches = Vec::new();
+            if let Some(b) = merger
+                .ingest(
+                    p2_batch,
+                    vec![1, 3],
+                    vec![1.5, 4.0],
+                    vec![1, 3],
+                    vec![1.5, 4.0],
+                    vec![2],
+                )
+                .await?
+            {
+                out_batches.push(b);
+            }
+            if let Some(b) = merger.produce_batch_until(4).await? {
+                out_batches.push(b);
+            }
+            let mut unmatched = merger.take_pending_unmatched_probe_indices();
+            unmatched.sort_unstable();
+            assert_eq!(unmatched, vec![0, 2]);
+
+            let mut matched_ids = Vec::new();
+            for b in out_batches {
+                let col = b.column(0).as_primitive::<UInt64Type>();
+                matched_ids.extend(col.values().iter().copied());
+            }
+            matched_ids.sort_unstable();
+
+            match mode {
+                KNNResultsOutputMode::OnePerMatchedProbe => assert_eq!(matched_ids, vec![1, 3]),
+                KNNResultsOutputMode::UnmatchedOnly => assert!(matched_ids.is_empty()),
+                KNNResultsOutputMode::AllMatches => unreachable!(),
+            }
+        }
+        Ok(())
     }
 }
