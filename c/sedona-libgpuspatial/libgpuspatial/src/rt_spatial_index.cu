@@ -363,8 +363,8 @@ void RTSpatialIndex<SCALAR_T, N_DIM>::Probe(const box_t* rects, uint32_t n_rects
 #ifdef GPUSPATIAL_PROFILING
   Stopwatch sw(true);
 #endif
-  SpatialIndexContext ctx;
   auto stream = stream_pool_->get_stream();
+  SpatialIndexContext ctx(stream);
   rmm::device_uvector<box_t> d_rects(n_rects, stream);
   rmm::device_uvector<point_t> d_points{0, stream};
 
