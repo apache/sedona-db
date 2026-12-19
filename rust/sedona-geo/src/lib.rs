@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 pub mod centroid;
-mod geometry_mem;
 pub mod register;
 mod st_area;
 mod st_asgeojson;
@@ -24,7 +23,6 @@ pub mod st_concavehull;
 mod st_convexhull_agg;
 mod st_distance;
 mod st_dwithin;
-mod st_intersection_agg;
 mod st_intersects;
 mod st_length;
 mod st_perimeter;
