@@ -543,7 +543,11 @@ mod test {
             &WKB_GEOMETRY_ITEM_CRS,
         );
 
-        assert_scalar_equal(&tester.aggregate_wkt(batches).unwrap(), &expected);
+        assert_scalar_equal(
+            &tester.aggregate_wkt(batches).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 
     #[rstest]

@@ -415,16 +415,19 @@ mod tests {
         assert_scalar_equal(
             &tester.invoke_scalar("SRID=4326;POINT (1 2)").unwrap(),
             &create_scalar_item_crs(Some("POINT (1 2)"), Some("OGC:CRS84"), &WKB_GEOMETRY),
+            &tester.return_type().unwrap(),
         );
 
         assert_scalar_equal(
             &tester.invoke_scalar("SRID=3857;POINT (1 2)").unwrap(),
             &create_scalar_item_crs(Some("POINT (1 2)"), Some("EPSG:3857"), &WKB_GEOMETRY),
+            &tester.return_type().unwrap(),
         );
 
         assert_scalar_equal(
             &tester.invoke_scalar("POINT (3 4)").unwrap(),
             &create_scalar_item_crs(Some("POINT (3 4)"), None, &WKB_GEOMETRY),
+            &tester.return_type().unwrap(),
         );
 
         let array_in: ArrayRef = arrow_array::create_array!(
@@ -533,6 +536,7 @@ mod tests {
         assert_scalar_equal(
             &tester.invoke_scalar("POINT (1 2)").unwrap(),
             &create_scalar(Some("POINT (1 2)"), &WKB_GEOGRAPHY_WGS84),
+            &WKB_GEOGRAPHY_WGS84,
         );
     }
 

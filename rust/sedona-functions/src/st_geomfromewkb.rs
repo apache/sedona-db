@@ -169,11 +169,13 @@ mod tests {
                 .invoke_scalar(POINT_WITH_SRID_4326_EWKB.to_vec())
                 .unwrap(),
             &create_scalar_item_crs(Some("POINT (1 2)"), Some("EPSG:4326"), &WKB_GEOMETRY),
+            &tester.return_type().unwrap(),
         );
 
         assert_scalar_equal(
             &tester.invoke_scalar(ScalarValue::Null).unwrap(),
             &create_scalar(None, &WKB_GEOMETRY_ITEM_CRS),
+            &tester.return_type().unwrap(),
         );
 
         let binary_array: BinaryArray = [
