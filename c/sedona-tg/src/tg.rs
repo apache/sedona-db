@@ -290,10 +290,19 @@ pub unsafe fn set_allocator(
 mod test {
     use super::*;
 
+    fn deep_copy(geom: &Geom) -> Geom {
+        unsafe extern "C" {
+            fn tg_geom_copy(geom: *const tg_geom) -> *mut tg_geom;
+        }
+        // tg_geom_copy returns an independently owned geometry.
+        unsafe { Geom::try_new(tg_geom_copy(geom.inner)) }.unwrap()
+    }
+
     #[test]
     fn geom() {
         let geom = Geom::parse_wkt("POINT (0 1)", Default::default()).unwrap();
         assert_eq!(geom.to_wkt(), "POINT(0 1)");
+        assert_eq!(deep_copy(&geom).to_wkt(), "POINT(0 1)");
 
         let wkb = geom.to_wkb();
         assert!(!wkb.is_empty());
@@ -305,9 +314,6 @@ mod test {
 
     #[test]
     fn contains_with_shared_polygon() {
-        unsafe extern "C" {
-            fn tg_geom_copy(geom: *const tg_geom) -> *mut tg_geom;
-        }
         const READERS: usize = 8;
         let inner = Geom::parse_wkt("POLYGON ((1 4,5 4,5 5,1 5,1 4))", IndexType::Natural).unwrap();
         for (wkt, expected) in [
@@ -328,8 +334,7 @@ mod test {
                     let polygon = if (worker + round).is_multiple_of(2) {
                         &outer
                     } else {
-                        // The source lives for the entire scope. The copy is independently owned.
-                        copy = unsafe { Geom::try_new(tg_geom_copy(outer.inner)) }.unwrap();
+                        copy = deep_copy(&outer);
                         &copy
                     };
                     assert_eq!(Contains::evaluate(polygon, &inner).unwrap(), expected);
@@ -341,6 +346,31 @@ mod test {
                     scope.spawn(move || read(worker));
                 }
             });
+        }
+    }
+
+    #[test]
+    fn contains_with_indexed_polygon_copy() {
+        // Subdivide one edge of the triangle to exceed the indexing threshold.
+        let mut ring: Vec<_> = (0..=32).map(|x| (f64::from(x), 0.0)).collect();
+        ring.extend([(0.0, 32.0), (0.0, 0.0)]);
+        let wkb = wkb_polygon(&ring);
+        let inside = Geom::parse_wkt("POINT (8 8)", IndexType::Default).unwrap();
+        let outside = Geom::parse_wkt("POINT (24 24)", IndexType::Default).unwrap();
+
+        let mut previous_size = Geom::parse_wkb(&wkb, IndexType::Unindexed)
+            .unwrap()
+            .memsize();
+        for index in [IndexType::Natural, IndexType::YStripes] {
+            let source = Geom::parse_wkb(&wkb, index).unwrap();
+            // Natural adds a segment index, and YStripes adds stripes as well.
+            assert!(source.memsize() > previous_size, "{index:?}");
+            previous_size = source.memsize();
+            let copy = deep_copy(&source);
+            drop(source);
+            assert_eq!(copy.memsize(), previous_size);
+            assert!(Contains::evaluate(&copy, &inside).unwrap());
+            assert!(!Contains::evaluate(&copy, &outside).unwrap());
         }
     }
 

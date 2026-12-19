@@ -638,6 +638,8 @@ struct tg_ring {
 #else
     atomic_uchar convexity;
 #endif
+    // ring_copy initializes the fields above individually. Fields from closed
+    // onward must be immutable after construction so they can be bulk copied.
     bool closed;
     bool clockwise;
     int npoints;
@@ -15927,8 +15929,8 @@ static void ring_copy(struct tg_ring *dst, const struct tg_ring *src,
     struct ystripes *dst_ystripes = src->ystripes ? dst->ystripes : NULL;
     // Only the immutable suffix can be copied with memcpy while another
     // thread is retaining the ring or computing its convexity.
-    size_t off = offsetof(struct tg_ring, closed);
-    memcpy((char*)dst+off, (const char*)src+off, size-off);
+    size_t suffix = offsetof(struct tg_ring, closed);
+    memcpy((char*)dst+suffix, (const char*)src+suffix, size-suffix);
     copy_head(&dst->head, &src->head);
     ring_init_convexity(dst, src->convexity);
     if (src->ystripes && dst_ystripes) {
@@ -16126,10 +16128,8 @@ static struct boxed_point *boxed_point_copy(const struct boxed_point *point) {
     if (!point2) {
         return NULL;
     }
-    memcpy(point2, point, sizeof(struct boxed_point));
-    rc_init(&point2->head.rc);
-    rc_retain(&point2->head.rc);
-    point2->head.noheap = 0;
+    copy_head(&point2->head, &point->head);
+    point2->point = point->point;
     return point2;
 }
 
