@@ -61,6 +61,8 @@ kernels:
 
 ## Description
 
+For geometry, both signatures use GEOS. The result is a polygon or multipolygon. Round joins and end caps use eight segments per quadrant by default.
+
 For geography, the distance is specified in meters. The buffer is computed on the sphere, producing a result that considers polar regions and the antimeridian. Negative distances are supported for polygon inputs to shrink the polygon.
 
 ## Examples
