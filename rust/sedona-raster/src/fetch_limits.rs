@@ -260,19 +260,27 @@ impl Resizable {
             self.semaphore.add_permits(new - old - paid);
         } else if new < old {
             // Owe the shrink first, so a permit returned meanwhile pays it
-            // rather than going back, then forget what is free. Permits
-            // freed while forgetting are forgotten on the next pass.
+            // rather than going back, then forget what is free.
             self.debt.fetch_add(old - new, Ordering::AcqRel);
-            loop {
-                let owed = take_up_to(&self.debt, usize::MAX);
-                let forgotten = self.semaphore.forget_permits(owed);
-                self.debt.fetch_add(owed - forgotten, Ordering::AcqRel);
-                if forgotten == 0 || forgotten == owed {
-                    break;
-                }
-            }
+            self.pay_debt();
         }
         self.resized.notify_waiters();
+    }
+
+    /// Forget free permits towards the debt. Permits freed while forgetting
+    /// are forgotten on the next pass.
+    fn pay_debt(&self) {
+        loop {
+            let owed = take_up_to(&self.debt, usize::MAX);
+            if owed == 0 {
+                return;
+            }
+            let forgotten = self.semaphore.forget_permits(owed);
+            self.debt.fetch_add(owed - forgotten, Ordering::AcqRel);
+            if forgotten == 0 || forgotten == owed {
+                return;
+            }
+        }
     }
 
     /// Take `units` (clamped as [`Self::acquire`] does) if they are free now.
@@ -298,6 +306,10 @@ impl Resizable {
     /// tokio acquire can take) and hold them until the permit is dropped.
     async fn acquire(self: &Arc<Self>, units: usize) -> Permit {
         loop {
+            // A waiter holds the permits handed to it so far, which a shrink
+            // cannot forget. Restarting after a resize gives them back to the
+            // semaphore, not to the debt, so pay the debt from them here.
+            self.pay_debt();
             let resized = self.resized.notified();
             let mut resized = std::pin::pin!(resized);
             resized.as_mut().enable();
@@ -477,6 +489,31 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(50), future)
             .await
             .is_err()
+    }
+
+    #[tokio::test]
+    async fn a_shrink_while_a_reservation_waits_holds_the_new_limit() {
+        let limits = FetchLimits::new(4, 100);
+        let held = limits.reserve_bytes(10).await;
+        // The waiter is handed the 90 free bytes while it waits for 95.
+        let mut waiter = std::pin::pin!(limits.reserve_bytes(95));
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+
+        // It restarts for 20 and gives back the 90, which pay the shrink:
+        // with 10 held, it waits for the other 10.
+        limits.set_buffer_bytes(20);
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        assert!(
+            limits.try_reserve_bytes(1).is_none(),
+            "10 held + 10 handed to the waiter"
+        );
+        assert_eq!(limits.reserved_bytes(), 10);
+
+        drop(held);
+        let waited = waiter.await;
+        assert_eq!(waited.bytes(), 20);
+        assert!(limits.try_reserve_bytes(1).is_none(), "20 of 20 reserved");
+        assert_eq!(limits.peak_reserved_bytes(), 20);
     }
 
     #[tokio::test]

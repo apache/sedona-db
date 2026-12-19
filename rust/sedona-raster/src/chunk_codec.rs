@@ -17,18 +17,17 @@
 
 //! Loading a band from its chunk and codecs.
 //!
-//! A [`ChunkCodec`] turns bands' [`BandChunk`]s into their buffers. The
-//! core resolves a band's `codecs` to one implementation through the
-//! [`RasterLoaderRegistry`](crate::raster_loader::RasterLoaderRegistry)
-//! and calls it with a [`ChunkIo`], the session's way to read objects.
-//! What an implementation reads is its own business: the standard Zarr
-//! v3 codecs ([`StandardCodecs`]) fetch the chunk's bytes and decode them,
-//! a GDAL codec decodes a whole file's bytes, and a Zarr store codec reads
-//! the array the chunk's `uri` names. The core does not tell them apart.
+//! [`load`] is the one way bands are loaded: it fetches each band's
+//! [`BandChunk`] through a [`ChunkIo`], the session's way to read objects,
+//! and hands the bytes to the [`ChunkCodec`] the band's `codecs` resolve to
+//! through the
+//! [`RasterLoaderRegistry`](crate::raster_loader::RasterLoaderRegistry). A
+//! codec only decodes: bytes in, the band's buffer out. The standard Zarr
+//! v3 codecs ([`StandardCodecs`]) decode one chunk, and a GDAL codec
+//! decodes a whole file.
 //!
-//! Every implementation receives the band's view and may apply it,
-//! returning only the visible region; its [`RasterLoadResult`] says
-//! whether it did.
+//! Every codec receives the band's view and may apply it, returning only
+//! the visible region; its [`RasterLoadResult`] says whether it did.
 
 use std::fmt;
 use std::ops::Range;
@@ -77,29 +76,31 @@ pub struct ChunkLoadRequest<'a> {
     pub fill_value: Option<&'a [u8]>,
 }
 
-/// Loads bands whose `codecs` start with a codec it is registered for. See
-/// the [module docs](self).
-///
-/// A call carries every band of a batch that resolved to this
-/// implementation, so it can share work across them (one open of a file
-/// several bands read) and must return one result per request, in order.
+/// Decodes bands whose `codecs` start with a codec it is registered for,
+/// from their chunks' bytes as [`load`] fetched them. See the
+/// [module docs](self).
 #[async_trait]
 pub trait ChunkCodec: Send + Sync + fmt::Debug {
     /// The codec name this implementation is registered for, matched
     /// against the first codec of a band's `codecs`.
     fn name(&self) -> &str;
 
-    /// Load each request's band.
-    async fn load(
+    /// Decode `req`'s band from its chunk's bytes.
+    ///
+    /// Decoding is CPU work: run it on the blocking pool, not on the
+    /// caller's runtime. `chunk` holds its share of the session's buffer
+    /// budget until it is dropped, so keep it until the bytes are no longer
+    /// needed and no longer.
+    async fn decode(
         &self,
-        reqs: &[&ChunkLoadRequest<'_>],
-        io: &ChunkIo,
-    ) -> Result<Vec<RasterLoadResult>, ArrowError>;
+        req: &ChunkLoadRequest<'_>,
+        chunk: FetchedChunk,
+    ) -> Result<RasterLoadResult, ArrowError>;
 }
 
-/// The session's means of reading objects, handed to every
-/// [`ChunkCodec`] call: its object stores, resolved by URL as DataFusion
-/// resolves table locations, read under the session's [`FetchLimits`].
+/// The session's means of reading objects: its object stores, resolved by
+/// URL as DataFusion resolves table locations, read under the session's
+/// [`FetchLimits`].
 #[derive(Clone)]
 pub struct ChunkIo {
     stores: Arc<dyn ObjectStoreRegistry>,
@@ -214,11 +215,11 @@ impl fmt::Debug for ChunkIo {
 }
 
 /// A chunk's fetched bytes and the part of the session's buffer budget
-/// they hold, returned when this is dropped.
-#[derive(Debug)]
+/// they hold, returned when the last clone of this is dropped.
+#[derive(Debug, Clone)]
 pub struct FetchedChunk {
     bytes: Bytes,
-    reservation: Option<ByteReservation>,
+    reservation: Option<Arc<ByteReservation>>,
 }
 
 impl FetchedChunk {
@@ -229,13 +230,7 @@ impl FetchedChunk {
 
     /// How many bytes of the session's buffer budget this holds.
     pub fn reserved_bytes(&self) -> usize {
-        self.reservation.as_ref().map_or(0, ByteReservation::bytes)
-    }
-
-    /// Take the bytes out, keeping the reservation, for a reader that copies
-    /// them somewhere they stay until it is done (GDAL's memory).
-    pub fn take_bytes(&mut self) -> Bytes {
-        std::mem::take(&mut self.bytes)
+        self.reservation.as_ref().map_or(0, |r| r.bytes())
     }
 }
 
@@ -302,7 +297,7 @@ impl ObjectRead {
         }
         Ok(FetchedChunk {
             bytes,
-            reservation: Some(reservation),
+            reservation: Some(Arc::new(reservation)),
         })
     }
 
@@ -457,10 +452,57 @@ fn parse_uri(uri: &str) -> Result<Url, ArrowError> {
     })
 }
 
-/// The standard Zarr v3 codecs: each band's chunk bytes are fetched and
-/// decoded with [`decode_chunk`]. Whatever the registry has no other
-/// implementation for resolves here. The whole chunk is returned, view
-/// unresolved.
+/// Load each request's band with the codec paired with it, returning one
+/// result per request, in order.
+///
+/// Each distinct chunk is fetched once, however many bands of the batch
+/// name it ([`fetch_ahead`]: a few ahead of the one being decoded, under
+/// the session's limits), and each of those bands is decoded from it in
+/// turn, one decode at a time, in the order the chunks arrive. A chunk's
+/// reservation goes once its last band is decoded.
+pub async fn load(
+    io: &ChunkIo,
+    reqs: &[(&dyn ChunkCodec, &ChunkLoadRequest<'_>)],
+) -> Result<Vec<RasterLoadResult>, ArrowError> {
+    // The checksum is part of the key: bands that name one object with
+    // different checksums each have theirs checked.
+    let mut chunk_of = std::collections::HashMap::new();
+    let mut chunks = Vec::new();
+    let mut members: Vec<Vec<usize>> = Vec::new();
+    for (req_idx, (_, req)) in reqs.iter().enumerate() {
+        let chunk = req.chunk;
+        let key = (
+            chunk.uri,
+            chunk.offset,
+            chunk.size,
+            chunk.checksum,
+            chunk.inline,
+        );
+        let idx = *chunk_of.entry(key).or_insert_with(|| {
+            chunks.push(chunk);
+            members.push(Vec::new());
+            chunks.len() - 1
+        });
+        members[idx].push(req_idx);
+    }
+
+    let mut results: Vec<Option<RasterLoadResult>> = reqs.iter().map(|_| None).collect();
+    let mut fetched = std::pin::pin!(fetch_ahead(io, chunks));
+    while let Some((idx, chunk)) = fetched.try_next().await? {
+        for &req_idx in &members[idx] {
+            let (codec, req) = reqs[req_idx];
+            results[req_idx] = Some(codec.decode(req, chunk.clone()).await?);
+        }
+    }
+    Ok(results
+        .into_iter()
+        .map(|result| result.expect("every chunk was fetched or the call returned its error"))
+        .collect())
+}
+
+/// The standard Zarr v3 codecs: a band's chunk bytes decoded with
+/// [`decode_chunk`]. Whatever the registry has no other implementation for
+/// resolves here. The whole chunk is returned, view unresolved.
 #[derive(Debug, Default)]
 pub struct StandardCodecs;
 
@@ -470,57 +512,36 @@ impl ChunkCodec for StandardCodecs {
         "standard"
     }
 
-    async fn load(
+    /// Decode on the blocking pool, then let the chunk's reservation go.
+    async fn decode(
         &self,
-        reqs: &[&ChunkLoadRequest<'_>],
-        io: &ChunkIo,
-    ) -> Result<Vec<RasterLoadResult>, ArrowError> {
-        // Chunks are fetched a few ahead (`fetch_ahead`) and decoded one at
-        // a time on the blocking pool, in the order they arrive; results
-        // are placed by request index. A chunk's reservation goes once it
-        // is decoded.
-        let chunks: Vec<BandChunk<'_>> = reqs.iter().map(|req| req.chunk).collect();
-        let mut fetched = std::pin::pin!(fetch_ahead(io, chunks));
-        let mut results: Vec<Option<RasterLoadResult>> = reqs.iter().map(|_| None).collect();
-        while let Some((idx, chunk)) = fetched.try_next().await? {
-            results[idx] = Some(decode(reqs[idx], chunk).await?);
-        }
-        Ok(results
-            .into_iter()
-            .map(|result| result.expect("every chunk was fetched or the call returned its error"))
-            .collect())
+        req: &ChunkLoadRequest<'_>,
+        chunk: FetchedChunk,
+    ) -> Result<RasterLoadResult, ArrowError> {
+        let codecs = req.codecs.to_string();
+        let shape = req.source_shape.to_vec();
+        let data_type = req.data_type;
+        let fill_value = req.fill_value.map(<[u8]>::to_vec);
+        let decoded = tokio::task::spawn_blocking(move || {
+            let decoded = decode_chunk(
+                &codecs,
+                chunk.bytes(),
+                &shape,
+                data_type,
+                fill_value.as_deref(),
+            );
+            drop(chunk);
+            decoded
+        })
+        .await
+        .map_err(|e| ArrowError::ExternalError(Box::new(e)))?
+        .map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?;
+        Ok(RasterLoadResult {
+            bytes: decoded,
+            source_shape: req.source_shape.to_vec(),
+            view: req.view.clone(),
+        })
     }
-}
-
-/// Decode one request's fetched chunk on the blocking pool, then let its
-/// reservation go.
-async fn decode(
-    req: &ChunkLoadRequest<'_>,
-    chunk: FetchedChunk,
-) -> Result<RasterLoadResult, ArrowError> {
-    let codecs = req.codecs.to_string();
-    let shape = req.source_shape.to_vec();
-    let data_type = req.data_type;
-    let fill_value = req.fill_value.map(<[u8]>::to_vec);
-    let decoded = tokio::task::spawn_blocking(move || {
-        let decoded = decode_chunk(
-            &codecs,
-            chunk.bytes(),
-            &shape,
-            data_type,
-            fill_value.as_deref(),
-        );
-        drop(chunk);
-        decoded
-    })
-    .await
-    .map_err(|e| ArrowError::ExternalError(Box::new(e)))?
-    .map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?;
-    Ok(RasterLoadResult {
-        bytes: decoded,
-        source_shape: req.source_shape.to_vec(),
-        view: req.view.clone(),
-    })
 }
 
 #[cfg(test)]
@@ -697,7 +718,12 @@ mod tests {
             ..second
         };
 
-        let results = StandardCodecs.load(&[&second, &inline], &io).await.unwrap();
+        let results = load(
+            &io,
+            &[(&StandardCodecs, &second), (&StandardCodecs, &inline)],
+        )
+        .await
+        .unwrap();
         assert_eq!(results[0].bytes.as_slice(), &values[8..]);
         assert_eq!(results[1].bytes.as_slice(), &values[..8]);
         assert_eq!(results[0].source_shape, vec![2, 2]);
@@ -710,7 +736,7 @@ mod tests {
             },
             ..second
         };
-        assert!(StandardCodecs.load(&[&short], &io).await.is_err());
+        assert!(load(&io, &[(&StandardCodecs, &short)]).await.is_err());
     }
 
     /// An in-memory store whose GET of `slow` waits until `last` has been
@@ -721,6 +747,7 @@ mod tests {
         last_requested: tokio::sync::Notify,
         released: tokio::sync::Semaphore,
         delay: std::time::Duration,
+        gets: std::sync::atomic::AtomicUsize,
     }
 
     impl GatedStore {
@@ -730,6 +757,7 @@ mod tests {
                 last_requested: tokio::sync::Notify::new(),
                 released: tokio::sync::Semaphore::new(0),
                 delay: std::time::Duration::ZERO,
+                gets: std::sync::atomic::AtomicUsize::new(0),
             }
         }
 
@@ -777,6 +805,7 @@ mod tests {
                 }
                 _ => {}
             }
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
             self.inner.get_opts(location, options).await
         }
@@ -874,17 +903,40 @@ mod tests {
             .collect();
         let view = ViewEntries::identity_for_shape(&[1]);
         let reqs = byte_requests(&uris, &[1], &view);
-        let reqs: Vec<_> = reqs.iter().collect();
+        let reqs: Vec<(&dyn ChunkCodec, _)> =
+            reqs.iter().map(|r| (&StandardCodecs as _, r)).collect();
 
-        let results = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            StandardCodecs.load(&reqs, &io),
-        )
-        .await
-        .expect("a decoded chunk gave its read-ahead room back")
-        .unwrap();
+        let results = tokio::time::timeout(std::time::Duration::from_secs(10), load(&io, &reqs))
+            .await
+            .expect("a decoded chunk gave its read-ahead room back")
+            .unwrap();
         let bytes: Vec<&[u8]> = results.iter().map(|r| r.bytes.as_slice()).collect();
         assert_eq!(bytes, [[0u8].as_slice(), &[1], &[2], &[3]]);
+    }
+
+    #[tokio::test]
+    async fn bands_naming_one_chunk_fetch_it_once_and_each_decode_it() {
+        let store = Arc::new(GatedStore::new());
+        let names: Vec<String> = ["shared", "other"].map(String::from).into();
+        put_all(&store, &names, 4).await;
+        let limits = FetchLimits::new(4, 1 << 20);
+        let io = gated_io(Arc::clone(&store), limits.clone());
+        let uris: Vec<String> = ["shared", "other", "shared"]
+            .iter()
+            .map(|n| format!("memory://gated/{n}"))
+            .collect();
+        let view = ViewEntries::identity_for_shape(&[4]);
+        let reqs = byte_requests(&uris, &[4], &view);
+        let reqs: Vec<(&dyn ChunkCodec, _)> =
+            reqs.iter().map(|r| (&StandardCodecs as _, r)).collect();
+
+        let results = load(&io, &reqs).await.unwrap();
+        let bytes: Vec<&[u8]> = results.iter().map(|r| r.bytes.as_slice()).collect();
+        assert_eq!(bytes, [[0u8; 4].as_slice(), &[1; 4], &[0; 4]]);
+        assert_eq!(store.gets.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // The shared chunk's reservation went once both of its bands were
+        // decoded.
+        assert_eq!(limits.reserved_bytes(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -906,9 +958,10 @@ mod tests {
         let reqs = byte_requests(&uris, &[1024], &view);
 
         let calls = reqs.chunks(4).map(|batch| {
-            let batch: Vec<_> = batch.iter().collect();
+            let batch: Vec<(&dyn ChunkCodec, _)> =
+                batch.iter().map(|r| (&StandardCodecs as _, r)).collect();
             let io = io.clone();
-            async move { StandardCodecs.load(&batch, &io).await }
+            async move { load(&io, &batch).await }
         });
         let results = futures::future::try_join_all(calls).await.unwrap();
         for (i, result) in results.iter().flatten().enumerate() {
@@ -934,9 +987,10 @@ mod tests {
             .collect();
         let view = ViewEntries::identity_for_shape(&[100]);
         let reqs = byte_requests(&uris, &[100], &view);
-        let reqs: Vec<_> = reqs.iter().collect();
+        let reqs: Vec<(&dyn ChunkCodec, _)> =
+            reqs.iter().map(|r| (&StandardCodecs as _, r)).collect();
 
-        StandardCodecs.load(&reqs, &io).await.unwrap();
+        load(&io, &reqs).await.unwrap();
         // The chunk being decoded and READ_AHEAD behind it, however much
         // of the budget is free.
         assert!(
@@ -963,15 +1017,18 @@ mod tests {
         let reqs = byte_requests(&uris, &[100], &view);
         let (first, second): (Vec<_>, Vec<_>) =
             reqs.iter().enumerate().partition(|(i, _)| i % 2 == 0);
-        let first: Vec<_> = first.into_iter().map(|(_, r)| r).collect();
-        let second: Vec<_> = second.into_iter().map(|(_, r)| r).collect();
+        let first: Vec<(&dyn ChunkCodec, _)> = first
+            .into_iter()
+            .map(|(_, r)| (&StandardCodecs as _, r))
+            .collect();
+        let second: Vec<(&dyn ChunkCodec, _)> = second
+            .into_iter()
+            .map(|(_, r)| (&StandardCodecs as _, r))
+            .collect();
 
         let (a, b) = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            futures::future::join(
-                StandardCodecs.load(&first, &io),
-                StandardCodecs.load(&second, &io),
-            ),
+            futures::future::join(load(&io, &first), load(&io, &second)),
         )
         .await
         .expect("neither call waits forever on the other's reservations");
@@ -994,11 +1051,14 @@ mod tests {
         let view = ViewEntries::identity_for_shape(&[100]);
         let held_uris: Vec<String> = held.iter().map(|n| format!("memory://gated/{n}")).collect();
         let held_reqs = byte_requests(&held_uris, &[100], &view);
-        let held_reqs: Vec<_> = held_reqs.iter().collect();
+        let held_reqs: Vec<(&dyn ChunkCodec, _)> = held_reqs
+            .iter()
+            .map(|r| (&StandardCodecs as _, r))
+            .collect();
         let free_uri = ["memory://gated/free".to_string()];
         let free_reqs = byte_requests(&free_uri, &[100], &view);
 
-        let mut long = Box::pin(StandardCodecs.load(&held_reqs, &io));
+        let mut long = Box::pin(load(&io, &held_reqs));
         // Let the long call start its reads.
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), long.as_mut())
@@ -1007,7 +1067,7 @@ mod tests {
         );
         let short = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            StandardCodecs.load(&[&free_reqs[0]], &io),
+            load(&io, &[(&StandardCodecs, &free_reqs[0])]),
         )
         .await
         .expect("the long call left room in the budget")
@@ -1122,11 +1182,11 @@ mod tests {
             self.0
         }
 
-        async fn load(
+        async fn decode(
             &self,
-            _reqs: &[&ChunkLoadRequest<'_>],
-            _io: &ChunkIo,
-        ) -> Result<Vec<RasterLoadResult>, ArrowError> {
+            _req: &ChunkLoadRequest<'_>,
+            _chunk: FetchedChunk,
+        ) -> Result<RasterLoadResult, ArrowError> {
             unreachable!("dispatch only")
         }
     }

@@ -244,7 +244,7 @@ impl RasterLoaderRegistry {
         self.codecs.insert(codec.name().to_string(), codec);
     }
 
-    /// The [`ChunkCodec`] that loads bands with these `codecs`: the one
+    /// The [`ChunkCodec`] that decodes bands with these `codecs`: the one
     /// registered for the name of the first codec, or [`StandardCodecs`]
     /// when none is.
     pub fn codec_for(&self, codecs: &str) -> Result<Arc<dyn ChunkCodec>, ArrowError> {
@@ -352,7 +352,7 @@ pub struct RasterLoaderConfig {
     /// The session's [`RasterIoBudget`], shared with the session's GDAL
     /// loader and read by `RS_FromPath`.
     pub io_budget: RasterIoBudgetOption,
-    /// The session's object stores, which [`ChunkCodec`]s read through.
+    /// The session's object stores, which band chunks are read from.
     pub object_stores: ObjectStoresOption,
     /// The session's limits on chunk reads through those stores.
     pub fetch_limits: FetchLimitsOption,
@@ -430,7 +430,7 @@ impl RasterLoaderConfig {
         self
     }
 
-    /// What [`ChunkCodec`]s read through: the session's object stores and
+    /// What band chunks are read through: the session's object stores and
     /// fetch limits, or `None` until object stores are attached.
     pub fn chunk_io(&self) -> Option<ChunkIo> {
         let stores = self.object_stores.0.as_ref()?;
@@ -662,7 +662,7 @@ impl ConfigField for RasterLoaderConfig {
         self.object_stores.visit(
             v,
             &object_stores_key,
-            "Session object stores that raster chunk codecs read through",
+            "Session object stores that raster band chunks are read from",
         );
         let fetch_limits_key = if key_prefix.is_empty() {
             "fetch_limits".to_string()

@@ -20,16 +20,16 @@
 //! A band whose `codecs` is `[{"name": "sedona.gdal", "configuration":
 //! {"band": N}}]` holds a complete file GDAL can open (a GeoTIFF, a PNG, a
 //! VRT, …) as its chunk, usually a whole object and possibly a byte range
-//! that spans one file embedded in another. The codec fetches those bytes
-//! through the session's [`ChunkIo`], hands them to GDAL as a `/vsimem/`
-//! file, and reads band `N` (1-based, default 1) out of it.
+//! that spans one file embedded in another. The codec is handed those bytes,
+//! exposes them to GDAL as a `/vsimem/` file without copying them, and reads
+//! band `N` (1-based, default 1) out of it. Bands of one file share its
+//! fetched bytes and each open it.
 //!
 //! GDAL does no I/O of its own here, with one exception: a VRT's sources
 //! are opened by GDAL, outside the session's object stores. A VRT's
 //! relative source paths resolve against `/vsimem/`, so only absolute
 //! sources are found.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -37,15 +37,14 @@ use arrow_schema::ArrowError;
 use async_trait::async_trait;
 use datafusion_common::DataFusionError;
 use datafusion_common_runtime::SpawnedTask;
-use futures::TryStreamExt;
 use sedona_raster::chunk::{GDAL_CODEC, parse_codecs};
-use sedona_raster::chunk_codec::{ChunkCodec, ChunkIo, ChunkLoadRequest, fetch_ahead};
+use sedona_raster::chunk_codec::{ChunkCodec, ChunkLoadRequest, FetchedChunk};
 use sedona_raster::raster_loader::RasterLoadResult;
 
 use crate::gdal_common::with_gdal;
 use crate::raster_loader::{CancelOnDrop, GdalLoader, ReadShape, read_file};
 
-/// Loads `sedona.gdal` bands. See the [module docs](self).
+/// Decodes `sedona.gdal` bands. See the [module docs](self).
 #[derive(Debug, Default)]
 pub struct GdalCodec;
 
@@ -58,25 +57,6 @@ impl GdalCodec {
 
 /// Source of unique `/vsimem/` names.
 static MEM_FILE_ID: AtomicU64 = AtomicU64::new(0);
-
-/// `/vsimem/` files that are unlinked when this is dropped, so a load that
-/// fails or is cancelled leaves none behind.
-#[derive(Default)]
-struct MemFiles(Vec<String>);
-
-impl Drop for MemFiles {
-    fn drop(&mut self) {
-        if self.0.is_empty() {
-            return;
-        }
-        let _ = with_gdal(|gdal| {
-            for name in &self.0 {
-                let _ = gdal.unlink_mem_file(name);
-            }
-            Ok(())
-        });
-    }
-}
 
 /// The band (1-based) a request's `sedona.gdal` codec reads.
 fn band_of(req: &ChunkLoadRequest<'_>) -> Result<usize, ArrowError> {
@@ -129,108 +109,54 @@ impl ChunkCodec for GdalCodec {
         GDAL_CODEC
     }
 
-    async fn load(
+    /// Open the chunk's bytes as a `/vsimem/` file and read the band's
+    /// window, on the blocking pool. The file is unlinked before the bytes
+    /// (and their reservation) go.
+    async fn decode(
         &self,
-        reqs: &[&ChunkLoadRequest<'_>],
-        io: &ChunkIo,
-    ) -> Result<Vec<RasterLoadResult>, ArrowError> {
-        // One `/vsimem/` file per distinct chunk, so bands of one file are
-        // fetched once and read from one open dataset.
-        let mut paths: Vec<String> = Vec::new();
-        let mut chunks = Vec::new();
-        let mut members: Vec<Vec<usize>> = Vec::new();
-        let mut file_of = HashMap::new();
-        let mut reads = Vec::with_capacity(reqs.len());
-        for (req_idx, req) in reqs.iter().enumerate() {
-            let band = band_of(req)?;
-            // The checksum is part of the key: rows that name one file
-            // with different checksums each have theirs checked.
-            let key = (
-                req.chunk.uri,
-                req.chunk.offset,
-                req.chunk.size,
-                req.chunk.checksum,
-                req.chunk.inline,
-            );
-            let file = *file_of.entry(key).or_insert_with(|| {
-                let id = MEM_FILE_ID.fetch_add(1, Ordering::Relaxed);
-                paths.push(format!("/vsimem/sedona_chunk_{id}_{}", file_name(req)));
-                chunks.push(req.chunk);
-                members.push(Vec::new());
-                paths.len() - 1
-            });
-            members[file].push(req_idx);
-            reads.push(Some(GdalLoader::validate_read(
-                chunk_label(req),
-                paths[file].clone(),
-                band,
-                &ReadShape {
-                    dim_names: req.dim_names,
-                    source_shape: req.source_shape,
-                    view: req.view,
-                    data_type: req.data_type,
-                },
-            )?));
-        }
-
-        // Files are fetched a few ahead (`fetch_ahead`) and read one at a
-        // time on the blocking pool, in the order they arrive: each is
-        // copied into GDAL's memory, its windows read, and its copy
-        // unlinked. Its reservation of the session's buffer goes once that
-        // is done. GDAL opens nothing outside memory here, so no permit of
-        // the GDAL I/O budget is taken.
+        req: &ChunkLoadRequest<'_>,
+        chunk: FetchedChunk,
+    ) -> Result<RasterLoadResult, ArrowError> {
+        let band = band_of(req)?;
+        let id = MEM_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let path = format!("/vsimem/sedona_chunk_{id}_{}", file_name(req));
+        let read = GdalLoader::validate_read(
+            chunk_label(req),
+            path.clone(),
+            band,
+            &ReadShape {
+                dim_names: req.dim_names,
+                source_shape: req.source_shape,
+                view: req.view,
+                data_type: req.data_type,
+            },
+        )?;
         let cancel = Arc::new(AtomicBool::new(false));
         let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancel));
-        let mut file_reqs: Vec<_> = members
-            .into_iter()
-            .map(|member_idxs| {
-                member_idxs
-                    .into_iter()
-                    .map(|i| (i, reads[i].take().expect("each request reads one file")))
-                    .collect::<Vec<_>>()
+        let task = SpawnedTask::spawn_blocking(move || {
+            with_gdal(|gdal| {
+                // SAFETY: `read_file` opens the file read-only and closes its
+                // dataset before returning, and the guard is dropped after
+                // it, before `chunk` (owned by this closure) is.
+                let _mem_file = unsafe { gdal.borrow_mem_file(&path, chunk.bytes()) }
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                read_file(vec![(0, read)], &cancel)
             })
-            .map(Some)
-            .collect();
-        let mut paths: Vec<Option<String>> = paths.into_iter().map(Some).collect();
-        let mut results: Vec<Option<RasterLoadResult>> = reqs.iter().map(|_| None).collect();
-        let mut fetched = std::pin::pin!(fetch_ahead(io, chunks));
-        while let Some((file, mut chunk)) = fetched.try_next().await? {
-            let path = paths[file].take().expect("each file is fetched once");
-            let file_reqs = file_reqs[file].take().expect("each file is fetched once");
-            let cancel = Arc::clone(&cancel);
-            let read = SpawnedTask::spawn_blocking(move || {
-                let bytes = chunk.take_bytes();
-                with_gdal(|gdal| {
-                    gdal.create_mem_file(&path, &bytes)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))
-                })?;
-                // GDAL holds its own copy, unlinked when this returns.
-                drop(bytes);
-                let _mem_file = MemFiles(vec![path]);
-                let read = read_file(file_reqs, &cancel);
-                // The reservation goes with the copy it accounts for.
-                drop(_mem_file);
-                drop(chunk);
-                read
-            });
-            let read = read
-                .await
-                .map_err(|e| {
-                    ArrowError::ExternalError(Box::new(
-                        sedona_common::sedona_internal_datafusion_err!(
-                            "GDAL chunk codec task panicked: {e}"
-                        ),
-                    ))
-                })?
-                .map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
-            for (req_idx, result) in read {
-                results[req_idx] = Some(result);
-            }
-        }
-        Ok(results
-            .into_iter()
-            .map(|result| result.expect("every file was read or the call returned its error"))
-            .collect())
+        });
+        let mut read = task
+            .await
+            .map_err(|e| {
+                ArrowError::ExternalError(Box::new(sedona_common::sedona_internal_datafusion_err!(
+                    "GDAL chunk codec task panicked: {e}"
+                )))
+            })?
+            .map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
+        let (_, result) = read.pop().ok_or_else(|| {
+            ArrowError::ExternalError(Box::new(sedona_common::sedona_internal_datafusion_err!(
+                "GDAL chunk codec read no band"
+            )))
+        })?;
+        Ok(result)
     }
 }
 
@@ -243,6 +169,7 @@ mod tests {
     use object_store::ObjectStoreExt;
     use sedona_gdal::raster::types::Buffer as GdalBuffer;
     use sedona_raster::chunk::{BandChunk, gdal_codecs};
+    use sedona_raster::chunk_codec::{ChunkIo, load};
     use sedona_raster::fetch_limits::FetchLimits;
     use sedona_raster::view_entries::{ViewEntries, ViewEntry};
     use sedona_schema::raster::BandDataType;
@@ -320,10 +247,17 @@ mod tests {
             ..fetched_band_1
         };
 
-        let results = GdalCodec::new()
-            .load(&[&fetched_band_1, &inline_window, &fetched_band_2], &io)
-            .await
-            .unwrap();
+        let gdal = GdalCodec::new();
+        let results = load(
+            &io,
+            &[
+                (&gdal, &fetched_band_1),
+                (&gdal, &inline_window),
+                (&gdal, &fetched_band_2),
+            ],
+        )
+        .await
+        .unwrap();
         assert_eq!(results[0].bytes.as_slice(), (0..64u8).collect::<Vec<_>>());
         assert_eq!(
             results[2].bytes.as_slice(),
@@ -333,8 +267,9 @@ mod tests {
         assert_eq!(results[1].bytes.as_slice(), &[20, 21, 28, 29, 36, 37]);
         assert_eq!(results[1].source_shape, vec![3, 2]);
         assert!(results[1].view.is_identity(&[3, 2]));
-        // The fetched file's bytes were reserved until it was read, and the
-        // inline one reserved nothing.
+        // The file both fetched bands read was fetched once and its bytes
+        // reserved until both were read; GDAL read them in place, and the
+        // inline file reserved nothing.
         assert_eq!(io.limits().peak_reserved_bytes(), file_bytes.len());
         assert_eq!(io.limits().reserved_bytes(), 0);
 
@@ -345,13 +280,12 @@ mod tests {
             codecs: &band_3,
             ..fetched_band_1
         };
-        assert!(GdalCodec::new().load(&[&missing_band], &io).await.is_err());
+        assert!(load(&io, &[(&gdal, &missing_band)]).await.is_err());
         let wrong_type = ChunkLoadRequest {
             data_type: BandDataType::UInt16,
             ..fetched_band_1
         };
-        let err = GdalCodec::new()
-            .load(&[&wrong_type], &io)
+        let err = load(&io, &[(&gdal, &wrong_type)])
             .await
             .unwrap_err()
             .to_string();
@@ -408,13 +342,13 @@ mod tests {
             ..unchecked
         };
         // The unchecked row comes first; the stale row is still checked.
-        let err = GdalCodec::new()
-            .load(&[&unchecked, &checked], &io)
+        let gdal = GdalCodec::new();
+        let err = load(&io, &[(&gdal, &unchecked), (&gdal, &checked)])
             .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("has changed since it was referenced"), "{err}");
-        let results = GdalCodec::new().load(&[&unchecked], &io).await.unwrap();
+        let results = load(&io, &[(&gdal, &unchecked)]).await.unwrap();
         assert_eq!(results[0].bytes.as_slice(), &[99; 4]);
     }
 
@@ -433,8 +367,12 @@ mod tests {
             (r#"["sedona.gdal","zstd"]"#, "only codec"),
             (r#"["zstd"]"#, "is not 'sedona.gdal'"),
         ] {
+            let chunk = BandChunk {
+                inline: Some(b"unused"),
+                ..Default::default()
+            };
             let req = ChunkLoadRequest {
-                chunk: BandChunk::whole_object("/unused.tif"),
+                chunk,
                 codecs,
                 dim_names: &["y", "x"],
                 source_shape: &[1, 1],
@@ -442,8 +380,9 @@ mod tests {
                 data_type: BandDataType::UInt8,
                 fill_value: None,
             };
+            let fetched = io.fetch(&chunk).await.unwrap();
             let err = GdalCodec::new()
-                .load(&[&req], &io)
+                .decode(&req, fetched)
                 .await
                 .unwrap_err()
                 .to_string();
