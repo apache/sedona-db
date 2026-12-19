@@ -1233,4 +1233,440 @@ mod test {
             "Geometry column should preserve geoarrow extension metadata"
         );
     }
+
+    #[rstest]
+    #[tokio::test]
+    async fn pruning_nested_struct_native_geostats(#[values(false, true)] pushdown_filters: bool) {
+        use arrow_array::{ArrayRef, Int64Array, StructArray};
+        use arrow_schema::Fields;
+        use datafusion::functions::core::expr_fn::get_field;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+        use sedona_testing::create::create_array;
+        use tempfile::tempdir;
+
+        // Schema with both 1-level (some_struct.geom) and 2-level (a.b.geom) nested geometry
+        // and NO top-level geometry column (so GeoParquetMetadata is None).
+        let geom_field = Arc::new(WKB_GEOMETRY.to_storage_field("geom", true).unwrap());
+        let some_struct_fields: Fields = vec![geom_field.clone()].into();
+        let inner_b_fields: Fields = vec![geom_field.clone()].into();
+        let outer_a_fields: Fields = vec![Arc::new(Field::new(
+            "b",
+            DataType::Struct(inner_b_fields.clone()),
+            true,
+        ))]
+        .into();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "some_struct",
+                DataType::Struct(some_struct_fields.clone()),
+                true,
+            ),
+            Field::new("a", DataType::Struct(outer_a_fields.clone()), true),
+        ]));
+
+        let make_batch = |id: i64, wkt_s: &str, wkt_ab: &str| {
+            let geom_s = create_array(&[Some(wkt_s)], &WKB_GEOMETRY);
+            let some_struct: ArrayRef = Arc::new(
+                StructArray::try_new(some_struct_fields.clone(), vec![geom_s], None).unwrap(),
+            );
+            let geom_ab = create_array(&[Some(wkt_ab)], &WKB_GEOMETRY);
+            let inner_b: ArrayRef = Arc::new(
+                StructArray::try_new(inner_b_fields.clone(), vec![geom_ab], None).unwrap(),
+            );
+            let outer_a: ArrayRef = Arc::new(
+                StructArray::try_new(outer_a_fields.clone(), vec![inner_b], None).unwrap(),
+            );
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(vec![id])), some_struct, outer_a],
+            )
+            .unwrap()
+        };
+
+        let tmpdir = tempdir().unwrap();
+        let path = tmpdir.path().join("nested.parquet");
+        let file = std::fs::File::create(&path).unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .build();
+        let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).unwrap();
+        // RG 0: some_struct.geom at (0, 0), a.b.geom at (100, 100)
+        writer
+            .write(&make_batch(1, "POINT (0 0)", "POINT (100 100)"))
+            .unwrap();
+        writer.flush().unwrap();
+        // RG 1: some_struct.geom at (100, 100), a.b.geom at (0, 0)
+        writer
+            .write(&make_batch(2, "POINT (100 100)", "POINT (0 0)"))
+            .unwrap();
+        writer.close().unwrap();
+
+        let ctx = setup_context();
+        ctx.sql(&format!(
+            "SET datafusion.execution.parquet.pushdown_filters TO {pushdown_filters}"
+        ))
+        .await
+        .unwrap();
+
+        // Dummy UDF always returns true so only spatial row-group pruning removes rows
+        let udf: ScalarUDF = SimpleScalarUDF::new_with_signature(
+            "st_intersects",
+            Signature::any(2, Volatility::Immutable),
+            DataType::Boolean,
+            Arc::new(|_args| Ok(ScalarValue::Boolean(Some(true)).into())),
+        )
+        .into();
+        ctx.register_udf(udf.clone());
+
+        let storage_field = WKB_GEOMETRY.to_storage_field("", true).unwrap();
+        let non_intersecting_lit = Expr::Literal(
+            create_scalar(Some("POINT (50 50)"), &WKB_GEOMETRY),
+            Some(storage_field.metadata().into()),
+        );
+        let origin_lit = Expr::Literal(
+            create_scalar(Some("POINT (0 0)"), &WKB_GEOMETRY),
+            Some(storage_field.metadata().into()),
+        );
+
+        // 1-level nested struct: non-intersecting prunes both row groups
+        let batches_out = ctx
+            .table(path.to_str().unwrap())
+            .await
+            .unwrap()
+            .filter(udf.call(vec![
+                get_field(col("some_struct"), "geom"),
+                non_intersecting_lit.clone(),
+            ]))
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert!(
+            batches_out.is_empty(),
+            "Expected all row groups to be pruned for some_struct.geom, got {} batches",
+            batches_out.len()
+        );
+
+        // 1-level nested struct: origin matches only row group 0 (id = 1)
+        let batches_out = ctx
+            .table(path.to_str().unwrap())
+            .await
+            .unwrap()
+            .filter(udf.call(vec![
+                get_field(col("some_struct"), "geom"),
+                origin_lit.clone(),
+            ]))
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let ids: Vec<i64> = batches_out
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, vec![1]);
+
+        // 2-level nested struct (a.b.geom): origin matches only row group 1 (id = 2)
+        let batches_out = ctx
+            .table(path.to_str().unwrap())
+            .await
+            .unwrap()
+            .filter(udf.call(vec![
+                get_field(get_field(col("a"), "b"), "geom"),
+                origin_lit.clone(),
+            ]))
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let ids: Vec<i64> = batches_out
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, vec![2]);
+
+        // Compound AND across two nested paths with disjoint boxes prunes both row groups
+        let batches_out = ctx
+            .table(path.to_str().unwrap())
+            .await
+            .unwrap()
+            .filter(
+                udf.call(vec![
+                    get_field(col("some_struct"), "geom"),
+                    origin_lit.clone(),
+                ])
+                .and(udf.call(vec![
+                    get_field(get_field(col("a"), "b"), "geom"),
+                    origin_lit.clone(),
+                ])),
+            )
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert!(batches_out.is_empty());
+
+        // Exercise real SQL dot and get_field syntax (some_struct.geom, a.b.geom, get_field(a, 'b', 'geom'))
+        let fns = sedona_functions::register::default_function_set();
+        let st_point: ScalarUDF = fns.scalar_udf("st_point").unwrap().clone().into();
+        ctx.register_udf(st_point);
+        let path_str = path.to_str().unwrap();
+
+        let sql_ids = |batches: &[RecordBatch]| -> Vec<i64> {
+            batches
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect()
+        };
+
+        let batches_out = ctx
+            .sql(&format!(
+                "SELECT id FROM '{path_str}' WHERE st_intersects(some_struct.geom, st_point(0, 0))"
+            ))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(sql_ids(&batches_out), vec![1]);
+
+        let batches_out = ctx
+            .sql(&format!(
+                "SELECT id FROM '{path_str}' WHERE st_intersects(a.b.geom, st_point(0, 0))"
+            ))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(sql_ids(&batches_out), vec![2]);
+
+        let batches_out = ctx
+            .sql(&format!(
+                "SELECT id FROM '{path_str}' WHERE st_intersects(get_field(a, 'b', 'geom'), st_point(50, 50))"
+            ))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert!(batches_out.is_empty());
+
+        // Disabling pruning must keep both row groups even for a non-intersecting window
+        ctx.sql("SET datafusion.execution.parquet.pruning TO false")
+            .await
+            .unwrap();
+        let batches_out = ctx
+            .table(path.to_str().unwrap())
+            .await
+            .unwrap()
+            .filter(udf.call(vec![
+                get_field(col("some_struct"), "geom"),
+                non_intersecting_lit,
+            ]))
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let total_rows: usize = batches_out.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 2);
+    }
+
+    #[tokio::test]
+    async fn pruning_nested_struct_reordered_fields_and_mixed_top_level() {
+        use arrow_array::{ArrayRef, Int64Array, StructArray};
+        use arrow_schema::Fields;
+        use datafusion::functions::core::expr_fn::get_field;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+        use sedona_testing::create::create_array;
+        use tempfile::tempdir;
+
+        // File a: (id, top_geom, some_struct: { geom, other_geom })
+        // File b: (id, some_struct: { other_geom, geom }, top_geom)
+        let geom_field = Arc::new(WKB_GEOMETRY.to_storage_field("geom", true).unwrap());
+        let other_geom_field = Arc::new(WKB_GEOMETRY.to_storage_field("other_geom", true).unwrap());
+        let top_geom_field = WKB_GEOMETRY.to_storage_field("top_geom", true).unwrap();
+
+        let fields_a: Fields = vec![geom_field.clone(), other_geom_field.clone()].into();
+        let schema_a = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            top_geom_field.clone(),
+            Field::new("some_struct", DataType::Struct(fields_a.clone()), true),
+        ]));
+
+        let fields_b: Fields = vec![other_geom_field.clone(), geom_field.clone()].into();
+        let schema_b = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("some_struct", DataType::Struct(fields_b.clone()), true),
+            top_geom_field,
+        ]));
+
+        let tmpdir = tempdir().unwrap();
+
+        // Write a.parquet: top_geom at (100, 100), some_struct.geom at (0, 0), other_geom at (100, 100)
+        {
+            let file = std::fs::File::create(tmpdir.path().join("a.parquet")).unwrap();
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(1))
+                .build();
+            let mut writer = ArrowWriter::try_new(file, schema_a.clone(), Some(props)).unwrap();
+            let struct_arr: ArrayRef = Arc::new(
+                StructArray::try_new(
+                    fields_a,
+                    vec![
+                        create_array(&[Some("POINT (0 0)")], &WKB_GEOMETRY),
+                        create_array(&[Some("POINT (100 100)")], &WKB_GEOMETRY),
+                    ],
+                    None,
+                )
+                .unwrap(),
+            );
+            let batch = RecordBatch::try_new(
+                schema_a,
+                vec![
+                    Arc::new(Int64Array::from(vec![1])),
+                    create_array(&[Some("POINT (100 100)")], &WKB_GEOMETRY),
+                    struct_arr,
+                ],
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+
+        // Write b.parquet: top_geom at (100, 100), some_struct.other_geom at (100, 100), some_struct.geom at (0, 0)
+        {
+            let file = std::fs::File::create(tmpdir.path().join("b.parquet")).unwrap();
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(1))
+                .build();
+            let mut writer = ArrowWriter::try_new(file, schema_b.clone(), Some(props)).unwrap();
+            let struct_arr: ArrayRef = Arc::new(
+                StructArray::try_new(
+                    fields_b,
+                    vec![
+                        create_array(&[Some("POINT (100 100)")], &WKB_GEOMETRY),
+                        create_array(&[Some("POINT (0 0)")], &WKB_GEOMETRY),
+                    ],
+                    None,
+                )
+                .unwrap(),
+            );
+            let batch = RecordBatch::try_new(
+                schema_b,
+                vec![
+                    Arc::new(Int64Array::from(vec![2])),
+                    struct_arr,
+                    create_array(&[Some("POINT (100 100)")], &WKB_GEOMETRY),
+                ],
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+
+        let ctx = setup_context();
+        let udf: ScalarUDF = SimpleScalarUDF::new_with_signature(
+            "st_intersects",
+            Signature::any(2, Volatility::Immutable),
+            DataType::Boolean,
+            Arc::new(|_args| Ok(ScalarValue::Boolean(Some(true)).into())),
+        )
+        .into();
+
+        let storage_field = WKB_GEOMETRY.to_storage_field("", true).unwrap();
+        let origin_lit = Expr::Literal(
+            create_scalar(Some("POINT (0 0)"), &WKB_GEOMETRY),
+            Some(storage_field.metadata().into()),
+        );
+        let far_lit = Expr::Literal(
+            create_scalar(Some("POINT (50 50)"), &WKB_GEOMETRY),
+            Some(storage_field.metadata().into()),
+        );
+
+        let glob = format!("{}/*.parquet", tmpdir.path().to_str().unwrap());
+
+        // Filtering on some_struct.geom near origin must keep BOTH files despite reordered struct fields
+        // and despite top_geom being at (100, 100)
+        let batches_out = ctx
+            .table(&glob)
+            .await
+            .unwrap()
+            .filter(udf.call(vec![
+                get_field(col("some_struct"), "geom"),
+                origin_lit.clone(),
+            ]))
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let mut ids: Vec<i64> = batches_out
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec![1, 2]);
+
+        // Filtering on some_struct.other_geom near origin must prune BOTH files
+        let batches_out = ctx
+            .table(&glob)
+            .await
+            .unwrap()
+            .filter(udf.call(vec![
+                get_field(col("some_struct"), "other_geom"),
+                origin_lit,
+            ]))
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert!(batches_out.is_empty());
+
+        // Filtering on some_struct.geom near (50, 50) must prune BOTH files
+        let batches_out = ctx
+            .table(&glob)
+            .await
+            .unwrap()
+            .filter(udf.call(vec![get_field(col("some_struct"), "geom"), far_lit]))
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert!(batches_out.is_empty());
+    }
 }
