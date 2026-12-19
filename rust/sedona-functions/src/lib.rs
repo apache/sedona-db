@@ -36,6 +36,7 @@ pub mod st_envelope;
 pub mod st_envelope_agg;
 mod st_flipcoordinates;
 mod st_force_dim;
+mod st_forcecollection;
 mod st_geohash;
 mod st_geometries;
 mod st_geometryn;
