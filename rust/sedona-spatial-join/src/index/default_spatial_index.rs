@@ -440,12 +440,16 @@ impl SpatialIndex for DefaultSpatialIndex {
             None
         };
 
-        // Perform best-first KNN search. When the index has no antimeridian wraparound,
-        // each R-tree leaf box encloses the full item and every leaf slot has a distinct
-        // item_index, so we can defer exact item distance computation until a leaf box
-        // reaches the top of the min-heap and prune pushes against the running k-th
-        // exact distance.
-        let initial_results: Vec<(u32, f64)> = if self.inner.wraparound.is_none() {
+        // Perform best-first KNN search. When the index has no antimeridian wraparound
+        // and contains non-point geometries, each R-tree leaf box encloses the full item
+        // and every leaf slot has a distinct item_index, so we can defer exact item
+        // distance computation until a leaf box reaches the top of the min-heap and prune
+        // pushes against the running k-th exact distance. Point-only indexes keep
+        // `neighbors_with_callbacks` because evaluating a leaf bound can cost as much as
+        // the point distance itself.
+        let initial_results: Vec<(u32, f64)> = if self.inner.wraparound.is_none()
+            && !geometry_accessor.is_point_only()
+        {
             if !use_spheroid && let Geometry::Point(p) = &probe_geom {
                 let p = *p;
                 knn_search_rtree(
@@ -590,14 +594,19 @@ impl SpatialIndex for DefaultSpatialIndex {
                 all_distances_with_indices
                     .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-                // Include all results up to and including those with the same distance as the k-th result
+                // Include all results up to and including those with the same distance as the k-th result.
+                // Compare against the k-th distance from this pass so pass-1 segment-selection rounding
+                // cannot drop ties at large distances.
+                let tie_distance = all_distances_with_indices
+                    .get(k_idx)
+                    .map_or(max_distance, |&(d, _)| d);
                 let mut tie_breaker_results: Vec<(u32, f64)> = Vec::new();
 
                 for (i, &(distance, result_idx)) in all_distances_with_indices.iter().enumerate() {
                     if i < k as usize {
                         // Include the first k results
                         tie_breaker_results.push((result_idx, distance));
-                    } else if (distance - max_distance).abs() <= DISTANCE_TOLERANCE {
+                    } else if (distance - tie_distance).abs() <= DISTANCE_TOLERANCE {
                         // Include tie-breakers (same distance as k-th result)
                         tie_breaker_results.push((result_idx, distance));
                     } else {
@@ -2204,6 +2213,65 @@ mod tests {
         assert_eq!(build_positions_with_ties.len(), 4);
         assert_eq!(tie_distances.len(), build_positions_with_ties.len());
         assert!(tie_distances.iter().all(|dist| dist.is_finite()));
+    }
+
+    #[tokio::test]
+    async fn test_knn_tie_breakers_large_equidistant_linestring() {
+        let options = SpatialJoinOptions {
+            execution_mode: ExecutionMode::PrepareBuild,
+            ..Default::default()
+        };
+        let spatial_predicate = SpatialPredicate::KNearestNeighbors(KNNPredicate::new(
+            Arc::new(Column::new("geom", 0)),
+            Arc::new(Column::new("geom", 1)),
+            1,
+            false,
+            JoinSide::Left,
+        ));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "geom",
+            DataType::Binary,
+            true,
+        )]));
+        let builder = DefaultSpatialIndexBuilder::new(
+            schema.clone(),
+            spatial_predicate,
+            options,
+            JoinType::Inner,
+            1,
+            SpatialJoinBuildMetrics::default(),
+        )
+        .unwrap();
+
+        let line = "LINESTRING (9999900 10000100,20000000 0,10000000 -10000000)";
+        let geom_batch = create_array(&[Some(line), Some(line)], &WKB_GEOMETRY);
+        let indexed_batch = EvaluatedBatch {
+            batch: RecordBatch::new_empty(schema.clone()),
+            geom_array: EvaluatedGeometryArray::try_new(geom_batch, &WKB_GEOMETRY).unwrap(),
+        };
+        let index = build_index(builder, indexed_batch, schema).await;
+
+        let query_geom = create_array(&[Some("POINT (0 0)")], &WKB_GEOMETRY);
+        let query_array = EvaluatedGeometryArray::try_new(query_geom, &WKB_GEOMETRY).unwrap();
+        let query_wkb = query_array.wkbs()[0].as_ref().unwrap();
+
+        let mut positions = Vec::new();
+        let mut distances = Vec::new();
+        let result = index
+            .query_knn(
+                query_wkb,
+                1,
+                false,
+                true,
+                &mut positions,
+                Some(&mut distances),
+            )
+            .unwrap();
+
+        assert_eq!(result.count, 2);
+        assert_eq!(positions.len(), 2);
+        assert_eq!(distances.len(), 2);
+        assert_eq!(distances[0], distances[1]);
     }
 
     #[tokio::test]
