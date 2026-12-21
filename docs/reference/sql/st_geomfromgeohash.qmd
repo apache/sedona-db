@@ -35,12 +35,13 @@ kernels:
 ## Description
 
 Decodes a case-insensitive GeoHash into a bounding polygon with longitude and
-latitude in degrees. By default the function uses the full string. A shorter
-`precision` selects a larger cell using just that many leading characters.
+latitude in degrees. Omitting `precision`, passing `NULL`, or specifying a
+precision greater than the string length decodes the full GeoHash. A shorter
+precision selects a larger cell using just that many leading characters.
 An empty string or zero precision selects the whole world.
 
-A negative precision, an invalid character in the decoded prefix, or a
-`NULL` argument returns `NULL`.
+A `NULL` GeoHash, a negative precision, or an invalid character in the decoded
+prefix returns `NULL`.
 
 ## Examples
 

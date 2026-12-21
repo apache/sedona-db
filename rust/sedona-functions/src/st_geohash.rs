@@ -514,10 +514,9 @@ fn ensure_wgs84_crs(arg_type: &SedonaType) -> Result<()> {
 /// for any precision above `i64::MAX`. That is a signature the function offers
 /// but could not honour.
 ///
-/// Nothing is lost by saturating: [`geohash_encode`] caps precision at
-/// [`MAX_PRECISION`], so every value at or above 20 already produces the same
-/// 20-character hash. A `UInt64` precision of `u64::MAX` therefore encodes
-/// exactly as a precision of 20 does, which is what the cap already promised.
+/// Saturation preserves both uses of precision. [`geohash_encode`] caps it at
+/// [`MAX_PRECISION`], and the GeoHash decoders stop at the end of the input,
+/// so a limit of `i64::MAX` still decodes the full hash.
 ///
 /// Every other integer width fits in an `i64` and is cast directly.
 pub(super) fn precision_as_int64(arg: &ColumnarValue, num_rows: usize) -> Result<ArrayRef> {

@@ -82,16 +82,25 @@ impl SedonaScalarKernel for GeoHashDecoder {
             .map(|arg| precision_as_int64(arg, len))
             .transpose()?;
         let precision = precision.as_deref().map(as_int64_array).transpose()?;
-        let mut builder = BinaryBuilder::new();
+        let item_bytes = match self {
+            Self::Center => 21, // WKB header and one XY pair
+            Self::Cell => 93,   // WKB header, two counts and five XY pairs
+        };
+        let mut builder = BinaryBuilder::with_capacity(len, item_bytes * len);
 
         for (i, hash) in as_string_view_array(&hashes)?.iter().enumerate() {
+            // Like Apache Sedona, return NULL for negative precision or an invalid prefix.
+            // PostGIS instead decodes the full hash for negative precision and errors on bad input.
             let limit = match precision {
-                Some(values) if values.is_null(i) || values.value(i) < 0 => {
-                    builder.append_null();
-                    continue;
+                Some(values) if !values.is_null(i) => {
+                    let value = values.value(i);
+                    if value < 0 {
+                        builder.append_null();
+                        continue;
+                    }
+                    usize::try_from(value).unwrap_or(usize::MAX)
                 }
-                Some(values) => values.value(i) as usize,
-                None => usize::MAX,
+                _ => usize::MAX, // Omitted or NULL precision selects the full hash.
             };
             let Some([west, south, east, north]) = hash.and_then(|s| decode_cell(s, limit)) else {
                 builder.append_null();
@@ -216,11 +225,55 @@ mod tests {
             &[
                 Some("POINT (0.87890625 0.966796875)"),
                 Some("POINT (0 0)"),
-                None,
+                Some("POINT (0.9999972581863403 0.9999999403953552)"),
                 None,
             ],
             &WKB_GEOMETRY,
         );
         assert_array_equal(&result, &expected, &WKB_GEOMETRY);
+    }
+
+    #[test]
+    fn decode_untyped_nulls() {
+        let tester = ScalarUdfTester::new(
+            st_pointfromgeohash_udf().into(),
+            vec![
+                SedonaType::Arrow(DataType::LargeUtf8),
+                SedonaType::Arrow(DataType::Null),
+            ],
+        );
+        let result = tester
+            .invoke_scalar_scalar("9qqj7nmxncgyy4d0dbxqz0", ScalarValue::Null)
+            .unwrap();
+        tester.assert_scalar_result_equals(result, "POINT (-115.17281600000001 36.11464599999999)");
+
+        for udf in [st_geomfromgeohash_udf(), st_pointfromgeohash_udf()] {
+            let tester = ScalarUdfTester::new(udf.into(), vec![SedonaType::Arrow(DataType::Null)]);
+            tester.assert_scalar_result_equals(
+                tester.invoke_scalar(ScalarValue::Null).unwrap(),
+                ScalarValue::Null,
+            );
+        }
+    }
+
+    #[test]
+    fn decode_unsigned_precision() {
+        let tester = ScalarUdfTester::new(
+            st_geomfromgeohash_udf().into(),
+            vec![
+                SedonaType::Arrow(DataType::Utf8),
+                SedonaType::Arrow(DataType::UInt64),
+            ],
+        );
+        // 2^32 would truncate to zero on a 32-bit target with an unchecked cast.
+        for precision in [None, Some(3), Some(1_u64 << 32), Some(u64::MAX)] {
+            let result = tester
+                .invoke_scalar_scalar("9q", ScalarValue::UInt64(precision))
+                .unwrap();
+            tester.assert_scalar_result_equals(
+                result,
+                "POLYGON ((-123.75 33.75, -123.75 39.375, -112.5 39.375, -112.5 33.75, -123.75 33.75))",
+            );
+        }
     }
 }
