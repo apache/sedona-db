@@ -27,9 +27,12 @@
 //! [`decode_chunk`] decodes the standard Zarr v3 codecs. It does no I/O:
 //! the caller fetches the chunk's bytes first.
 
-use std::num::NonZeroU64;
+use std::fmt;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use arrow_buffer::Buffer;
+use lru::LruCache;
 use sedona_schema::raster::BandDataType;
 use serde_json::{Map, Value};
 
@@ -131,22 +134,36 @@ impl Codec {
     /// The JSON text of a codec list holding only this codec, as stored in
     /// the band's `codecs` column.
     ///
-    /// Object keys are written sorted at every level, so one codec has one
-    /// spelling whether or not serde_json's `preserve_order` feature is on
-    /// in the build.
+    /// Writer-only options (such as compression `level`) and values equal to
+    /// the codec's default are omitted, codecs with no remaining configuration
+    /// and `must_understand == true` are written as bare name strings, and
+    /// object keys are sorted at every level so one codec has one canonical
+    /// spelling whether or not serde_json's `preserve_order` feature is on in
+    /// the build.
     pub fn to_list_json(&self) -> String {
+        codecs_json(std::slice::from_ref(self))
+    }
+
+    /// Write the compact canonical JSON of a single-element codec list
+    /// holding this codec directly into `out`.
+    pub fn write_list_json(&self, out: &mut impl fmt::Write) -> fmt::Result {
+        write_codecs_json(std::slice::from_ref(self), out)
+    }
+
+    fn to_compact_entry(&self) -> Value {
+        let configuration = compact_configuration(&self.name, &self.configuration);
+        if self.must_understand && configuration.is_empty() {
+            return Value::String(self.name.clone());
+        }
         let mut entry = Map::new();
         entry.insert("name".to_string(), Value::String(self.name.clone()));
-        entry.insert(
-            "configuration".to_string(),
-            Value::Object(self.configuration.clone()),
-        );
+        if !configuration.is_empty() {
+            entry.insert("configuration".to_string(), Value::Object(configuration));
+        }
         if !self.must_understand {
             entry.insert("must_understand".to_string(), Value::Bool(false));
         }
-        let mut out = String::new();
-        write_canonical(&Value::Array(vec![Value::Object(entry)]), &mut out);
-        out
+        Value::Object(entry)
     }
 
     /// The optional integer configuration value `key`. Errors when it is
@@ -176,6 +193,126 @@ impl Codec {
             }),
         }
     }
+}
+
+/// The compact canonical JSON text of a codec list, as stored in the band's
+/// `codecs` column.
+pub fn codecs_json(codecs: &[Codec]) -> String {
+    let mut out = String::new();
+    // Writing to a String is infallible.
+    let _ = write_codecs_json(codecs, &mut out);
+    out
+}
+
+/// Write the compact canonical JSON of a codec list directly into `out`
+/// (for example, straight into an Arrow string builder).
+pub fn write_codecs_json(codecs: &[Codec], out: &mut impl fmt::Write) -> fmt::Result {
+    out.write_char('[')?;
+    for (i, codec) in codecs.iter().enumerate() {
+        if i > 0 {
+            out.write_char(',')?;
+        }
+        write_canonical(&codec.to_compact_entry(), out)?;
+    }
+    out.write_char(']')
+}
+
+fn is_valid_zstd_config(configuration: &Map<String, Value>) -> bool {
+    let valid_level = configuration
+        .get("level")
+        .and_then(Value::as_i64)
+        .is_some_and(|level| (-131_072..=22).contains(&level));
+    let valid_checksum = configuration.get("checksum").is_some_and(Value::is_boolean);
+    valid_level && valid_checksum
+}
+
+fn is_valid_blosc_config(configuration: &Map<String, Value>) -> bool {
+    let valid_cname = configuration
+        .get("cname")
+        .and_then(Value::as_str)
+        .is_some_and(|cname| {
+            matches!(
+                cname,
+                "blosclz" | "lz4" | "lz4hc" | "snappy" | "zlib" | "zstd"
+            )
+        });
+    let valid_clevel = configuration
+        .get("clevel")
+        .and_then(Value::as_u64)
+        .is_some_and(|level| level <= 9);
+    let valid_blocksize = configuration
+        .get("blocksize")
+        .and_then(Value::as_u64)
+        .is_some();
+    let valid_shuffle_and_typesize = match configuration.get("shuffle") {
+        None => {
+            matches!(configuration.get("typesize"), None | Some(Value::Null))
+                || configuration
+                    .get("typesize")
+                    .and_then(Value::as_u64)
+                    .is_some()
+        }
+        Some(Value::String(s)) if s == "noshuffle" => {
+            matches!(configuration.get("typesize"), None | Some(Value::Null))
+                || configuration
+                    .get("typesize")
+                    .and_then(Value::as_u64)
+                    .is_some()
+        }
+        Some(Value::String(s)) if matches!(s.as_str(), "shuffle" | "bitshuffle") => configuration
+            .get("typesize")
+            .and_then(Value::as_u64)
+            .is_some_and(|ts| ts >= 1),
+        _ => false,
+    };
+    valid_cname && valid_clevel && valid_blocksize && valid_shuffle_and_typesize
+}
+
+fn compact_configuration(name: &str, configuration: &Map<String, Value>) -> Map<String, Value> {
+    let drop_zstd_writer_keys = name == "zstd" && is_valid_zstd_config(configuration);
+    let drop_blosc_writer_keys = name == "blosc" && is_valid_blosc_config(configuration);
+
+    let mut out = Map::new();
+    for (key, value) in configuration {
+        let drop = match (name, key.as_str()) {
+            // Band buffers are little-endian; omit the default endianness.
+            ("bytes", "endian") => value.as_str() == Some("little"),
+            // Compression level (0..=9) is write-only; decoders ignore it.
+            ("gzip" | "numcodecs.zlib", "level") => value.as_u64().is_some_and(|level| level <= 9),
+            // Both level and checksum are write-only when valid as a pair;
+            // zstd verifies frame checksums automatically when present.
+            ("zstd", "level" | "checksum") => drop_zstd_writer_keys,
+            // Blosc reads compressor, shuffle, typesize, and blocksize from
+            // the chunk header when decoding; drop only valid configurations.
+            ("blosc", "cname" | "clevel" | "shuffle" | "typesize" | "blocksize") => {
+                drop_blosc_writer_keys
+            }
+            // Zarr v3 sharding_indexed defaults index_location to "end".
+            ("sharding_indexed", "index_location") => value.as_str() == Some("end"),
+            // sedona.gdal defaults to 1-based band 1 (and config_i64 treats null as None).
+            ("sedona.gdal", "band") => matches!(value, Value::Null) || value.as_i64() == Some(1),
+            _ => false,
+        };
+        if drop {
+            continue;
+        }
+        if name == "sharding_indexed"
+            && matches!(key.as_str(), "codecs" | "index_codecs")
+            && let Value::Array(items) = value
+        {
+            let compacted = items
+                .iter()
+                .map(|item| match parse_codec_entry(item.clone()) {
+                    Ok(nested) => nested.to_compact_entry(),
+                    Err(_) => item.clone(),
+                })
+                .collect();
+            out.insert(key.clone(), Value::Array(compacted));
+            continue;
+        }
+        out.insert(key.clone(), value.clone());
+    }
+    out
 }
 
 /// Parse a band's `codecs` JSON into its codec list.
@@ -255,33 +392,184 @@ fn parse_codec_entry(entry: Value) -> Result<Codec, RasterError> {
 }
 
 /// Write `value` as compact JSON with object keys sorted at every level.
-fn write_canonical(value: &Value, out: &mut String) {
+fn write_canonical(value: &Value, out: &mut impl fmt::Write) -> fmt::Result {
     match value {
+        Value::Null => out.write_str("null"),
+        Value::Bool(b) => out.write_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => write!(out, "{n}"),
+        Value::String(s) => write_json_str(s, out),
         Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
-            out.push('{');
+            out.write_char('{')?;
             for (i, key) in keys.into_iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.write_char(',')?;
                 }
-                out.push_str(&Value::String(key.clone()).to_string());
-                out.push(':');
-                write_canonical(&map[key], out);
+                write_json_str(key, out)?;
+                out.write_char(':')?;
+                write_canonical(&map[key], out)?;
             }
-            out.push('}');
+            out.write_char('}')
         }
         Value::Array(items) => {
-            out.push('[');
+            out.write_char('[')?;
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.write_char(',')?;
                 }
-                write_canonical(item, out);
+                write_canonical(item, out)?;
             }
-            out.push(']');
+            out.write_char(']')
         }
-        scalar => out.push_str(&scalar.to_string()),
+    }
+}
+
+fn write_json_str(s: &str, out: &mut impl fmt::Write) -> fmt::Result {
+    out.write_char('"')?;
+    for ch in s.chars() {
+        match ch {
+            '"' => out.write_str("\\\"")?,
+            '\\' => out.write_str("\\\\")?,
+            '\u{08}' => out.write_str("\\b")?,
+            '\u{0C}' => out.write_str("\\f")?,
+            '\n' => out.write_str("\\n")?,
+            '\r' => out.write_str("\\r")?,
+            '\t' => out.write_str("\\t")?,
+            c if (c as u32) < 0x20 => write!(out, "\\u{:04x}", c as u32)?,
+            c => out.write_char(c)?,
+        }
+    }
+    out.write_char('"')
+}
+
+const CODEC_CHAIN_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+const MAX_CACHED_CODECS_LEN: usize = 4096;
+
+static CODEC_CHAIN_CACHE: LazyLock<Mutex<LruCache<String, Arc<CodecChain>>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(CODEC_CHAIN_CACHE_CAPACITY)));
+
+fn get_or_parse_codec_chain(codecs: &str) -> Result<Arc<CodecChain>, RasterError> {
+    if codecs.len() <= MAX_CACHED_CODECS_LEN
+        && let Some(chain) = CODEC_CHAIN_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(codecs)
+            .cloned()
+    {
+        return Ok(chain);
+    }
+
+    let chain = Arc::new(parse_codec_chain(codecs)?);
+    if codecs.len() <= MAX_CACHED_CODECS_LEN {
+        let mut cache = CODEC_CHAIN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cache.get(codecs).cloned() {
+            return Ok(existing);
+        }
+        cache.put(codecs.to_string(), Arc::clone(&chain));
+    }
+    Ok(chain)
+}
+
+fn parse_codec_chain(codecs: &str) -> Result<CodecChain, RasterError> {
+    let mut value: Value = serde_json::from_str(codecs)
+        .map_err(|e| RasterError::Invalid(format!("invalid codecs JSON '{codecs}': {e}")))?;
+    let Value::Array(entries) = &mut value else {
+        return Err(RasterError::Invalid(format!(
+            "invalid codecs JSON '{codecs}': codecs must be a JSON list"
+        )));
+    };
+    for entry in entries {
+        hydrate_zarrs_codec_entry(entry);
+    }
+    let metadata: Vec<MetadataV3> = serde_json::from_value(value)
+        .map_err(|e| RasterError::Invalid(format!("invalid codecs JSON '{codecs}': {e}")))?;
+    CodecChain::from_metadata(&metadata)
+        .map_err(|e| RasterError::Invalid(format!("cannot decode codecs '{codecs}': {e}")))
+}
+
+/// Fill in reader-neutral defaults for compact codec entries whose
+/// `configuration` is absent, `null`, or empty `{}` (such as bare `"bytes"`,
+/// `"zstd"`, `"gzip"`, `"numcodecs.zlib"`, `"blosc"`, or
+/// `{"name": "zstd", "must_understand": false}`), so `zarrs::array::CodecChain`
+/// can deserialize them. Any non-empty explicit `configuration` is left
+/// untouched so partial or invalid configurations still fail validation.
+fn hydrate_zarrs_codec_entry(entry: &mut Value) {
+    if let Value::String(name) = entry
+        && matches!(
+            name.as_str(),
+            "bytes" | "gzip" | "numcodecs.zlib" | "zstd" | "blosc"
+        )
+    {
+        let name = std::mem::take(name);
+        let mut obj = Map::new();
+        obj.insert("name".to_string(), Value::String(name));
+        obj.insert("configuration".to_string(), Value::Object(Map::new()));
+        *entry = Value::Object(obj);
+    }
+
+    let Value::Object(map) = entry else {
+        return;
+    };
+    let Some(name) = map.get("name").and_then(Value::as_str).map(str::to_owned) else {
+        return;
+    };
+
+    if name == "sharding_indexed" {
+        if let Some(Value::Object(cfg)) = map.get_mut("configuration") {
+            for key in ["codecs", "index_codecs"] {
+                if let Some(Value::Array(nested)) = cfg.get_mut(key) {
+                    for item in nested {
+                        hydrate_zarrs_codec_entry(item);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if !matches!(
+        name.as_str(),
+        "bytes" | "gzip" | "numcodecs.zlib" | "zstd" | "blosc"
+    ) {
+        return;
+    }
+
+    // Only hydrate when `configuration` is absent, null, or an empty object.
+    // Non-empty explicit configurations pass through untouched so zarrs
+    // rejects partial or invalid explicit fields.
+    match map.get("configuration") {
+        None | Some(Value::Null) => {
+            map.insert("configuration".to_string(), Value::Object(Map::new()));
+        }
+        Some(Value::Object(cfg)) if cfg.is_empty() => {}
+        Some(_) => return,
+    }
+    let Some(Value::Object(cfg)) = map.get_mut("configuration") else {
+        return;
+    };
+
+    match name.as_str() {
+        "bytes" => {
+            cfg.insert("endian".to_string(), Value::String("little".to_string()));
+        }
+        "gzip" | "numcodecs.zlib" => {
+            cfg.insert("level".to_string(), Value::from(0));
+        }
+        "zstd" => {
+            cfg.insert("level".to_string(), Value::from(0));
+            cfg.insert("checksum".to_string(), Value::Bool(false));
+        }
+        "blosc" => {
+            cfg.insert("cname".to_string(), Value::String("lz4".to_string()));
+            cfg.insert("clevel".to_string(), Value::from(0));
+            cfg.insert(
+                "shuffle".to_string(),
+                Value::String("noshuffle".to_string()),
+            );
+            cfg.insert("blocksize".to_string(), Value::from(0));
+        }
+        _ => {}
     }
 }
 
@@ -303,10 +591,7 @@ pub fn decode_chunk(
     fill_value: Option<&[u8]>,
 ) -> Result<Buffer, RasterError> {
     let invalid = |msg: String| RasterError::Invalid(msg);
-    let metadata: Vec<MetadataV3> = serde_json::from_str(codecs)
-        .map_err(|e| invalid(format!("invalid codecs JSON '{codecs}': {e}")))?;
-    let chain = CodecChain::from_metadata(&metadata)
-        .map_err(|e| invalid(format!("cannot decode codecs '{codecs}': {e}")))?;
+    let chain = get_or_parse_codec_chain(codecs)?;
     let shape = shape
         .iter()
         .map(|&d| {
@@ -428,15 +713,16 @@ mod tests {
         assert_ne!(optional, required);
         assert_eq!(
             optional.to_list_json(),
-            r#"[{"configuration":{},"must_understand":false,"name":"x"}]"#
+            r#"[{"must_understand":false,"name":"x"}]"#
         );
-        assert_eq!(
-            required.to_list_json(),
-            r#"[{"configuration":{},"name":"x"}]"#
-        );
+        assert_eq!(required.to_list_json(), r#"["x"]"#);
         assert_eq!(
             parse_container_codec(&optional.to_list_json()).unwrap(),
             optional
+        );
+        assert_eq!(
+            parse_container_codec(&required.to_list_json()).unwrap(),
+            required
         );
     }
 
@@ -456,18 +742,18 @@ mod tests {
 
     #[test]
     fn to_list_json_round_trips() {
-        let Value::Object(configuration) = json!({"level": 2}) else {
+        let Value::Object(configuration) = json!({"band": 2}) else {
             unreachable!()
         };
-        let codec = Codec::new("zstd", configuration);
+        let codec = Codec::new("sedona.gdal", configuration);
         assert_eq!(
             codec.to_list_json(),
-            r#"[{"configuration":{"level":2},"name":"zstd"}]"#
+            r#"[{"configuration":{"band":2},"name":"sedona.gdal"}]"#
         );
         assert_eq!(parse_container_codec(&codec.to_list_json()).unwrap(), codec);
-        assert_eq!(codec.config_i64("level").unwrap(), Some(2));
+        assert_eq!(codec.config_i64("band").unwrap(), Some(2));
         assert_eq!(codec.config_i64("missing").unwrap(), None);
-        assert!(codec.config_str("level").is_err());
+        assert!(codec.config_str("band").is_err());
     }
 
     #[test]
@@ -633,5 +919,326 @@ mod tests {
         let mut encoded = encode(checked, &values, &[2, 2], BandDataType::UInt16);
         encoded[0] ^= 1;
         assert!(ok(checked, &encoded, &[2, 2], None).is_err());
+    }
+
+    #[test]
+    fn to_list_json_drops_writer_and_default_config_and_uses_bare_names() {
+        let little_bytes = Codec::new(
+            "bytes",
+            json!({"endian": "little"}).as_object().unwrap().clone(),
+        );
+        assert_eq!(little_bytes.to_list_json(), r#"["bytes"]"#);
+        assert!(little_bytes.to_list_json().len() <= 12);
+
+        let big_bytes = Codec::new(
+            "bytes",
+            json!({"endian": "big"}).as_object().unwrap().clone(),
+        );
+        assert_eq!(
+            big_bytes.to_list_json(),
+            r#"[{"configuration":{"endian":"big"},"name":"bytes"}]"#
+        );
+
+        let zstd = Codec::new(
+            "zstd",
+            json!({"level": 3, "checksum": true})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        assert_eq!(zstd.to_list_json(), r#"["zstd"]"#);
+        assert!(zstd.to_list_json().len() <= 12);
+
+        let gzip = Codec::new("gzip", json!({"level": 5}).as_object().unwrap().clone());
+        assert_eq!(gzip.to_list_json(), r#"["gzip"]"#);
+        assert!(gzip.to_list_json().len() <= 12);
+
+        let zlib = Codec::new(
+            "numcodecs.zlib",
+            json!({"level": 6}).as_object().unwrap().clone(),
+        );
+        assert_eq!(zlib.to_list_json(), r#"["numcodecs.zlib"]"#);
+
+        let blosc = Codec::new(
+            "blosc",
+            json!({"cname": "lz4", "clevel": 5, "shuffle": "shuffle", "typesize": 2, "blocksize": 0})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        assert_eq!(blosc.to_list_json(), r#"["blosc"]"#);
+        assert!(blosc.to_list_json().len() <= 12);
+
+        let crc = Codec::new("crc32c", Map::new());
+        assert_eq!(crc.to_list_json(), r#"["crc32c"]"#);
+        assert!(crc.to_list_json().len() <= 12);
+
+        let gdal_default = Codec::new(
+            "sedona.gdal",
+            json!({"band": 1}).as_object().unwrap().clone(),
+        );
+        assert_eq!(gdal_default.to_list_json(), r#"["sedona.gdal"]"#);
+
+        let sharding = parse_codecs(
+            r#"[{"name":"sharding_indexed","configuration":{"chunk_shape":[2,2],"codecs":[{"name":"bytes","configuration":{"endian":"little"}},{"name":"zstd","configuration":{"level":3,"checksum":false}}],"index_codecs":[{"name":"bytes","configuration":{"endian":"little"}},"crc32c"],"index_location":"end"}}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            codecs_json(&sharding),
+            r#"[{"configuration":{"chunk_shape":[2,2],"codecs":["bytes","zstd"],"index_codecs":["bytes","crc32c"]},"name":"sharding_indexed"}]"#
+        );
+
+        let sharding_start = parse_codecs(
+            r#"[{"name":"sharding_indexed","configuration":{"chunk_shape":[2,2],"codecs":["bytes"],"index_codecs":["bytes"],"index_location":"start"}}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            codecs_json(&sharding_start),
+            r#"[{"configuration":{"chunk_shape":[2,2],"codecs":["bytes"],"index_codecs":["bytes"],"index_location":"start"},"name":"sharding_indexed"}]"#
+        );
+    }
+
+    #[test]
+    fn write_canonical_writes_to_generic_fmt_write_and_escapes_strings() {
+        struct CountingWriter {
+            buf: String,
+            fail_after: Option<usize>,
+        }
+        impl fmt::Write for CountingWriter {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                if let Some(limit) = self.fail_after
+                    && self.buf.len() + s.len() > limit
+                {
+                    return Err(fmt::Error);
+                }
+                self.buf.push_str(s);
+                Ok(())
+            }
+        }
+
+        let codecs = parse_codecs(
+            r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"zstd","configuration":{"level":3,"checksum":false}}]"#,
+        )
+        .unwrap();
+        let mut writer = CountingWriter {
+            buf: String::new(),
+            fail_after: None,
+        };
+        write_codecs_json(&codecs, &mut writer).unwrap();
+        assert_eq!(writer.buf, r#"["bytes","zstd"]"#);
+
+        let mut failing = CountingWriter {
+            buf: String::new(),
+            fail_after: Some(4),
+        };
+        assert!(write_codecs_json(&codecs, &mut failing).is_err());
+
+        // Verify write_json_str matches serde_json::to_string across all
+        // ASCII characters (including control chars) and multi-byte UTF-8.
+        let mut all_chars = String::new();
+        for code in 0u8..=0x7F {
+            all_chars.push(code as char);
+        }
+        all_chars.push_str("héllo 🌍 \"quoted\" \\path\\");
+        let mut escaped = String::new();
+        write_canonical(&Value::String(all_chars.clone()), &mut escaped).unwrap();
+        assert_eq!(escaped, serde_json::to_string(&all_chars).unwrap());
+    }
+
+    #[test]
+    fn decode_chunk_accepts_compact_bare_codec_names() {
+        let values = u16_le(&(0..12).collect::<Vec<_>>());
+        for (encode_codecs, compact_codecs) in [
+            (
+                r#"[{"name":"bytes","configuration":{"endian":"little"}}]"#,
+                r#"["bytes"]"#,
+            ),
+            (
+                r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"zstd","configuration":{"level":3,"checksum":true}}]"#,
+                r#"["bytes","zstd"]"#,
+            ),
+            (
+                r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"gzip","configuration":{"level":5}}]"#,
+                r#"["bytes","gzip"]"#,
+            ),
+            (
+                r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"numcodecs.zlib","configuration":{"level":5}}]"#,
+                r#"["bytes","numcodecs.zlib"]"#,
+            ),
+            (
+                r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"blosc","configuration":{"cname":"lz4","clevel":5,"shuffle":"shuffle","typesize":2,"blocksize":0}}]"#,
+                r#"["bytes","blosc"]"#,
+            ),
+            (
+                r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"blosc","configuration":{"cname":"zstd","clevel":3,"shuffle":"bitshuffle","typesize":2,"blocksize":0}}]"#,
+                r#"["bytes","blosc"]"#,
+            ),
+            (
+                r#"[{"name":"transpose","configuration":{"order":[1,0]}},{"name":"bytes","configuration":{"endian":"little"}},{"name":"numcodecs.zlib","configuration":{"level":1}}]"#,
+                r#"[{"configuration":{"order":[1,0]},"name":"transpose"},"bytes","numcodecs.zlib"]"#,
+            ),
+        ] {
+            let encoded = encode(encode_codecs, &values, &[3, 4], BandDataType::UInt16);
+            let decoded = decode_chunk(
+                compact_codecs,
+                &encoded,
+                &[3, 4],
+                BandDataType::UInt16,
+                None,
+            )
+            .unwrap();
+            assert_eq!(decoded.as_slice(), values.as_slice(), "{compact_codecs}");
+        }
+
+        // Compact sharding_indexed round-trip (omits index_location="end" and
+        // uses bare inner codecs).
+        let verbose_shard = r#"[{"name":"sharding_indexed","configuration":{"chunk_shape":[2,2],"codecs":[{"name":"bytes","configuration":{"endian":"little"}},{"name":"zstd","configuration":{"level":1,"checksum":false}}],"index_codecs":[{"name":"bytes","configuration":{"endian":"little"}},"crc32c"],"index_location":"end"}}]"#;
+        let compact_shard = codecs_json(&parse_codecs(verbose_shard).unwrap());
+        let encoded_shard = encode(verbose_shard, &[7u8; 16], &[4, 4], BandDataType::UInt8);
+        let decoded_shard = decode_chunk(
+            &compact_shard,
+            &encoded_shard,
+            &[4, 4],
+            BandDataType::UInt8,
+            None,
+        )
+        .unwrap();
+        assert_eq!(decoded_shard.as_slice(), &[7u8; 16]);
+
+        // Bare ["bytes"] decodes every BandDataType as little-endian.
+        for data_type in [
+            BandDataType::UInt8,
+            BandDataType::UInt16,
+            BandDataType::UInt32,
+            BandDataType::UInt64,
+            BandDataType::Int8,
+            BandDataType::Int16,
+            BandDataType::Int32,
+            BandDataType::Int64,
+            BandDataType::Float32,
+            BandDataType::Float64,
+        ] {
+            let raw: Vec<u8> = (0u8..(data_type.byte_size() * 2) as u8).collect();
+            let decoded = decode_chunk(r#"["bytes"]"#, &raw, &[2], data_type, None).unwrap();
+            assert_eq!(decoded.as_slice(), raw.as_slice(), "{data_type:?}");
+        }
+    }
+
+    #[test]
+    fn decode_chunk_still_rejects_malformed_explicit_configs() {
+        let values = u16_le(&[1, 2, 3, 4]);
+        for bad in [
+            r#"[{"name":"bytes","configuration":{"endian":"middle"}}]"#,
+            r#"[{"name":"bytes","configuration":{"endian":null}}]"#,
+            r#"[{"name":"bytes","configuration":[1]}]"#,
+            r#"["bytes",{"name":"gzip","configuration":{"level":"bad"}}]"#,
+            r#"["bytes",{"name":"gzip","configuration":{"level":99}}]"#,
+            r#"["bytes",{"name":"zstd","configuration":{"level":3}}]"#,
+            r#"["bytes",{"name":"zstd","configuration":{"checksum":true}}]"#,
+            r#"["bytes",{"name":"zstd","configuration":{"checksum":"yes"}}]"#,
+            r#"["bytes",{"name":"blosc","configuration":{"cname":"lz4"}}]"#,
+            r#"["bytes",{"name":"blosc","configuration":{"typesize":2}}]"#,
+            r#"["bytes",{"name":"blosc","configuration":{"shuffle":"shuffle"}}]"#,
+        ] {
+            assert!(
+                decode_chunk(bad, &values, &[2, 2], BandDataType::UInt16, None).is_err(),
+                "{bad} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn compaction_preserves_invalid_out_of_range_and_partial_configs() {
+        let values = u16_le(&[1, 2, 3, 4]);
+        for bad in [
+            r#"[{"name":"bytes","configuration":{"endian":null}}]"#,
+            r#"["bytes",{"name":"gzip","configuration":{"level":99}}]"#,
+            r#"["bytes",{"name":"gzip","configuration":{"level":-1}}]"#,
+            r#"["bytes",{"name":"gzip","configuration":{"level":null}}]"#,
+            r#"["bytes",{"name":"numcodecs.zlib","configuration":{"level":10}}]"#,
+            r#"["bytes",{"name":"zstd","configuration":{"level":23,"checksum":false}}]"#,
+            r#"["bytes",{"name":"zstd","configuration":{"level":3}}]"#,
+            r#"["bytes",{"name":"zstd","configuration":{"level":3,"checksum":null}}]"#,
+            r#"["bytes",{"name":"blosc","configuration":{"cname":"bogus","clevel":5,"shuffle":"noshuffle","blocksize":0}}]"#,
+            r#"["bytes",{"name":"blosc","configuration":{"cname":"lz4","clevel":10,"shuffle":"noshuffle","blocksize":0}}]"#,
+            r#"["bytes",{"name":"blosc","configuration":{"cname":"lz4","clevel":4,"shuffle":"bitshuffle","typesize":0,"blocksize":0}}]"#,
+            r#"["bytes",{"name":"blosc","configuration":{"cname":"lz4"}}]"#,
+            r#"[{"name":"sharding_indexed","configuration":{"chunk_shape":[2,2],"codecs":["bytes"],"index_codecs":["bytes"],"index_location":null}}]"#,
+        ] {
+            let compacted = codecs_json(&parse_codecs(bad).unwrap());
+            assert!(
+                decode_chunk(bad, &values, &[2, 2], BandDataType::UInt16, None).is_err(),
+                "original {bad} should be rejected"
+            );
+            assert!(
+                decode_chunk(&compacted, &values, &[2, 2], BandDataType::UInt16, None).is_err(),
+                "compacted {compacted} (from {bad}) should still be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_must_understand_false_decodes_cleanly() {
+        let mut optional_bytes = Codec::new(
+            "bytes",
+            json!({"endian": "little"}).as_object().unwrap().clone(),
+        );
+        optional_bytes.must_understand = false;
+        assert_eq!(
+            optional_bytes.to_list_json(),
+            r#"[{"must_understand":false,"name":"bytes"}]"#
+        );
+
+        let mut optional_zstd = Codec::new(
+            "zstd",
+            json!({"level": 3, "checksum": false})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        optional_zstd.must_understand = false;
+        assert_eq!(
+            optional_zstd.to_list_json(),
+            r#"[{"must_understand":false,"name":"zstd"}]"#
+        );
+
+        let values = u16_le(&(0..8).collect::<Vec<_>>());
+        let encoded = encode(
+            r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"zstd","configuration":{"level":3,"checksum":false}}]"#,
+            &values,
+            &[2, 4],
+            BandDataType::UInt16,
+        );
+        let compact = codecs_json(&[optional_bytes, optional_zstd]);
+        let decoded =
+            decode_chunk(&compact, &encoded, &[2, 4], BandDataType::UInt16, None).unwrap();
+        assert_eq!(decoded.as_slice(), values.as_slice());
+    }
+
+    #[test]
+    fn codec_chain_cache_reuses_arc_across_threads_and_skips_errors_and_oversized_keys() {
+        let key = r#"["bytes","crc32c"]"#;
+        let first = get_or_parse_codec_chain(key).unwrap();
+        let second = get_or_parse_codec_chain(key).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Concurrent lookups on a fresh compact key share one Arc<CodecChain>.
+        let concurrent_key = r#"["bytes","gzip"]"#;
+        let handles: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(move || get_or_parse_codec_chain(concurrent_key).unwrap()))
+            .collect();
+        let chains: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for chain in &chains[1..] {
+            assert!(Arc::ptr_eq(&chains[0], chain));
+        }
+
+        // Errors are not cached.
+        assert!(get_or_parse_codec_chain("not json").is_err());
+
+        // Oversized valid codec JSON still parses and decodes, bypassing cache.
+        let padded = format!("{}[\"bytes\"]", " ".repeat(MAX_CACHED_CODECS_LEN + 1));
+        let a = get_or_parse_codec_chain(&padded).unwrap();
+        let b = get_or_parse_codec_chain(&padded).unwrap();
+        assert!(!Arc::ptr_eq(&a, &b));
     }
 }
