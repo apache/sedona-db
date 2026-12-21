@@ -197,6 +197,11 @@ impl Codec {
 
 /// The compact canonical JSON text of a codec list, as stored in the band's
 /// `codecs` column.
+///
+/// For persisting codec metadata to external formats read directly by `zarrs`
+/// or `zarr-python` (which require explicit settings such as `bytes` `endian`
+/// for multi-byte data types), use [`explicit_codecs_json`] or
+/// [`write_explicit_codecs_json`].
 pub fn codecs_json(codecs: &[Codec]) -> String {
     let mut out = String::new();
     // Writing to a String is infallible.
@@ -215,6 +220,41 @@ pub fn write_codecs_json(codecs: &[Codec], out: &mut impl fmt::Write) -> fmt::Re
         write_canonical(&codec.to_compact_entry(), out)?;
     }
     out.write_char(']')
+}
+
+/// Expand a band's `codecs` JSON into explicit canonical Zarr v3 codec
+/// metadata suitable for persisting to external formats (such as Parquet or
+/// Iceberg) read directly by `zarrs`, `zarr-python`, or other Zarr v3 clients.
+///
+/// Compact bare codec names and empty configurations are expanded to explicit
+/// objects with reader-neutral defaults (for example, `"bytes"` becomes
+/// `{"configuration":{"endian":"little"},"name":"bytes"}` and `"zstd"` becomes
+/// `{"configuration":{"checksum":false,"level":0},"name":"zstd"}`), while
+/// non-empty explicit configurations are preserved verbatim.
+pub fn explicit_codecs_json(codecs: &str) -> Result<String, RasterError> {
+    let mut out = String::new();
+    write_explicit_codecs_json(codecs, &mut out)?;
+    Ok(out)
+}
+
+/// Write explicit canonical Zarr v3 codec metadata for `codecs` directly into
+/// `out` (for example, straight into an Arrow string builder when persisting
+/// raster columns).
+pub fn write_explicit_codecs_json(
+    codecs: &str,
+    out: &mut impl fmt::Write,
+) -> Result<(), RasterError> {
+    let metadata = parse_and_hydrate_metadata(codecs, true)?;
+    let write_err =
+        |e: fmt::Error| RasterError::Invalid(format!("failed to write codecs JSON: {e}"));
+    out.write_char('[').map_err(write_err)?;
+    for (i, entry) in metadata.iter().enumerate() {
+        if i > 0 {
+            out.write_char(',').map_err(write_err)?;
+        }
+        write_canonical(&metadata_to_explicit_value(entry), out).map_err(write_err)?;
+    }
+    out.write_char(']').map_err(write_err)
 }
 
 fn is_valid_zstd_config(configuration: &Map<String, Value>) -> bool {
@@ -472,84 +512,43 @@ fn get_or_parse_codec_chain(codecs: &str) -> Result<Arc<CodecChain>, RasterError
 }
 
 fn parse_codec_chain(codecs: &str) -> Result<CodecChain, RasterError> {
-    let mut value: Value = serde_json::from_str(codecs)
-        .map_err(|e| RasterError::Invalid(format!("invalid codecs JSON '{codecs}': {e}")))?;
-    let Value::Array(entries) = &mut value else {
-        return Err(RasterError::Invalid(format!(
-            "invalid codecs JSON '{codecs}': codecs must be a JSON list"
-        )));
-    };
-    for entry in entries {
-        hydrate_zarrs_codec_entry(entry);
-    }
-    let metadata: Vec<MetadataV3> = serde_json::from_value(value)
-        .map_err(|e| RasterError::Invalid(format!("invalid codecs JSON '{codecs}': {e}")))?;
+    let metadata = parse_and_hydrate_metadata(codecs, false)?;
     CodecChain::from_metadata(&metadata)
         .map_err(|e| RasterError::Invalid(format!("cannot decode codecs '{codecs}': {e}")))
 }
 
-/// Fill in reader-neutral defaults for compact codec entries whose
-/// `configuration` is absent, `null`, or empty `{}` (such as bare `"bytes"`,
-/// `"zstd"`, `"gzip"`, `"numcodecs.zlib"`, `"blosc"`, or
-/// `{"name": "zstd", "must_understand": false}`), so `zarrs::array::CodecChain`
-/// can deserialize them. Any non-empty explicit `configuration` is left
-/// untouched so partial or invalid configurations still fail validation.
-fn hydrate_zarrs_codec_entry(entry: &mut Value) {
-    if let Value::String(name) = entry
-        && matches!(
-            name.as_str(),
-            "bytes" | "gzip" | "numcodecs.zlib" | "zstd" | "blosc"
-        )
+fn parse_and_hydrate_metadata(
+    codecs: &str,
+    explicit: bool,
+) -> Result<Vec<MetadataV3>, RasterError> {
+    // Deserialize directly into `Vec<MetadataV3>` (rather than `serde_json::Value`)
+    // so serde rejects duplicate entry fields such as two `configuration` keys.
+    let mut metadata: Vec<MetadataV3> = serde_json::from_str(codecs)
+        .map_err(|e| RasterError::Invalid(format!("invalid codecs JSON '{codecs}': {e}")))?;
+    for entry in &mut metadata {
+        hydrate_zarrs_metadata(entry, explicit);
+    }
+    Ok(metadata)
+}
+
+fn metadata_to_explicit_value(entry: &MetadataV3) -> Value {
+    let mut obj = Map::new();
+    obj.insert("name".to_string(), Value::String(entry.name().to_string()));
+    if let Some(cfg) = entry.configuration()
+        && !cfg.is_empty()
     {
-        let name = std::mem::take(name);
-        let mut obj = Map::new();
-        obj.insert("name".to_string(), Value::String(name));
-        obj.insert("configuration".to_string(), Value::Object(Map::new()));
-        *entry = Value::Object(obj);
+        let map: Map<String, Value> = cfg.clone().into();
+        obj.insert("configuration".to_string(), Value::Object(map));
     }
-
-    let Value::Object(map) = entry else {
-        return;
-    };
-    let Some(name) = map.get("name").and_then(Value::as_str).map(str::to_owned) else {
-        return;
-    };
-
-    if name == "sharding_indexed" {
-        if let Some(Value::Object(cfg)) = map.get_mut("configuration") {
-            for key in ["codecs", "index_codecs"] {
-                if let Some(Value::Array(nested)) = cfg.get_mut(key) {
-                    for item in nested {
-                        hydrate_zarrs_codec_entry(item);
-                    }
-                }
-            }
-        }
-        return;
+    if !entry.must_understand() {
+        obj.insert("must_understand".to_string(), Value::Bool(false));
     }
+    Value::Object(obj)
+}
 
-    if !matches!(
-        name.as_str(),
-        "bytes" | "gzip" | "numcodecs.zlib" | "zstd" | "blosc"
-    ) {
-        return;
-    }
-
-    // Only hydrate when `configuration` is absent, null, or an empty object.
-    // Non-empty explicit configurations pass through untouched so zarrs
-    // rejects partial or invalid explicit fields.
-    match map.get("configuration") {
-        None | Some(Value::Null) => {
-            map.insert("configuration".to_string(), Value::Object(Map::new()));
-        }
-        Some(Value::Object(cfg)) if cfg.is_empty() => {}
-        Some(_) => return,
-    }
-    let Some(Value::Object(cfg)) = map.get_mut("configuration") else {
-        return;
-    };
-
-    match name.as_str() {
+fn default_zarrs_configuration(name: &str) -> Option<Map<String, Value>> {
+    let mut cfg = Map::new();
+    match name {
         "bytes" => {
             cfg.insert("endian".to_string(), Value::String("little".to_string()));
         }
@@ -567,9 +566,129 @@ fn hydrate_zarrs_codec_entry(entry: &mut Value) {
                 "shuffle".to_string(),
                 Value::String("noshuffle".to_string()),
             );
+            cfg.insert("typesize".to_string(), Value::from(1));
             cfg.insert("blocksize".to_string(), Value::from(0));
         }
-        _ => {}
+        _ => return None,
+    }
+    Some(cfg)
+}
+
+/// Fill in reader-neutral defaults for compact codec entries whose
+/// `configuration` is absent, `null`, or empty `{}` (such as bare `"bytes"`,
+/// `"zstd"`, `"gzip"`, `"numcodecs.zlib"`, `"blosc"`, or
+/// `{"name": "zstd", "must_understand": false}`), so `zarrs::array::CodecChain`
+/// and external Zarr v3 readers can deserialize them. Any non-empty explicit
+/// `configuration` is left untouched so partial or invalid configurations still
+/// fail validation.
+fn hydrate_zarrs_metadata(entry: &mut MetadataV3, explicit: bool) {
+    if entry.name() == "sharding_indexed" {
+        if let Some(cfg) = entry.configuration() {
+            let mut cfg_map: Map<String, Value> = cfg.clone().into();
+            let mut changed = false;
+            for key in ["codecs", "index_codecs"] {
+                if let Some(Value::Array(nested)) = cfg_map.get_mut(key) {
+                    for item in nested {
+                        hydrate_zarrs_codec_value(item, explicit);
+                        changed = true;
+                    }
+                }
+            }
+            if explicit && !cfg_map.contains_key("index_location") {
+                cfg_map.insert(
+                    "index_location".to_string(),
+                    Value::String("end".to_string()),
+                );
+                changed = true;
+            }
+            if changed {
+                let must_understand = entry.must_understand();
+                *entry = MetadataV3::new_with_configuration(entry.name(), cfg_map)
+                    .with_must_understand(must_understand);
+            }
+        }
+        return;
+    }
+
+    if !entry.configuration_is_none_or_empty() {
+        return;
+    }
+    if let Some(cfg) = default_zarrs_configuration(entry.name()) {
+        let must_understand = entry.must_understand();
+        *entry = MetadataV3::new_with_configuration(entry.name(), cfg)
+            .with_must_understand(must_understand);
+    }
+}
+
+fn hydrate_zarrs_codec_value(entry: &mut Value, explicit: bool) {
+    if let Value::String(name) = entry {
+        if let Some(cfg) = default_zarrs_configuration(name) {
+            let name = std::mem::take(name);
+            let mut obj = Map::new();
+            obj.insert("name".to_string(), Value::String(name));
+            obj.insert("configuration".to_string(), Value::Object(cfg));
+            *entry = Value::Object(obj);
+            return;
+        }
+        if explicit {
+            let name = std::mem::take(name);
+            let mut obj = Map::new();
+            obj.insert("name".to_string(), Value::String(name));
+            *entry = Value::Object(obj);
+        }
+        return;
+    }
+
+    let Value::Object(map) = entry else {
+        return;
+    };
+    if explicit && matches!(map.get("must_understand"), Some(Value::Bool(true))) {
+        map.remove("must_understand");
+    }
+    let Some(name) = map.get("name").and_then(Value::as_str).map(str::to_owned) else {
+        return;
+    };
+
+    if name == "sharding_indexed" {
+        if let Some(Value::Object(cfg)) = map.get_mut("configuration") {
+            for key in ["codecs", "index_codecs"] {
+                if let Some(Value::Array(nested)) = cfg.get_mut(key) {
+                    for item in nested {
+                        hydrate_zarrs_codec_value(item, explicit);
+                    }
+                }
+            }
+            if explicit && !cfg.contains_key("index_location") {
+                cfg.insert(
+                    "index_location".to_string(),
+                    Value::String("end".to_string()),
+                );
+            }
+        }
+        return;
+    }
+
+    let Some(default_cfg) = default_zarrs_configuration(&name) else {
+        if explicit
+            && (matches!(map.get("configuration"), Some(Value::Null))
+                || matches!(map.get("configuration"), Some(Value::Object(cfg)) if cfg.is_empty()))
+        {
+            map.remove("configuration");
+        }
+        return;
+    };
+
+    // Only hydrate when `configuration` is absent, null, or an empty object.
+    // Non-empty explicit configurations pass through untouched so zarrs
+    // rejects partial or invalid explicit fields.
+    match map.get("configuration") {
+        None | Some(Value::Null) => {
+            map.insert("configuration".to_string(), Value::Object(default_cfg));
+        }
+        Some(Value::Object(cfg)) if cfg.is_empty() => {
+            map.insert("configuration".to_string(), Value::Object(default_cfg));
+        }
+        Some(_) => {}
     }
 }
 
@@ -1148,6 +1267,20 @@ mod tests {
     }
 
     #[test]
+    fn decode_chunk_rejects_duplicate_codec_entry_fields() {
+        for bad in [
+            r#"[{"name":"bytes","configuration":{"endian":"big"},"configuration":{"endian":"little"}}]"#,
+            r#"[{"name":"bytes","name":"bytes"}]"#,
+            r#"[{"name":"bytes","must_understand":true,"must_understand":false}]"#,
+        ] {
+            assert!(
+                decode_chunk(bad, &[0x01, 0x02], &[1], BandDataType::UInt16, None).is_err(),
+                "{bad} should be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn compaction_preserves_invalid_out_of_range_and_partial_configs() {
         let values = u16_le(&[1, 2, 3, 4]);
         for bad in [
@@ -1240,5 +1373,125 @@ mod tests {
         let a = get_or_parse_codec_chain(&padded).unwrap();
         let b = get_or_parse_codec_chain(&padded).unwrap();
         assert!(!Arc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn explicit_codecs_json_expands_compact_chains_for_zarrs_u16_decoding() {
+        let values = u16_le(&(0..12).collect::<Vec<_>>());
+        let shape = [NonZeroU64::new(3).unwrap(), NonZeroU64::new(4).unwrap()];
+
+        for (encode_codecs, expected_explicit) in [
+            (
+                r#"[{"name":"bytes","configuration":{"endian":"little"}}]"#,
+                r#"[{"configuration":{"endian":"little"},"name":"bytes"}]"#,
+            ),
+            (
+                r#"[{"name":"bytes","configuration":{"endian":"big"}}]"#,
+                r#"[{"configuration":{"endian":"big"},"name":"bytes"}]"#,
+            ),
+            (
+                r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"zstd","configuration":{"level":3,"checksum":true}}]"#,
+                r#"[{"configuration":{"endian":"little"},"name":"bytes"},{"configuration":{"checksum":false,"level":0},"name":"zstd"}]"#,
+            ),
+            (
+                r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"gzip","configuration":{"level":5}}]"#,
+                r#"[{"configuration":{"endian":"little"},"name":"bytes"},{"configuration":{"level":0},"name":"gzip"}]"#,
+            ),
+            (
+                r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"numcodecs.zlib","configuration":{"level":5}}]"#,
+                r#"[{"configuration":{"endian":"little"},"name":"bytes"},{"configuration":{"level":0},"name":"numcodecs.zlib"}]"#,
+            ),
+            (
+                r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"blosc","configuration":{"cname":"lz4","clevel":5,"shuffle":"shuffle","typesize":2,"blocksize":0}}]"#,
+                r#"[{"configuration":{"endian":"little"},"name":"bytes"},{"configuration":{"blocksize":0,"clevel":0,"cname":"lz4","shuffle":"noshuffle","typesize":1},"name":"blosc"}]"#,
+            ),
+            (
+                r#"[{"name":"bytes","configuration":{"endian":"little"}},"crc32c"]"#,
+                r#"[{"configuration":{"endian":"little"},"name":"bytes"},{"name":"crc32c"}]"#,
+            ),
+            (
+                r#"[{"name":"transpose","configuration":{"order":[1,0]}},{"name":"bytes","configuration":{"endian":"little"}},{"name":"zstd","configuration":{"level":1,"checksum":false}}]"#,
+                r#"[{"configuration":{"order":[1,0]},"name":"transpose"},{"configuration":{"endian":"little"},"name":"bytes"},{"configuration":{"checksum":false,"level":0},"name":"zstd"}]"#,
+            ),
+        ] {
+            let compact = codecs_json(&parse_codecs(encode_codecs).unwrap());
+            let explicit = explicit_codecs_json(&compact).unwrap();
+            assert_eq!(explicit, expected_explicit, "{compact}");
+            // Compacting the explicit form returns the same canonical compact string.
+            assert_eq!(codecs_json(&parse_codecs(&explicit).unwrap()), compact);
+
+            // Raw zarrs (without SedonaDB hydration) accepts the explicit JSON
+            // directly and decodes UInt16 tiles identically.
+            let encoded = encode(encode_codecs, &values, &[3, 4], BandDataType::UInt16);
+            let metadata: Vec<MetadataV3> = serde_json::from_str(&explicit).unwrap();
+            let decoded = CodecChain::from_metadata(&metadata)
+                .unwrap()
+                .decode(
+                    encoded.into(),
+                    &shape,
+                    &zarr_data_type(BandDataType::UInt16),
+                    &FillValue::new(vec![0u8; 2]),
+                    &CodecOptions::default(),
+                )
+                .unwrap()
+                .into_fixed()
+                .unwrap();
+            assert_eq!(decoded.as_ref(), values.as_slice(), "{explicit}");
+        }
+
+        // Compact sharding_indexed expands nested codecs, index_codecs, and index_location.
+        let verbose_shard = r#"[{"name":"sharding_indexed","configuration":{"chunk_shape":[2,2],"codecs":[{"name":"bytes","configuration":{"endian":"little"}},{"name":"zstd","configuration":{"level":1,"checksum":false}}],"index_codecs":[{"name":"bytes","configuration":{"endian":"little"}},"crc32c"],"index_location":"end"}}]"#;
+        let compact_shard = codecs_json(&parse_codecs(verbose_shard).unwrap());
+        let explicit_shard = explicit_codecs_json(&compact_shard).unwrap();
+        assert_eq!(
+            explicit_shard,
+            r#"[{"configuration":{"chunk_shape":[2,2],"codecs":[{"configuration":{"endian":"little"},"name":"bytes"},{"configuration":{"checksum":false,"level":0},"name":"zstd"}],"index_codecs":[{"configuration":{"endian":"little"},"name":"bytes"},{"name":"crc32c"}],"index_location":"end"},"name":"sharding_indexed"}]"#
+        );
+        let shard_values = u16_le(&(0..16).collect::<Vec<_>>());
+        let encoded_shard = encode(verbose_shard, &shard_values, &[4, 4], BandDataType::UInt16);
+        let shard_metadata: Vec<MetadataV3> = serde_json::from_str(&explicit_shard).unwrap();
+        let shard_shape = [NonZeroU64::new(4).unwrap(), NonZeroU64::new(4).unwrap()];
+        let decoded_shard = CodecChain::from_metadata(&shard_metadata)
+            .unwrap()
+            .decode(
+                encoded_shard.into(),
+                &shard_shape,
+                &zarr_data_type(BandDataType::UInt16),
+                &FillValue::new(vec![0u8; 2]),
+                &CodecOptions::default(),
+            )
+            .unwrap()
+            .into_fixed()
+            .unwrap();
+        assert_eq!(decoded_shard.as_ref(), shard_values.as_slice());
+
+        // Preserves container codecs and must_understand: false, and propagates writer and parse errors.
+        assert_eq!(
+            explicit_codecs_json(r#"["sedona.gdal"]"#).unwrap(),
+            r#"[{"name":"sedona.gdal"}]"#
+        );
+        assert_eq!(
+            explicit_codecs_json(r#"[{"configuration":{"band":2},"name":"sedona.gdal"}]"#).unwrap(),
+            r#"[{"configuration":{"band":2},"name":"sedona.gdal"}]"#
+        );
+        assert_eq!(
+            explicit_codecs_json(r#"[{"must_understand":false,"name":"bytes"}]"#).unwrap(),
+            r#"[{"configuration":{"endian":"little"},"must_understand":false,"name":"bytes"}]"#
+        );
+        struct FailingWriter;
+        impl fmt::Write for FailingWriter {
+            fn write_str(&mut self, _: &str) -> fmt::Result {
+                Err(fmt::Error)
+            }
+        }
+        assert!(write_explicit_codecs_json(r#"["bytes"]"#, &mut FailingWriter).is_err());
+        for bad in [
+            "not json",
+            r#"{"name":"bytes"}"#,
+            r#"[{"name":"bytes","extra":1}]"#,
+            r#"[{"name":"bytes","configuration":{"endian":"big"},"configuration":{"endian":"little"}}]"#,
+        ] {
+            assert!(explicit_codecs_json(bad).is_err(), "{bad} should fail");
+        }
     }
 }
