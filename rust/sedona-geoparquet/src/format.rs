@@ -1778,10 +1778,10 @@ mod test {
         );
 
         // Confirm the writer actually emitted 4 pages with an all-null page 0 for bbox.xmin.
-        let file_bytes = bytes::Bytes::from(std::fs::read(&path).unwrap());
+        let file = std::fs::File::open(&path).unwrap();
         let pm = parquet::file::metadata::ParquetMetaDataReader::new()
             .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Required)
-            .parse_and_finish(&file_bytes)
+            .parse_and_finish(&file)
             .unwrap();
         let xmin_col_idx = &pm.column_index().unwrap()[0][2];
         assert_eq!(xmin_col_idx.num_pages(), 4);

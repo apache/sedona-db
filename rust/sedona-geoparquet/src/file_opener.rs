@@ -2487,7 +2487,7 @@ mod test {
         )
         .unwrap();
 
-        let mut buf = Vec::new();
+        let mut file = tempfile::tempfile().unwrap();
         let props = parquet::file::properties::WriterProperties::builder()
             .set_compression(parquet::basic::Compression::UNCOMPRESSED)
             .set_statistics_enabled(parquet::file::properties::EnabledStatistics::Page)
@@ -2496,13 +2496,13 @@ mod test {
             .build();
         {
             let mut writer =
-                parquet::arrow::ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
+                parquet::arrow::ArrowWriter::try_new(&mut file, schema, Some(props)).unwrap();
             writer.write(&batch).unwrap();
             writer.close().unwrap();
         }
         let parquet_metadata = parquet::file::metadata::ParquetMetaDataReader::new()
             .with_page_index_policy(PageIndexPolicy::Required)
-            .parse_and_finish(&bytes::Bytes::from(buf))
+            .parse_and_finish(&file)
             .unwrap();
 
         // 1. Disjoint window inside the RG bbox -> skips entire row group.
@@ -2724,7 +2724,7 @@ mod test {
         let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Float64, true)]));
         let vals = arrow_array::Float64Array::from((0..20).map(|i| i as f64).collect::<Vec<_>>());
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(vals)]).unwrap();
-        let mut buf = Vec::new();
+        let mut file = tempfile::tempfile().unwrap();
         let props = parquet::file::properties::WriterProperties::builder()
             .set_compression(parquet::basic::Compression::UNCOMPRESSED)
             .set_statistics_enabled(parquet::file::properties::EnabledStatistics::Page)
@@ -2733,13 +2733,13 @@ mod test {
             .build();
         {
             let mut writer =
-                parquet::arrow::ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
+                parquet::arrow::ArrowWriter::try_new(&mut file, schema, Some(props)).unwrap();
             writer.write(&batch).unwrap();
             writer.close().unwrap();
         }
         let parquet_metadata = parquet::file::metadata::ParquetMetaDataReader::new()
             .with_page_index_policy(PageIndexPolicy::Required)
-            .parse_and_finish(&bytes::Bytes::from(buf))
+            .parse_and_finish(&file)
             .unwrap();
         let col_idx = &parquet_metadata.column_index().unwrap()[0][0];
         let offset_idx = &parquet_metadata.offset_index().unwrap()[0][0];
