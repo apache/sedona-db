@@ -24,8 +24,11 @@ use datafusion_common::{
     cast::{as_binary_array, as_binary_view_array, as_large_binary_array},
     exec_err,
 };
-use datafusion_datasource::morsel::{Morsel, MorselPlan, MorselPlanner, Morselizer};
-use datafusion_datasource_parquet::metadata::DFParquetMetadata;
+use datafusion_datasource::{
+    FileRange,
+    morsel::{Morsel, MorselPlan, MorselPlanner, Morselizer},
+};
+use datafusion_datasource_parquet::{RowGroupAccessPlanFilter, metadata::DFParquetMetadata};
 use datafusion_execution::cache::cache_manager::FileMetadataCache;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_plan::metrics::{
@@ -253,6 +256,7 @@ impl MorselPlanner for GeoParquetMetadataPlanner {
                             &covering_specs,
                             &parquet_metadata,
                             &self.metrics,
+                            file.range.as_ref(),
                         )?;
                     }
                 }
@@ -501,6 +505,29 @@ fn filter_access_plan_using_geoparquet_covering(
     Ok(())
 }
 
+/// Return whether `filter` can ever evaluate to `false` solely from XY bbox
+/// bounds on columns satisfying `has_xy_covering`.
+fn spatial_filter_uses_xy_bounds(
+    filter: &SpatialFilter,
+    has_xy_covering: &impl Fn(&str) -> bool,
+) -> bool {
+    match filter {
+        SpatialFilter::Intersects(column, _) | SpatialFilter::Covers(column, _, _) => {
+            has_xy_covering(column.name())
+        }
+        SpatialFilter::LiteralFalse => true,
+        SpatialFilter::HasZ(_) | SpatialFilter::Unknown => false,
+        SpatialFilter::And(lhs, rhs) => {
+            spatial_filter_uses_xy_bounds(lhs, has_xy_covering)
+                || spatial_filter_uses_xy_bounds(rhs, has_xy_covering)
+        }
+        SpatialFilter::Or(lhs, rhs) => {
+            spatial_filter_uses_xy_bounds(lhs, has_xy_covering)
+                && spatial_filter_uses_xy_bounds(rhs, has_xy_covering)
+        }
+    }
+}
+
 /// Filter pages within surviving row groups using GeoParquet bbox covering page indexes.
 ///
 /// Each covering leaf column (`xmin`, `ymin`, `xmax`, `ymax`) may have independent
@@ -516,9 +543,17 @@ fn filter_access_plan_using_geoparquet_covering_pages(
     covering_specs: &[Option<[usize; 4]>],
     parquet_metadata: &ParquetMetaData,
     metrics: &GeoParquetFileOpenerMetrics,
+    file_range: Option<&FileRange>,
 ) -> Result<()> {
-    if matches!(spatial_filter, SpatialFilter::Unknown) {
+    if !spatial_filter_uses_xy_bounds(spatial_filter, &|_| true) {
         return Ok(());
+    }
+
+    if let Some(range) = file_range {
+        let current = std::mem::replace(access_plan, ParquetAccessPlan::new_all(0));
+        let mut filter = RowGroupAccessPlanFilter::new(current);
+        filter.prune_by_range(parquet_metadata.row_groups(), range);
+        *access_plan = filter.build();
     }
 
     let row_group_indices_to_scan = access_plan.row_group_indexes();
@@ -581,7 +616,11 @@ fn filter_access_plan_using_geoparquet_covering_pages(
             })
             .collect();
 
-        if active_coverings.is_empty() {
+        if active_coverings.is_empty()
+            || !spatial_filter_uses_xy_bounds(spatial_filter, &|name| {
+                active_coverings.iter().any(|(col, _)| *col == name)
+            })
+        {
             continue;
         }
 
@@ -2479,6 +2518,7 @@ mod test {
             &covering_specs,
             &parquet_metadata,
             &metrics,
+            None,
         )
         .unwrap();
         assert!(plan.row_group_indexes().is_empty());
@@ -2502,6 +2542,7 @@ mod test {
             &covering_specs,
             &parquet_metadata,
             &metrics,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -2516,21 +2557,127 @@ mod test {
         assert_eq!(metrics.pages_spatial_pruned.matched(), 1);
         assert_eq!(metrics.pages_spatial_pruned.pruned(), 2);
 
-        // 3. Unknown spatial filter skips page evaluation and does not touch metrics.
+        // 3. Filters that cannot prune via XY bbox covering skip page evaluation
+        // and do not touch metrics.
+        for filter in [
+            SpatialFilter::Unknown,
+            SpatialFilter::And(
+                Box::new(SpatialFilter::Unknown),
+                Box::new(SpatialFilter::Unknown),
+            ),
+            SpatialFilter::HasZ(Column::new("some_geo", 1)),
+            SpatialFilter::Or(
+                Box::new(SpatialFilter::Intersects(
+                    Column::new("some_geo", 1),
+                    BoundingBox::xy((5.0, 6.0), (5.0, 6.0)),
+                )),
+                Box::new(SpatialFilter::Unknown),
+            ),
+            SpatialFilter::Intersects(
+                Column::new("other_geo", 2),
+                BoundingBox::xy((5.0, 6.0), (5.0, 6.0)),
+            ),
+            SpatialFilter::Or(
+                Box::new(SpatialFilter::Intersects(
+                    Column::new("some_geo", 1),
+                    BoundingBox::xy((5.0, 6.0), (5.0, 6.0)),
+                )),
+                Box::new(SpatialFilter::Intersects(
+                    Column::new("other_geo", 2),
+                    BoundingBox::xy((5.0, 6.0), (5.0, 6.0)),
+                )),
+            ),
+        ] {
+            let metrics = GeoParquetFileOpenerMetrics::new(&ExecutionPlanMetricsSet::new());
+            let mut plan = ParquetAccessPlan::new_all(1);
+            filter_access_plan_using_geoparquet_covering_pages(
+                &file_schema,
+                &mut plan,
+                &filter,
+                &covering_specs,
+                &parquet_metadata,
+                &metrics,
+                None,
+            )
+            .unwrap();
+            assert_eq!(plan.row_group_indexes(), vec![0], "{filter:?}");
+            assert_eq!(metrics.pages_spatial_pruned.matched(), 0, "{filter:?}");
+            assert_eq!(metrics.pages_spatial_pruned.pruned(), 0, "{filter:?}");
+        }
+
+        // 3b. And(Intersects(covered, ...), Unknown) still prunes disjoint pages.
         let metrics = GeoParquetFileOpenerMetrics::new(&ExecutionPlanMetricsSet::new());
         let mut plan = ParquetAccessPlan::new_all(1);
         filter_access_plan_using_geoparquet_covering_pages(
             &file_schema,
             &mut plan,
-            &SpatialFilter::Unknown,
+            &SpatialFilter::And(
+                Box::new(SpatialFilter::Intersects(
+                    Column::new("some_geo", 1),
+                    BoundingBox::xy((10.2, 10.8), (10.2, 10.8)),
+                )),
+                Box::new(SpatialFilter::Unknown),
+            ),
             &covering_specs,
             &parquet_metadata,
             &metrics,
+            None,
+        )
+        .unwrap();
+        assert_eq!(metrics.pages_spatial_pruned.matched(), 1);
+        assert_eq!(metrics.pages_spatial_pruned.pruned(), 2);
+
+        // 3c. Out-of-range file splits skip page evaluation when prune_by_range runs first;
+        // in-range splits still prune pages normally.
+        let col0 = parquet_metadata.row_group(0).column(0);
+        let rg_offset = col0
+            .dictionary_page_offset()
+            .unwrap_or_else(|| col0.data_page_offset());
+        let out_of_range = FileRange {
+            start: rg_offset + 1,
+            end: rg_offset + 2,
+        };
+        let metrics = GeoParquetFileOpenerMetrics::new(&ExecutionPlanMetricsSet::new());
+        let mut plan = ParquetAccessPlan::new_all(1);
+        filter_access_plan_using_geoparquet_covering_pages(
+            &file_schema,
+            &mut plan,
+            &SpatialFilter::Intersects(
+                Column::new("some_geo", 1),
+                BoundingBox::xy((5.0, 6.0), (5.0, 6.0)),
+            ),
+            &covering_specs,
+            &parquet_metadata,
+            &metrics,
+            Some(&out_of_range),
+        )
+        .unwrap();
+        assert!(plan.row_group_indexes().is_empty());
+        assert_eq!(metrics.pages_spatial_pruned.matched(), 0);
+        assert_eq!(metrics.pages_spatial_pruned.pruned(), 0);
+
+        let in_range = FileRange {
+            start: rg_offset,
+            end: rg_offset + 1,
+        };
+        let metrics = GeoParquetFileOpenerMetrics::new(&ExecutionPlanMetricsSet::new());
+        let mut plan = ParquetAccessPlan::new_all(1);
+        filter_access_plan_using_geoparquet_covering_pages(
+            &file_schema,
+            &mut plan,
+            &SpatialFilter::Intersects(
+                Column::new("some_geo", 1),
+                BoundingBox::xy((10.2, 10.8), (10.2, 10.8)),
+            ),
+            &covering_specs,
+            &parquet_metadata,
+            &metrics,
+            Some(&in_range),
         )
         .unwrap();
         assert_eq!(plan.row_group_indexes(), vec![0]);
-        assert_eq!(metrics.pages_spatial_pruned.matched(), 0);
-        assert_eq!(metrics.pages_spatial_pruned.pruned(), 0);
+        assert_eq!(metrics.pages_spatial_pruned.matched(), 1);
+        assert_eq!(metrics.pages_spatial_pruned.pruned(), 2);
 
         // 4. Metadata without page index fails open cleanly.
         let no_page_index =
@@ -2549,6 +2696,7 @@ mod test {
             &covering_specs,
             &no_page_index,
             &metrics,
+            None,
         )
         .unwrap();
         assert_eq!(plan.row_group_indexes(), vec![0]);
