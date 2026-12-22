@@ -285,6 +285,8 @@ impl Resizable {
 
     /// Take `units` (clamped as [`Self::acquire`] does) if they are free now.
     fn try_acquire(self: &Arc<Self>, units: usize) -> Option<Permit> {
+        // A waiter cancelled after a shrink gave its permits back unpaid.
+        self.pay_debt();
         let want = units.min(self.limit()).min(u32::MAX as usize);
         let permit = Arc::clone(&self.semaphore)
             .try_acquire_many_owned(want as u32)
@@ -514,6 +516,20 @@ mod tests {
         assert_eq!(waited.bytes(), 20);
         assert!(limits.try_reserve_bytes(1).is_none(), "20 of 20 reserved");
         assert_eq!(limits.peak_reserved_bytes(), 20);
+    }
+
+    #[tokio::test]
+    async fn a_reservation_cancelled_after_a_shrink_pays_for_it() {
+        let limits = FetchLimits::new(4, 100);
+        let _held = limits.reserve_bytes(10).await;
+        {
+            // Handed the 90 free bytes, then dropped after the shrink.
+            let mut waiter = std::pin::pin!(limits.reserve_bytes(95));
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+            limits.set_buffer_bytes(20);
+        }
+        assert!(limits.try_reserve_bytes(11).is_none(), "10 of 20 held");
+        assert!(limits.try_reserve_bytes(10).is_some());
     }
 
     #[tokio::test]
