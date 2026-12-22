@@ -33,8 +33,8 @@ use crate::rasters::assert_raster_arrays_equal;
 /// Assert two [`ColumnarValue`]s have the same shape and Arrow values.
 ///
 /// Binary storage alone cannot distinguish WKB from arbitrary bytes. For
-/// geometry arrays, use [`assert_array_equal`] with the expected [`SedonaType`]
-/// to display differences as WKT.
+/// geometry values, use [`assert_array_equal`] or [`assert_scalar_equal`] with
+/// the expected [`SedonaType`] to display differences as WKT.
 pub fn assert_value_equal(actual: &ColumnarValue, expected: &ColumnarValue) {
     match (actual, expected) {
         (ColumnarValue::Array(actual_array), ColumnarValue::Array(expected_array)) => {
@@ -45,7 +45,11 @@ pub fn assert_value_equal(actual: &ColumnarValue, expected: &ColumnarValue) {
             );
         }
         (ColumnarValue::Scalar(actual_scalar), ColumnarValue::Scalar(expected_scalar)) => {
-            assert_scalar_equal(actual_scalar, expected_scalar);
+            assert_scalar_equal(
+                actual_scalar,
+                expected_scalar,
+                &SedonaType::Arrow(expected_scalar.data_type()),
+            );
         }
         (ColumnarValue::Array(_), ColumnarValue::Scalar(_)) => {
             panic!("ColumnarValues not equal: actual is Array, expected Scalar");
@@ -205,41 +209,32 @@ pub fn assert_scalar_equal_wkb_geometry_topologically(
     assert_wkb_scalar_equal(actual, &expected, true);
 }
 
-/// Assert two [`ScalarValue`]s are equal
+/// Assert two scalars have the storage type of `sedona_type` and equal values.
 ///
-/// Panics if the values' are not equal, generating reasonable failure messages for geometry
-/// arrays where the default failure message would otherwise be uninformative.
-pub fn assert_scalar_equal(actual: &ScalarValue, expected: &ScalarValue) {
-    let (actual_sedona, expected_sedona) = assert_type_equal(
-        &actual.data_type(),
-        &expected.data_type(),
-        "actual ScalarValue",
-        "expected ScalarValue",
-    );
+/// Arrow binary storage alone cannot distinguish geometry from arbitrary bytes.
+/// For WKB and item-level CRS scalars, report both geometries as WKT. Compare
+/// WKB bytes exactly, including the encoding.
+pub fn assert_scalar_equal(actual: &ScalarValue, expected: &ScalarValue, sedona_type: &SedonaType) {
+    for (label, value) in [("actual", actual), ("expected", expected)] {
+        assert_eq!(
+            &value.data_type(),
+            sedona_type.storage_type(),
+            "{label} ScalarValue has incorrect storage type for {sedona_type}"
+        );
+    }
 
-    match (&actual_sedona, &expected_sedona) {
-        (SedonaType::Arrow(_), SedonaType::Arrow(_)) => {
-            if let (
-                true,
-                ScalarValue::Struct(actual_struct),
-                ScalarValue::Struct(expected_struct),
-            ) = (
-                &actual.data_type() == RASTER.storage_type(),
-                actual,
-                expected,
-            ) {
-                // Raster-aware comparison; see assert_array_equal.
-                assert_raster_structs_equal(actual_struct, expected_struct);
-            } else {
-                assert_arrow_scalar_equal(actual, expected)
-            }
-        }
-        (SedonaType::Wkb(_, _), SedonaType::Wkb(_, _))
-        | (SedonaType::WkbLarge(_, _), SedonaType::WkbLarge(_, _))
-        | (SedonaType::WkbView(_, _), SedonaType::WkbView(_, _)) => {
+    match sedona_type {
+        SedonaType::Wkb(_, _) | SedonaType::WkbLarge(_, _) | SedonaType::WkbView(_, _) => {
             assert_wkb_scalar_equal(actual, expected, false);
         }
-        (_, _) => unreachable!(),
+        _ if sedona_type.is_item_crs() || sedona_type.storage_type() == RASTER.storage_type() => {
+            assert_array_equal(
+                &actual.to_array().unwrap(),
+                &expected.to_array().unwrap(),
+                sedona_type,
+            );
+        }
+        _ => assert_arrow_scalar_equal(actual, expected),
     }
 }
 
@@ -248,23 +243,6 @@ fn assert_raster_structs_equal(actual: &StructArray, expected: &StructArray) {
         &RasterStructArray::try_new(actual).unwrap(),
         &RasterStructArray::try_new(expected).unwrap(),
     );
-}
-
-fn assert_type_equal(
-    actual: &DataType,
-    expected: &DataType,
-    actual_label: &str,
-    expected_label: &str,
-) -> (SedonaType, SedonaType) {
-    let actual_sedona = SedonaType::Arrow(actual.clone());
-    let expected_sedona = SedonaType::Arrow(expected.clone());
-    if actual_sedona != expected_sedona {
-        panic!(
-            "{actual_label} != {expected_label}:\n{actual_label} has type {actual_sedona:?}, {expected_label} has type {expected_sedona:?}"
-        );
-    }
-
-    (actual_sedona, expected_sedona)
 }
 
 fn assert_arrow_scalar_equal(actual: &ScalarValue, expected: &ScalarValue) {
@@ -414,7 +392,8 @@ mod tests {
     use sedona_schema::datatypes::{WKB_GEOMETRY, WKB_LARGE_GEOMETRY, WKB_VIEW_GEOMETRY};
 
     use crate::create::{
-        create_array, create_array_item_crs, create_array_value, create_scalar, create_scalar_value,
+        create_array, create_array_item_crs, create_array_value, create_scalar,
+        create_scalar_item_crs, create_scalar_value,
     };
 
     use super::*;
@@ -584,14 +563,17 @@ mod tests {
         assert_scalar_equal(
             &ScalarValue::Utf8(Some("foofy".to_string())),
             &ScalarValue::Utf8(Some("foofy".to_string())),
+            &SedonaType::Arrow(DataType::Utf8),
         );
         assert_scalar_equal(
             &create_scalar(Some("POINT (0 1)"), &WKB_GEOMETRY),
             &create_scalar(Some("POINT (0 1)"), &WKB_GEOMETRY),
+            &WKB_GEOMETRY,
         );
         assert_scalar_equal(
             &create_scalar(Some("POINT (0 1)"), &WKB_VIEW_GEOMETRY),
             &create_scalar(Some("POINT (0 1)"), &WKB_VIEW_GEOMETRY),
+            &WKB_VIEW_GEOMETRY,
         );
     }
 
@@ -602,6 +584,37 @@ actual is Utf8(\"foofy\"), expected Utf8(\"not foofy\")")]
         assert_scalar_equal(
             &ScalarValue::Utf8(Some("foofy".to_string())),
             &ScalarValue::Utf8(Some("not foofy".to_string())),
+            &SedonaType::Arrow(DataType::Utf8),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "POINT(3 4)")]
+    fn scalars_report_geometry() {
+        assert_scalar_equal(
+            &create_scalar(Some("POINT (1 2)"), &WKB_LARGE_GEOMETRY),
+            &create_scalar(Some("POINT (3 4)"), &WKB_LARGE_GEOMETRY),
+            &WKB_LARGE_GEOMETRY,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "expected ScalarValue has incorrect storage type")]
+    fn scalars_check_storage_type() {
+        assert_scalar_equal(
+            &create_scalar(None, &WKB_GEOMETRY),
+            &create_scalar(None, &WKB_VIEW_GEOMETRY),
+            &WKB_GEOMETRY,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "POINT(3 4)")]
+    fn item_crs_scalars_report_geometry() {
+        assert_scalar_equal(
+            &create_scalar_item_crs(Some("POINT (1 2)"), None, &WKB_GEOMETRY),
+            &create_scalar_item_crs(Some("POINT (3 4)"), None, &WKB_GEOMETRY),
+            &SedonaType::new_item_crs(&WKB_GEOMETRY).unwrap(),
         );
     }
 
