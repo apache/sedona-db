@@ -43,7 +43,6 @@ object_store = { workspace = true, features = ["aws", "fs", "http"] }
 sedona-common = { workspace = true }
 sedona-raster = { workspace = true }
 sedona-schema = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }

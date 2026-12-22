@@ -479,6 +479,10 @@ mod tests {
             &WKB_GEOMETRY,
         );
 
-        assert_scalar_equal(&tester.aggregate_wkt(batches).unwrap(), &expected);
+        assert_scalar_equal(
+            &tester.aggregate_wkt(batches).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 }

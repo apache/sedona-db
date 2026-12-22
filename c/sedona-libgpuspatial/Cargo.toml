@@ -42,12 +42,9 @@ which = "8.0"
 arrow-array = { workspace = true, features = ["ffi"] }
 arrow-schema = { workspace = true }
 thiserror = { workspace = true }
-geo-types = { workspace = true }
-sedona-schema = { workspace = true }
 
 [dev-dependencies]
+sedona-schema = { workspace = true }
 wkt = { workspace = true }
 geo = { workspace = true }
-sedona-expr = { workspace = true }
-sedona-geos = { workspace = true }
 sedona-testing = { workspace = true }

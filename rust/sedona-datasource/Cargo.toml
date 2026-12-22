@@ -51,6 +51,3 @@ datafusion-physical-plan = { workspace = true }
 futures = { workspace = true }
 object_store = { workspace = true }
 regex = { workspace = true }
-sedona-common = { workspace = true }
-sedona-expr = { workspace = true }
-sedona-schema = { workspace = true }
