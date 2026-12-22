@@ -756,18 +756,39 @@ fn collect_native_geo_columns(parquet_schema: &SchemaDescriptor) -> Vec<(Vec<Str
     let mut leaf_index = 0;
     let mut path = Vec::new();
 
-    for field in parquet_schema.root_schema().get_fields() {
-        collect_native_geo_columns_impl(
-            field.as_ref(),
-            true,
-            &mut path,
-            &mut leaf_index,
-            &mut columns,
-        );
-    }
+    collect_native_geo_children(
+        parquet_schema.root_schema().get_fields(),
+        true,
+        &mut path,
+        &mut leaf_index,
+        &mut columns,
+    );
 
     debug_assert_eq!(leaf_index, parquet_schema.num_columns());
     columns
+}
+
+fn collect_native_geo_children(
+    fields: &[parquet::schema::types::TypePtr],
+    struct_path_valid: bool,
+    path: &mut Vec<String>,
+    leaf_index: &mut usize,
+    columns: &mut Vec<(Vec<String>, usize)>,
+) {
+    let mut name_counts: HashMap<&str, usize> = if struct_path_valid {
+        HashMap::with_capacity(fields.len())
+    } else {
+        HashMap::new()
+    };
+    if struct_path_valid {
+        for field in fields {
+            *name_counts.entry(field.name()).or_insert(0) += 1;
+        }
+    }
+    for field in fields {
+        let unique = struct_path_valid && name_counts.get(field.name()).copied() == Some(1);
+        collect_native_geo_columns_impl(field.as_ref(), unique, path, leaf_index, columns);
+    }
 }
 
 fn collect_native_geo_columns_impl(
@@ -802,26 +823,10 @@ fn collect_native_geo_columns_impl(
 
             if is_plain_struct {
                 path.push(basic_info.name().to_string());
-                for field in fields {
-                    collect_native_geo_columns_impl(
-                        field.as_ref(),
-                        true,
-                        path,
-                        leaf_index,
-                        columns,
-                    );
-                }
+                collect_native_geo_children(fields, true, path, leaf_index, columns);
                 path.pop();
             } else {
-                for field in fields {
-                    collect_native_geo_columns_impl(
-                        field.as_ref(),
-                        false,
-                        path,
-                        leaf_index,
-                        columns,
-                    );
-                }
+                collect_native_geo_children(fields, false, path, leaf_index, columns);
             }
         }
     }
@@ -1464,6 +1469,138 @@ mod test {
         )
         .unwrap();
         assert_eq!(access_plan.row_group_indexes(), vec![0, 1]);
+    }
+
+    #[test]
+    fn native_geo_stats_skips_ambiguous_duplicate_paths() {
+        // Leaves:
+        // 0: s.geom (POINT Z -> has_z = true)
+        // 1: s.geom (POINT -> has_z = false; duplicate sibling name)
+        // 2: s.mixed (Binary non-geo)
+        // 3: s.mixed (Geometry; collides with non-geo sibling)
+        // 4: s.ok (unique Geometry -> still pruned)
+        // 5: dup.geom (first dup struct)
+        // 6: dup.geom (second dup struct)
+        // 7: top (first top-level Geometry)
+        // 8: top (second top-level Geometry)
+        let file_schema = Schema::new(vec![
+            Field::new(
+                "s",
+                DataType::Struct(
+                    vec![
+                        WKB_GEOMETRY.to_storage_field("geom", true).unwrap(),
+                        WKB_GEOMETRY.to_storage_field("geom", true).unwrap(),
+                        Field::new("mixed", DataType::Binary, true),
+                        WKB_GEOMETRY.to_storage_field("mixed", true).unwrap(),
+                        WKB_GEOMETRY.to_storage_field("ok", true).unwrap(),
+                    ]
+                    .into(),
+                ),
+                true,
+            ),
+            Field::new(
+                "dup",
+                DataType::Struct(vec![WKB_GEOMETRY.to_storage_field("geom", true).unwrap()].into()),
+                true,
+            ),
+            Field::new(
+                "dup",
+                DataType::Struct(vec![WKB_GEOMETRY.to_storage_field("geom", true).unwrap()].into()),
+                true,
+            ),
+            WKB_GEOMETRY.to_storage_field("top", true).unwrap(),
+            WKB_GEOMETRY.to_storage_field("top", true).unwrap(),
+        ]);
+        let parquet_schema = Arc::new(ArrowSchemaConverter::new().convert(&file_schema).unwrap());
+
+        assert_eq!(
+            collect_native_geo_columns(&parquet_schema),
+            vec![(vec!["s".to_string(), "ok".to_string()], 4)]
+        );
+
+        let point_z_stats = GeospatialStatistics::new(
+            Some(
+                parquet::geospatial::bounding_box::BoundingBox::new(1.0, 1.0, 2.0, 2.0)
+                    .with_zrange(3.0, 3.0),
+            ),
+            None,
+        );
+        let point_2d_stats = GeospatialStatistics::new(
+            Some(parquet::geospatial::bounding_box::BoundingBox::new(
+                1.0, 1.0, 2.0, 2.0,
+            )),
+            None,
+        );
+        let make_col = |idx: usize, stats: Option<GeospatialStatistics>| {
+            let mut b = ColumnChunkMetaData::builder(parquet_schema.column(idx));
+            if let Some(s) = stats {
+                b = b.set_geo_statistics(Box::new(s));
+            }
+            b.build().unwrap()
+        };
+        let rg = RowGroupMetaData::builder(parquet_schema.clone())
+            .set_column_metadata(vec![
+                make_col(0, Some(point_z_stats)),
+                make_col(1, Some(point_2d_stats.clone())),
+                make_col(2, None),
+                make_col(3, Some(point_2d_stats.clone())),
+                make_col(4, Some(point_2d_stats.clone())),
+                make_col(5, Some(point_2d_stats.clone())),
+                make_col(6, Some(point_2d_stats.clone())),
+                make_col(7, Some(point_2d_stats.clone())),
+                make_col(8, Some(point_2d_stats)),
+            ])
+            .build()
+            .unwrap();
+        let parquet_metadata =
+            ParquetMetaDataBuilder::new(FileMetaData::new(0, 0, None, None, parquet_schema, None))
+                .add_row_group(rg)
+                .build();
+
+        // Duplicate s.geom (POINT Z followed by POINT) must NOT prune ST_HasZ(s.geom).
+        let mut access_plan = ParquetAccessPlan::new_all(1);
+        filter_access_plan_using_native_geostats(
+            &mut access_plan,
+            &SpatialFilter::HasZ(ColumnPath::new_nested(Column::new("s", 0), ["geom"])),
+            &parquet_metadata,
+            &GeoParquetFileOpenerMetrics::new(&ExecutionPlanMetricsSet::new()),
+        )
+        .unwrap();
+        assert_eq!(access_plan.row_group_indexes(), vec![0]);
+
+        // Duplicate s.mixed, dup.geom, and top must fail open too.
+        for path in [
+            ColumnPath::new_nested(Column::new("s", 0), ["mixed"]),
+            ColumnPath::new_nested(Column::new("dup", 1), ["geom"]),
+            ColumnPath::new(Column::new("top", 3)),
+        ] {
+            let mut access_plan = ParquetAccessPlan::new_all(1);
+            filter_access_plan_using_native_geostats(
+                &mut access_plan,
+                &SpatialFilter::Intersects(
+                    path.clone(),
+                    BoundingBox::xy((100.0, 101.0), (0.0, 1.0)),
+                ),
+                &parquet_metadata,
+                &GeoParquetFileOpenerMetrics::new(&ExecutionPlanMetricsSet::new()),
+            )
+            .unwrap();
+            assert_eq!(access_plan.row_group_indexes(), vec![0], "{path:?}");
+        }
+
+        // Unique sibling s.ok still prunes normally.
+        let mut access_plan = ParquetAccessPlan::new_all(1);
+        filter_access_plan_using_native_geostats(
+            &mut access_plan,
+            &SpatialFilter::Intersects(
+                ColumnPath::new_nested(Column::new("s", 0), ["ok"]),
+                BoundingBox::xy((100.0, 101.0), (0.0, 1.0)),
+            ),
+            &parquet_metadata,
+            &GeoParquetFileOpenerMetrics::new(&ExecutionPlanMetricsSet::new()),
+        )
+        .unwrap();
+        assert!(access_plan.row_group_indexes().is_empty());
     }
 
     #[test]
