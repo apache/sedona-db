@@ -243,14 +243,17 @@ mod tests {
         assert_scalar_equal(
             &tester.invoke_scalar(make_wkb(matching_wkt)).unwrap(),
             &create_scalar(Some(matching_wkt), &WKB_VIEW_GEOMETRY),
+            &WKB_VIEW_GEOMETRY,
         );
         assert_scalar_equal(
             &tester.invoke_scalar(make_wkb(wrong_wkt)).unwrap(),
             &create_scalar(None, &WKB_VIEW_GEOMETRY),
+            &WKB_VIEW_GEOMETRY,
         );
         assert_scalar_equal(
             &tester.invoke_scalar(ScalarValue::Null).unwrap(),
             &create_scalar(None, &WKB_VIEW_GEOMETRY),
+            &WKB_VIEW_GEOMETRY,
         );
     }
 
@@ -286,6 +289,7 @@ mod tests {
         assert_scalar_equal(
             &tester.invoke_scalar(ScalarValue::Null).unwrap(),
             &create_scalar(None, &WKB_VIEW_GEOMETRY),
+            &WKB_VIEW_GEOMETRY,
         );
     }
 
@@ -321,6 +325,7 @@ mod tests {
         assert_scalar_equal(
             &tester.invoke_scalar_scalar(make_wkb(wkt), 4326u32).unwrap(),
             &create_scalar(Some(wkt), &WKB_VIEW_GEOMETRY),
+            &WKB_VIEW_GEOMETRY,
         );
     }
 
@@ -340,11 +345,13 @@ mod tests {
         assert_scalar_equal(
             &tester.invoke_scalar(POINT12.to_vec()).unwrap(),
             &create_scalar(Some("POINT (1 2)"), &WKB_VIEW_GEOMETRY),
+            &WKB_VIEW_GEOMETRY,
         );
 
         assert_scalar_equal(
             &tester.invoke_scalar(ScalarValue::Null).unwrap(),
             &create_scalar(None, &WKB_VIEW_GEOMETRY),
+            &WKB_VIEW_GEOMETRY,
         );
 
         let binary_array: BinaryArray = [Some(POINT12), None, Some(POINT12)].iter().collect();
@@ -374,11 +381,13 @@ mod tests {
         assert_scalar_equal(
             &tester.invoke_scalar(POINT12.to_vec()).unwrap(),
             &create_scalar(Some("POINT (1 2)"), &WKB_VIEW_GEOMETRY),
+            &WKB_VIEW_GEOMETRY,
         );
 
         assert_scalar_equal(
             &tester.invoke_scalar(ScalarValue::Null).unwrap(),
             &create_scalar(None, &WKB_VIEW_GEOMETRY),
+            &WKB_VIEW_GEOMETRY,
         );
 
         let binary_array: BinaryArray = [Some(POINT12), None, Some(POINT12)].iter().collect();
@@ -429,6 +438,7 @@ mod tests {
             assert_scalar_equal(
                 &tester.invoke_scalar(invalid_scalar).unwrap(),
                 &ScalarValue::BinaryView(Some(invalid.to_vec())),
+                &WKB_VIEW_GEOMETRY,
             );
 
             let input_array: ArrayRef = match data_type {
@@ -536,6 +546,7 @@ mod tests {
         assert_scalar_equal(
             &tester.invoke_scalar(POINT12.to_vec()).unwrap(),
             &create_scalar(Some("POINT (1 2)"), &WKB_VIEW_GEOGRAPHY_WGS84),
+            &WKB_VIEW_GEOGRAPHY_WGS84,
         );
     }
 }

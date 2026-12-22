@@ -321,7 +321,7 @@ mod tests {
 
     fn assert_intersection_equals(actual: &ScalarValue, expected_wkt: Option<&str>) {
         let expected = create_scalar(expected_wkt, &WKB_GEOMETRY);
-        assert_scalar_equal(&normalized(actual), &normalized(&expected));
+        assert_scalar_equal(&normalized(actual), &normalized(&expected), &WKB_GEOMETRY);
     }
 
     fn create_udf() -> SedonaAggregateUDF {
@@ -774,7 +774,11 @@ mod tests {
             other => other.clone(),
         };
 
-        assert_scalar_equal(&normalize_item_crs(&actual), &normalize_item_crs(&expected));
+        assert_scalar_equal(
+            &normalize_item_crs(&actual),
+            &normalize_item_crs(&expected),
+            &sedona_type,
+        );
     }
 
     #[test]

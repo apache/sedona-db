@@ -817,7 +817,11 @@ mod test {
         let batches = vec![batch0, batch1];
         let expected = create_scalar(Some("MULTIPOINT (0 1, 2 3, 4 5, 6 7)"), &sedona_type);
 
-        assert_scalar_equal(&tester.aggregate(&batches).unwrap(), &expected);
+        assert_scalar_equal(
+            &tester.aggregate(&batches).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 
     #[rstest]
@@ -849,6 +853,7 @@ mod test {
                 .aggregate(&vec![batch0.clone(), batch1.clone()])
                 .unwrap(),
             &expected,
+            &tester.return_type().unwrap(),
         );
     }
 
@@ -881,6 +886,7 @@ mod test {
                 .aggregate(&vec![batch0.clone(), batch1.clone()])
                 .unwrap(),
             &expected,
+            &tester.return_type().unwrap(),
         );
     }
 

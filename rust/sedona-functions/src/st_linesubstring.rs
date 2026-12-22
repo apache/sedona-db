@@ -179,10 +179,13 @@ fn invoke_scalar(
         .saturating_sub(1)
         .min(num_segments - 1);
 
+    // When both distances are equal and fall on an interior vertex, the segment that ends
+    // at the vertex comes before the one that starts there, so use the latter for both.
     let last_segment = cumulative_distances
         .partition_point(|&d| d < end_dist)
         .saturating_sub(1)
-        .min(num_segments - 1);
+        .min(num_segments - 1)
+        .max(first_segment);
 
     for i in first_segment..=last_segment {
         let d1 = cumulative_distances[i];
@@ -305,6 +308,16 @@ mod tests {
             .invoke_scalar_scalar_scalar("LINESTRING(0 0, 10 10)", 0.5, 0.5)
             .unwrap();
         tester.assert_scalar_result_equals(actual_point, "POINT (5 5)");
+
+        // Equal fractions that land on an interior vertex give that vertex, including
+        // when the vertex is repeated
+        for line in [
+            "LINESTRING (0 0, 1 0, 2 0)",
+            "LINESTRING (0 0, 1 0, 1 0, 2 0)",
+        ] {
+            let actual_vertex = tester.invoke_scalar_scalar_scalar(line, 0.5, 0.5).unwrap();
+            tester.assert_scalar_result_equals(actual_vertex, "POINT (1 0)");
+        }
 
         let actual_empty = tester
             .invoke_scalar_scalar_scalar("LINESTRING EMPTY", 0.0, 1.0)
