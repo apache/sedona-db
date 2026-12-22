@@ -96,6 +96,8 @@ from sedonadb.testing import PostGIS, SedonaDB, geom_or_null, val_or_null
             5.0 / 6.0,
             "LINESTRING (5 0, 10 0, 10 10, 5 10)",
         ),
+        # (9) Equal fractions on an interior vertex
+        ("LINESTRING (0 0, 10 0, 20 0)", 0.5, 0.5, "POINT (10 0)"),
         # Z Case
         (
             "LINESTRING Z (0 0 0, 10 10 10)",
