@@ -413,6 +413,29 @@ where
     }
 }
 
+// MultiPoint to MultiPoint distance implementation
+impl<F, LHS, RHS> GenericDistanceTrait<F, MultiPointTag, MultiPointTag, RHS> for LHS
+where
+    F: GeoFloat,
+    LHS: MultiPointTraitExt<T = F>,
+    RHS: MultiPointTraitExt<T = F>,
+{
+    fn generic_distance_trait(&self, rhs: &RHS) -> F {
+        let mut min_dist: F = Bounded::max_value();
+        // `coord_iter` skips empty points
+        for coord1 in self.coord_iter() {
+            for coord2 in rhs.coord_iter() {
+                min_dist = min_dist.min(coord1.distance_ext(&coord2));
+            }
+        }
+        if min_dist == Bounded::max_value() {
+            F::zero()
+        } else {
+            min_dist
+        }
+    }
+}
+
 // ┌────────────────────────────────────────────────────────────┐
 // │ Implementations for Line (generic traits)                  │
 // └────────────────────────────────────────────────────────────┘
@@ -674,7 +697,6 @@ symmetric_distance_ext_trait_impl!(GeoFloat, PolygonTraitExt, PolygonTag, RectTr
 
 // Multi-geometry self-implementations
 impl_cross_type_array!(self_multi_geometries: [
-    (MultiPointTraitExt, MultiPointTag, points_ext),
     (MultiLineStringTraitExt, MultiLineStringTag, line_strings_ext),
     (MultiPolygonTraitExt, MultiPolygonTag, polygons_ext)
 ]);
@@ -2328,6 +2350,26 @@ mod tests {
             let distance_result = gc1.distance_ext(&geom_gc2);
             assert_eq!(distance_result, 0.0);
         }
+    }
+
+    #[test]
+    fn test_multi_point_to_multi_point_with_empty_member() {
+        let to_wkb = |wkt_value: &str| {
+            let geometry: wkt::Wkt<f64> = wkt_value.parse().unwrap();
+            let mut buf = Vec::new();
+            wkb::writer::write_geometry(&mut buf, &geometry, &Default::default()).unwrap();
+            buf
+        };
+        let with_empty = to_wkb("MULTIPOINT (EMPTY, (1 2))");
+        let far = to_wkb("MULTIPOINT ((4 6), EMPTY)");
+        let only_empty = to_wkb("MULTIPOINT (EMPTY)");
+        let with_empty = wkb::reader::read_wkb(&with_empty).unwrap();
+        let far = wkb::reader::read_wkb(&far).unwrap();
+        let only_empty = wkb::reader::read_wkb(&only_empty).unwrap();
+
+        assert_relative_eq!(with_empty.distance_ext(&far), 5.0);
+        assert_relative_eq!(far.distance_ext(&with_empty), 5.0);
+        assert_relative_eq!(with_empty.distance_ext(&only_empty), 0.0);
     }
 
     #[test]
