@@ -350,7 +350,7 @@ fn compose_byte_strides(
 ///
 /// Empty visible regions (any axis with `steps == 0`) address no bytes and
 /// skip the check.
-fn check_view_buffer_bounds(
+pub(crate) fn check_view_buffer_bounds(
     buffer_len: usize,
     visible_shape: &[i64],
     byte_strides: &[i64],
