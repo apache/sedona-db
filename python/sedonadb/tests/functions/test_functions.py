@@ -184,6 +184,23 @@ def test_st_aswkt_alias(eng):
             "GEOMETRYCOLLECTION (POINT (0.5 0.5), LINESTRING (1.5 1.5, 2.5 2.5))",
             '{"type":"GeometryCollection","geometries":[{"type":"Point","coordinates":[0.5,0.5]},{"type":"LineString","coordinates":[[1.5,1.5],[2.5,2.5]]}]}',
         ),
+        # Z values are kept and M values are left out
+        (
+            "POINT Z (0.5 1.5 2.5)",
+            '{"type":"Point","coordinates":[0.5,1.5,2.5]}',
+        ),
+        (
+            "LINESTRING ZM (0.5 0.5 1.5 2.5, 1.5 1.5 3.5 4.5)",
+            '{"type":"LineString","coordinates":[[0.5,0.5,1.5],[1.5,1.5,3.5]]}',
+        ),
+        (
+            "POINT M (0.5 1.5 2.5)",
+            '{"type":"Point","coordinates":[0.5,1.5]}',
+        ),
+        (
+            "MULTIPOINT (EMPTY, (0.5 1.5))",
+            '{"type":"MultiPoint","coordinates":[[],[0.5,1.5]]}',
+        ),
     ],
 )
 def test_st_asgeojson(eng, geom, expected):
