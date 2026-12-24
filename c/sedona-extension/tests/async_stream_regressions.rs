@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::pin::Pin;
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -172,7 +172,7 @@ fn request_racing_waker_registration_is_not_lost() {
         polls: source_polls.clone(),
         drops: Arc::new(AtomicUsize::new(0)),
     });
-    let mut driver = Box::pin(unsafe { drive_stream_to_handler(source, &mut handler) });
+    let mut driver = pin!(unsafe { drive_stream_to_handler(source, &mut handler) });
     let mut cx = Context::from_waker(&waker);
     let result = driver.as_mut().poll(&mut cx);
 
@@ -194,7 +194,7 @@ fn cancellation_interrupts_pending_source() {
         drops: drops.clone(),
     });
     let (mut consumer, handler) = ImportedAsyncDeviceStream::new(2);
-    let mut driver = Box::pin(unsafe { drive_stream_to_handler(source, handler.as_ptr()) });
+    let mut driver = pin!(unsafe { drive_stream_to_handler(source, handler.as_ptr()) });
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
 
     assert!(driver.as_mut().poll(&mut cx).is_pending());
@@ -235,7 +235,7 @@ fn prefetch_one_requests_a_batch() {
         drops: Arc::new(AtomicUsize::new(0)),
     });
     let (mut consumer, handler) = ImportedAsyncDeviceStream::new(1);
-    let mut driver = Box::pin(unsafe { drive_stream_to_handler(source, handler.as_ptr()) });
+    let mut driver = pin!(unsafe { drive_stream_to_handler(source, handler.as_ptr()) });
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
 
     assert!(driver.as_mut().poll(&mut cx).is_pending());
