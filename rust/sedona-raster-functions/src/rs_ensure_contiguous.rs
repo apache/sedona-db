@@ -457,7 +457,8 @@ mod tests {
         // Verify row 1's outer-axis slice view is still intact and contiguous.
         let out_struct = output.as_any().downcast_ref::<StructArray>().unwrap();
         let rasters = RasterStructArray::try_new(out_struct).unwrap();
-        let band1 = rasters.get(1).unwrap().band(0).unwrap();
+        let r1 = rasters.get(1).unwrap();
+        let band1 = r1.band(0).unwrap();
         assert!(!band1.view().is_identity(&[3, 2, 2]));
         assert_eq!(
             band1.nd_buffer().unwrap().as_contiguous().unwrap(),
@@ -635,7 +636,8 @@ mod tests {
         );
 
         // Row 2
-        let b2 = rasters.get(2).unwrap().band(0).unwrap();
+        let r2 = rasters.get(2).unwrap();
+        let b2 = r2.band(0).unwrap();
         assert_eq!(b2.raw_source_shape(), &[2, 2]);
         assert!(b2.view().is_identity(&[2, 2]));
         assert_eq!(
@@ -644,7 +646,8 @@ mod tests {
         );
 
         // Row 3
-        let b3 = rasters.get(3).unwrap().band(0).unwrap();
+        let r3 = rasters.get(3).unwrap();
+        let b3 = r3.band(0).unwrap();
         assert_eq!(b3.raw_source_shape(), &[2, 3]);
         assert!(b3.view().is_identity(&[2, 3]));
         assert_eq!(
