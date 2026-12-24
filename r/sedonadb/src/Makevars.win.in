@@ -91,6 +91,10 @@ CFLAGS_TWEAKED = $(filter-out -O%,$(CFLAGS)) -Wno-pedantic
 # environment, so they are unset before running cargo.
 TARGET_ENV = $(subst -,_,$(TARGET))
 
+# On arm64, bindgen passes the Rust target to clang as is, but clang does not
+# accept "gnullvm". BINDGEN_EXTRA_CLANG_ARGS_<target> below specifies the
+# equivalent clang target.
+
 OBJCOPY = objcopy
 BLOSC_PTHREAD_SYMBOLS = pthread_create pthread_cond_init pthread_cond_destroy \
 	pthread_cond_wait pthread_cond_signal pthread_cond_broadcast \
@@ -142,6 +146,7 @@ $(STATLIB):
 	  unset CC CFLAGS && \
 	  export CC_$(TARGET_ENV)="$(CC)" && \
 	  export CFLAGS_$(TARGET_ENV)="$(CFLAGS_TWEAKED)" && \
+	  export BINDGEN_EXTRA_CLANG_ARGS_aarch64_pc_windows_gnullvm="--target=aarch64-pc-windows-gnu" && \
 	  export RUSTFLAGS="$(RUSTFLAGS)" && \
 	  cargo build --target $(TARGET) --lib --profile $(PROFILE) $(FEATURE_FLAGS) --manifest-path ./rust/Cargo.toml --target-dir $(TARGET_DIR)
 
