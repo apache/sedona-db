@@ -68,6 +68,7 @@ use sedona_raster::error::RasterResultExt;
 use sedona_raster::traits::RasterRef;
 use sedona_raster_functions::RasterExecutor;
 use sedona_raster_functions::crs_utils::{align_wkb_to_crs, resolve_crs, with_crs_engine};
+use sedona_raster_functions::rs_ensure_contiguous::NEEDS_CONTIGUOUS_METADATA_KEY;
 use sedona_raster_functions::rs_ensure_loaded::NEEDS_PIXELS_METADATA_KEY;
 use sedona_raster_functions::rs_spatial_predicates::raster_intersects_geom_wkb;
 use sedona_schema::datatypes::SedonaType;
@@ -184,9 +185,10 @@ pub fn rs_zonal_stats_udf() -> SedonaScalarUDF {
         ],
         Volatility::Immutable,
     )
-    // Reads band pixels, so the planner materializes OutDb rasters via
-    // RS_EnsureLoaded first.
+    // Reads contiguous band pixels, so the planner materializes OutDb rasters
+    // via RS_EnsureLoaded and repacks strided views via RS_EnsureContiguous.
     .with_metadata(NEEDS_PIXELS_METADATA_KEY, "true")
+    .with_metadata(NEEDS_CONTIGUOUS_METADATA_KEY, "true")
 }
 
 #[derive(Debug)]
@@ -403,6 +405,7 @@ pub fn rs_zonal_stats_all_udf() -> SedonaScalarUDF {
         Volatility::Immutable,
     )
     .with_metadata(NEEDS_PIXELS_METADATA_KEY, "true")
+    .with_metadata(NEEDS_CONTIGUOUS_METADATA_KEY, "true")
 }
 
 #[derive(Debug)]

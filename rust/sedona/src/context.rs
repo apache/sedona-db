@@ -78,6 +78,7 @@ use sedona_pointcloud::las::{
     format::{Extension, LasFormatFactory},
     options::{GeometryEncoding, LasExtraBytes, LasOptions},
 };
+use sedona_raster_functions::rs_ensure_contiguous::RsEnsureContiguous;
 use sedona_raster_functions::rs_ensure_loaded::RsEnsureLoaded;
 use sedona_schema::schema::SedonaSchema;
 #[cfg(feature = "gpu")]
@@ -447,15 +448,16 @@ impl SedonaContext {
             .install(extensions);
         drop(state);
 
-        // Register the RS_EnsureLoaded UDF. It pulls the registry out of
-        // `args.config_options` at dispatch time, so it doesn't need to
-        // close over the Arc itself — the UDF instance is
-        // session-agnostic. The logical optimizer rule registered above
-        // (`register_ensure_loaded_optimizer`) resolves this UDF from the
-        // function registry at rewrite time, so it must be registered
-        // before any query is planned.
+        // Register the RS_EnsureLoaded and RS_EnsureContiguous UDFs. Neither
+        // closes over session state (RS_EnsureLoaded pulls its registry out of
+        // `args.config_options`; RS_EnsureContiguous is pure CPU). The logical
+        // optimizer rule registered above (`register_ensure_loaded_optimizer`)
+        // resolves both UDFs from the function registry at rewrite time, so
+        // they must be registered before any query is planned.
         out.ctx
             .register_udf(ScalarUDF::new_from_impl(RsEnsureLoaded::new()));
+        out.ctx
+            .register_udf(ScalarUDF::new_from_impl(RsEnsureContiguous::new()));
 
         // Register the GDAL raster byte loader. `sedona-raster-gdal` is a
         // mandatory dep on `sedona`, but libgdal itself is dlopen'd
@@ -1454,16 +1456,16 @@ mod tests {
             assert_eq!(reg.get(None).unwrap().name(), "gdal");
         }
 
-        // RS_EnsureLoaded is registered as a UDF at session bootstrap.
-        let udf = ctx
-            .ctx
-            .state()
-            .scalar_functions()
-            .get("rs_ensureloaded")
-            .cloned();
+        // RS_EnsureLoaded and RS_EnsureContiguous are registered as UDFs at
+        // session bootstrap.
+        let scalar_functions = ctx.ctx.state().scalar_functions().clone();
         assert!(
-            udf.is_some(),
+            scalar_functions.contains_key("rs_ensureloaded"),
             "RS_EnsureLoaded should be registered by SedonaContext::new()"
+        );
+        assert!(
+            scalar_functions.contains_key("rs_ensurecontiguous"),
+            "RS_EnsureContiguous should be registered by SedonaContext::new()"
         );
     }
 

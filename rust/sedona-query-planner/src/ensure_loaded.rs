@@ -64,6 +64,13 @@ const NEEDS_PIXELS_METADATA_KEY: &str = "needs_pixels";
 /// `sedona_raster_functions::rs_ensure_loaded::RETURNS_BYTES_METADATA_KEY`.
 const RETURNS_BYTES_METADATA_KEY: &str = "returns_bytes";
 
+/// `SedonaScalarUDF` metadata key marking a UDF whose kernels require
+/// contiguous band bytes (they call `NdBuffer::as_contiguous`). Raster
+/// arguments of such a UDF are wrapped with `RS_EnsureContiguous`. Duplicated
+/// from `sedona_raster_functions` — keep in sync with
+/// `sedona_raster_functions::rs_ensure_contiguous::NEEDS_CONTIGUOUS_METADATA_KEY`.
+const NEEDS_CONTIGUOUS_METADATA_KEY: &str = "needs_contiguous";
+
 /// Logical optimizer rule wrapping raster arguments of `needs_bytes`
 /// UDFs with `RS_EnsureLoaded`. Stateless — the `RS_EnsureLoaded` UDF
 /// is resolved from the session's [`FunctionRegistry`] at rewrite time.
@@ -92,14 +99,18 @@ impl OptimizerRule for EnsureLoadedOptimizerRule {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        // Resolve RS_EnsureLoaded from the registry. A context that never
-        // registered it (no raster support) has nothing to rewrite.
+        // Resolve wrapper UDFs from the registry. A context that never
+        // registered either (no raster support) has nothing to rewrite. Each
+        // wrapper is resolved independently so contexts that register only
+        // `rs_ensureloaded` still normalize `needs_pixels`.
         let Some(registry) = config.function_registry() else {
             return Ok(Transformed::no(plan));
         };
-        let Ok(ensure_loaded_udf) = registry.udf("rs_ensureloaded") else {
+        let ensure_loaded_udf = registry.udf("rs_ensureloaded").ok();
+        let ensure_contiguous_udf = registry.udf("rs_ensurecontiguous").ok();
+        if ensure_loaded_udf.is_none() && ensure_contiguous_udf.is_none() {
             return Ok(Transformed::no(plan));
-        };
+        }
 
         // Type-check argument expressions against the merged schema of the
         // node's INPUTS, not the node's own (output) schema. For a
@@ -121,17 +132,29 @@ impl OptimizerRule for EnsureLoadedOptimizerRule {
             // "raster bytes not loaded" error, not a wrong result.
             return Ok(Transformed::no(plan));
         };
-        // Columns the inputs already deliver as loaded rasters, so a bare
-        // column reference to a hoisted `rs_ensureloaded(..)` isn't wrapped
-        // again (see `loaded_columns`).
+        // Columns the inputs already deliver as loaded or contiguous rasters,
+        // so bare column references to hoisted wrappers aren't wrapped again.
         let loaded: HashSet<Column> = inputs
             .iter()
             .flat_map(|input| loaded_columns(input))
             .collect();
+        let contiguous: HashSet<Column> = inputs
+            .iter()
+            .flat_map(|input| contiguous_columns(input))
+            .collect();
         drop(inputs);
 
         plan.map_expressions(|e| {
-            e.transform_up(|expr| rewrite_expr_node(expr, &schema, &ensure_loaded_udf, &loaded))
+            e.transform_up(|expr| {
+                rewrite_expr_node(
+                    expr,
+                    &schema,
+                    ensure_loaded_udf.as_ref(),
+                    ensure_contiguous_udf.as_ref(),
+                    &loaded,
+                    &contiguous,
+                )
+            })
         })
     }
 }
@@ -147,42 +170,43 @@ fn merged_input_schema(inputs: &[&LogicalPlan]) -> Option<Arc<DFSchema>> {
     Some(Arc::new(merged))
 }
 
-/// Single-step rewrite: if `expr` is a `needs_bytes` UDF call, wrap each
-/// raster-typed arg with `RS_EnsureLoaded`. Two guards keep it correct:
-/// it never wraps `RS_EnsureLoaded` itself (recursion), and it never
-/// re-wraps an arg already wrapped in `RS_EnsureLoaded` (idempotency,
-/// required because optimizer rules run to a fixpoint). `loaded` names the
-/// input columns that already carry loaded bytes (see [`loaded_columns`]).
+/// Single-step rewrite: if `expr` is a UDF call tagged `needs_pixels` and/or
+/// `needs_contiguous`, wrap each raster-typed arg with `RS_EnsureLoaded`
+/// (innermost) and/or `RS_EnsureContiguous` (outermost). Two guards keep it
+/// correct: it never wraps either wrapper UDF itself (recursion), and it never
+/// re-adds a wrapper an arg already carries (idempotency across fixpoint
+/// passes). `loaded` and `contiguous` name input columns that already satisfy
+/// each precondition.
 fn rewrite_expr_node(
     expr: Expr,
     schema: &Arc<DFSchema>,
-    ensure_loaded_udf: &Arc<ScalarUDF>,
+    ensure_loaded_udf: Option<&Arc<ScalarUDF>>,
+    ensure_contiguous_udf: Option<&Arc<ScalarUDF>>,
     loaded: &HashSet<Column>,
+    contiguous: &HashSet<Column>,
 ) -> Result<Transformed<Expr>> {
     let Expr::ScalarFunction(ref func_call) = expr else {
         return Ok(Transformed::no(expr));
     };
 
-    // Recursion guard: don't wrap rs_ensureloaded itself.
+    // Recursion guard: don't wrap either wrapper UDF itself.
     let name = func_call.func.name();
-    if name == "rs_ensureloaded" {
+    if name == "rs_ensureloaded" || name == "rs_ensurecontiguous" {
         return Ok(Transformed::no(expr));
     }
 
     // Only annotated SedonaScalarUDFs participate. DataFusion built-ins
     // and unannotated UDFs pass through unchanged.
-    let needs_bytes = func_call
-        .func
-        .inner()
-        .downcast_ref::<SedonaScalarUDF>()
-        .map(|u| {
-            u.metadata()
-                .get(NEEDS_PIXELS_METADATA_KEY)
-                .map(String::as_str)
-                == Some("true")
-        })
-        .unwrap_or(false);
-    if !needs_bytes {
+    let has_flag = |key: &str| {
+        func_call
+            .func
+            .inner()
+            .downcast_ref::<SedonaScalarUDF>()
+            .is_some_and(|u| u.metadata().get(key).map(String::as_str) == Some("true"))
+    };
+    let needs_pixels = has_flag(NEEDS_PIXELS_METADATA_KEY);
+    let needs_contiguous = has_flag(NEEDS_CONTIGUOUS_METADATA_KEY);
+    if !needs_pixels && !needs_contiguous {
         return Ok(Transformed::no(expr));
     }
 
@@ -199,19 +223,31 @@ fn rewrite_expr_node(
     let new_args: Vec<Expr> = args
         .into_iter()
         .map(|arg| {
-            // Don't wrap an argument that already yields loaded bytes —
-            // whether it's an injected loader (idempotency across fixpoint
-            // passes) or a function that returns materialised bytes (a wrap
-            // would be a redundant pass over them).
-            if already_loaded(&arg, loaded) {
+            if !expr_is_raster(&arg, schema) {
                 return arg;
             }
-            if expr_is_raster(&arg, schema) {
-                changed = true;
-                wrap_for_loading(arg, ensure_loaded_udf)
-            } else {
-                arg
+            let add_load =
+                needs_pixels && ensure_loaded_udf.is_some() && !already_loaded(&arg, loaded);
+            // If we are injecting a load around an unloaded argument, the
+            // loaded result may carry a strided view (e.g. cached whole-source
+            // chunk + view), so we also need the outer contiguous wrapper when
+            // `needs_contiguous` is set.
+            let add_contiguous = needs_contiguous
+                && ensure_contiguous_udf.is_some()
+                && (add_load || !already_contiguous(&arg, contiguous));
+            if !add_load && !add_contiguous {
+                return arg;
             }
+            changed = true;
+            wrap_raster_arg(
+                arg,
+                if add_load { ensure_loaded_udf } else { None },
+                if add_contiguous {
+                    ensure_contiguous_udf
+                } else {
+                    None
+                },
+            )
         })
         .collect();
 
@@ -226,23 +262,28 @@ fn rewrite_expr_node(
     }
 }
 
-/// Wrap a raster argument so its byte materialisation is explicit in the
-/// plan: `rs_ensureloaded(arg)`, aliased back to the argument's name.
-///
-/// The alias matters: an optimizer rule must not change the plan's output
-/// schema, but rewriting `f(rast)` to `f(rs_ensureloaded(rast))` would change
-/// the *derived name* of the enclosing expression — and when that expression
-/// is a projection's output (e.g. `SELECT RS_DimToBand(rast, …)`), the column
-/// is renamed from `rs_dimtoband(rast, …)` to `rs_dimtoband(rs_ensureloaded(rast), …)`.
-/// DataFusion's `optimize_projections` invariant check then fails the query.
-/// Aliasing the wrap back to the argument's original name keeps the enclosing
-/// name — and the output schema — stable.
-fn wrap_for_loading(arg: Expr, ensure_loaded_udf: &Arc<ScalarUDF>) -> Expr {
+/// Wrap a raster argument with `rs_ensureloaded` (innermost) and/or
+/// `rs_ensurecontiguous` (outermost), aliased back to the argument's original
+/// schema name so the enclosing expression's output column name stays stable.
+fn wrap_raster_arg(
+    arg: Expr,
+    ensure_loaded_udf: Option<&Arc<ScalarUDF>>,
+    ensure_contiguous_udf: Option<&Arc<ScalarUDF>>,
+) -> Expr {
     let original_name = arg.schema_name().to_string();
-    let wrapped = Expr::ScalarFunction(ScalarFunction {
-        func: Arc::clone(ensure_loaded_udf),
-        args: vec![arg],
-    });
+    let mut wrapped = arg;
+    if let Some(loader) = ensure_loaded_udf {
+        wrapped = Expr::ScalarFunction(ScalarFunction {
+            func: Arc::clone(loader),
+            args: vec![wrapped],
+        });
+    }
+    if let Some(contig) = ensure_contiguous_udf {
+        wrapped = Expr::ScalarFunction(ScalarFunction {
+            func: Arc::clone(contig),
+            args: vec![wrapped],
+        });
+    }
     Expr::Alias(Alias::new(wrapped, None::<&str>, original_name))
 }
 
@@ -270,6 +311,12 @@ fn already_loaded(expr: &Expr, loaded: &HashSet<Column>) -> bool {
     match expr {
         Expr::Column(column) => loaded.contains(column),
         Expr::ScalarFunction(sf) if sf.func.name() == "rs_ensureloaded" => true,
+        // `rs_ensurecontiguous` only repacks already-in-database bytes — it
+        // never un-loads — so `rs_ensurecontiguous(X)` is loaded iff `X` is.
+        Expr::ScalarFunction(sf) if sf.func.name() == "rs_ensurecontiguous" => sf
+            .args
+            .first()
+            .is_some_and(|arg| already_loaded(arg, loaded)),
         Expr::ScalarFunction(sf) => sf
             .func
             .inner()
@@ -281,6 +328,18 @@ fn already_loaded(expr: &Expr, loaded: &HashSet<Column>) -> bool {
                     == Some("true")
             }),
         Expr::Alias(alias) => already_loaded(&alias.expr, loaded),
+        _ => false,
+    }
+}
+
+/// True if `expr` already yields contiguous raster bytes, so the rule must not
+/// wrap it in `RS_EnsureContiguous`. Looks through aliases and hoisted
+/// projection columns.
+fn already_contiguous(expr: &Expr, contiguous: &HashSet<Column>) -> bool {
+    match expr {
+        Expr::Column(column) => contiguous.contains(column),
+        Expr::ScalarFunction(sf) if sf.func.name() == "rs_ensurecontiguous" => true,
+        Expr::Alias(alias) => already_contiguous(&alias.expr, contiguous),
         _ => false,
     }
 }
@@ -332,6 +391,32 @@ fn loaded_columns(plan: &LogicalPlan) -> HashSet<Column> {
     }
 }
 
+/// The output columns of `plan` that already carry contiguous raster bytes
+/// (e.g. hoisted by `CommonSubexprEliminate` or produced by an explicit
+/// `RS_EnsureContiguous` projection in a subquery).
+fn contiguous_columns(plan: &LogicalPlan) -> HashSet<Column> {
+    match plan {
+        LogicalPlan::Projection(projection) => {
+            let inner = contiguous_columns(&projection.input);
+            projection
+                .expr
+                .iter()
+                .zip(projection.schema.iter())
+                .filter(|(expr, _)| already_contiguous(expr, &inner))
+                .map(|(_, (qualifier, field))| Column::new(qualifier.cloned(), field.name()))
+                .collect()
+        }
+        LogicalPlan::SubqueryAlias(alias) => contiguous_columns(&alias.input)
+            .into_iter()
+            .map(|column| Column::new(Some(alias.alias.clone()), column.name))
+            .collect(),
+        LogicalPlan::Filter(filter) => contiguous_columns(&filter.input),
+        LogicalPlan::Sort(sort) => contiguous_columns(&sort.input),
+        LogicalPlan::Limit(limit) => contiguous_columns(&limit.input),
+        _ => HashSet::new(),
+    }
+}
+
 /// True if `expr` evaluates to a `SedonaType::Raster` under the given
 /// schema. Uses `to_field` (not `get_type`) so the Field's extension
 /// metadata is available — `SedonaType::Raster` is identified by an
@@ -368,6 +453,42 @@ mod tests {
             Arc::new(|_, _| unreachable!("stub kernel; rewrite never invokes it")),
         );
         let udf = SedonaScalarUDF::new("rs_ensureloaded", vec![kernel], Volatility::Immutable);
+        Arc::new(ScalarUDF::new_from_impl(udf))
+    }
+
+    fn fake_ensure_contiguous_udf() -> Arc<ScalarUDF> {
+        let kernel: ScalarKernelRef = SimpleSedonaScalarKernel::new_ref(
+            ArgMatcher::new(vec![ArgMatcher::is_raster()], SedonaType::Raster),
+            Arc::new(|_, _| unreachable!("stub kernel; rewrite never invokes it")),
+        );
+        let udf = SedonaScalarUDF::new("rs_ensurecontiguous", vec![kernel], Volatility::Immutable);
+        Arc::new(ScalarUDF::new_from_impl(udf))
+    }
+
+    fn needs_contiguous_udf(name: &str) -> Arc<ScalarUDF> {
+        let kernel: ScalarKernelRef = SimpleSedonaScalarKernel::new_ref(
+            ArgMatcher::new(
+                vec![ArgMatcher::is_raster()],
+                SedonaType::Arrow(DataType::Int32),
+            ),
+            Arc::new(|_, _| unreachable!("stub kernel; not invoked at plan time")),
+        );
+        let udf = SedonaScalarUDF::new(name, vec![kernel], Volatility::Immutable)
+            .with_metadata(NEEDS_CONTIGUOUS_METADATA_KEY, "true");
+        Arc::new(ScalarUDF::new_from_impl(udf))
+    }
+
+    fn needs_pixels_and_contiguous_udf(name: &str) -> Arc<ScalarUDF> {
+        let kernel: ScalarKernelRef = SimpleSedonaScalarKernel::new_ref(
+            ArgMatcher::new(
+                vec![ArgMatcher::is_raster()],
+                SedonaType::Arrow(DataType::Int32),
+            ),
+            Arc::new(|_, _| unreachable!("stub kernel; not invoked at plan time")),
+        );
+        let udf = SedonaScalarUDF::new(name, vec![kernel], Volatility::Immutable)
+            .with_metadata(NEEDS_PIXELS_METADATA_KEY, "true")
+            .with_metadata(NEEDS_CONTIGUOUS_METADATA_KEY, "true");
         Arc::new(ScalarUDF::new_from_impl(udf))
     }
 
@@ -423,11 +544,11 @@ mod tests {
         Arc::new(DFSchema::try_from(arrow_schema.as_ref().clone()).unwrap())
     }
 
-    fn count_ensure_loaded(expr: &Expr) -> usize {
+    fn count_named(expr: &Expr, name: &str) -> usize {
         let mut n = 0;
         expr.apply(|e| {
             if let Expr::ScalarFunction(sf) = e
-                && sf.func.name() == "rs_ensureloaded"
+                && sf.func.name() == name
             {
                 n += 1;
             }
@@ -437,10 +558,30 @@ mod tests {
         n
     }
 
+    fn count_ensure_loaded(expr: &Expr) -> usize {
+        count_named(expr, "rs_ensureloaded")
+    }
+
+    fn count_ensure_contiguous(expr: &Expr) -> usize {
+        count_named(expr, "rs_ensurecontiguous")
+    }
+
+    fn wrap_for_loading(arg: Expr, ensure_loaded_udf: &Arc<ScalarUDF>) -> Expr {
+        wrap_raster_arg(arg, Some(ensure_loaded_udf), None)
+    }
+
     fn rewrite(expr: Expr, schema: &Arc<DFSchema>, udf: &Arc<ScalarUDF>) -> Expr {
-        rewrite_expr_node(expr, schema, udf, &HashSet::new())
-            .unwrap()
-            .data
+        let contig = fake_ensure_contiguous_udf();
+        rewrite_expr_node(
+            expr,
+            schema,
+            Some(udf),
+            Some(&contig),
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .unwrap()
+        .data
     }
 
     #[test]
@@ -703,8 +844,18 @@ mod tests {
         });
 
         // First pass via transform_up (matching the optimizer's pattern).
+        let contig = fake_ensure_contiguous_udf();
         let first_pass = call
-            .transform_up(|e| rewrite_expr_node(e, &schema, &udf, &HashSet::new()))
+            .transform_up(|e| {
+                rewrite_expr_node(
+                    e,
+                    &schema,
+                    Some(&udf),
+                    Some(&contig),
+                    &HashSet::new(),
+                    &HashSet::new(),
+                )
+            })
             .unwrap();
         assert!(first_pass.transformed, "first pass should wrap");
         assert_eq!(
@@ -716,7 +867,16 @@ mod tests {
         // Second pass: should be a no-op.
         let second_pass = first_pass
             .data
-            .transform_up(|e| rewrite_expr_node(e, &schema, &udf, &HashSet::new()))
+            .transform_up(|e| {
+                rewrite_expr_node(
+                    e,
+                    &schema,
+                    Some(&udf),
+                    Some(&contig),
+                    &HashSet::new(),
+                    &HashSet::new(),
+                )
+            })
             .unwrap();
         assert_eq!(
             count_ensure_loaded(&second_pass.data),
@@ -912,6 +1072,132 @@ mod tests {
         let physical_str = displayable(physical.as_ref()).indent(true).to_string();
         assert_eq!(
             physical_str.matches("rs_ensureloaded").count(),
+            1,
+            "{physical_str}"
+        );
+    }
+
+    #[test]
+    fn wraps_needs_contiguous_only_without_loader() {
+        let schema = raster_schema_named("rast");
+        let udf = fake_ensure_loaded_udf();
+        let call = Expr::ScalarFunction(ScalarFunction {
+            func: needs_contiguous_udf("rs_mock"),
+            args: vec![col("rast")],
+        });
+        let out = rewrite(call, &schema, &udf);
+        assert_eq!(count_ensure_contiguous(&out), 1, "{out:?}");
+        assert_eq!(count_ensure_loaded(&out), 0, "{out:?}");
+    }
+
+    #[test]
+    fn wraps_needs_pixels_and_contiguous_as_ensurecontiguous_of_ensureloaded() {
+        let schema = raster_schema_named("rast");
+        let udf = fake_ensure_loaded_udf();
+        let contig = fake_ensure_contiguous_udf();
+        let call = Expr::ScalarFunction(ScalarFunction {
+            func: needs_pixels_and_contiguous_udf("rs_mock"),
+            args: vec![col("rast")],
+        });
+
+        // First pass: rs_mock(rs_ensurecontiguous(rs_ensureloaded(rast)) AS rast)
+        let first = call
+            .transform_up(|e| {
+                rewrite_expr_node(
+                    e,
+                    &schema,
+                    Some(&udf),
+                    Some(&contig),
+                    &HashSet::new(),
+                    &HashSet::new(),
+                )
+            })
+            .unwrap();
+        assert!(first.transformed);
+        assert_eq!(count_ensure_loaded(&first.data), 1);
+        assert_eq!(count_ensure_contiguous(&first.data), 1);
+
+        let Expr::ScalarFunction(ScalarFunction { args, .. }) = &first.data else {
+            panic!("expected outer ScalarFunction, got {:?}", first.data);
+        };
+        let inner = match &args[0] {
+            Expr::Alias(alias) => alias.expr.as_ref(),
+            other => other,
+        };
+        let Expr::ScalarFunction(ScalarFunction {
+            func: outer_func,
+            args: outer_args,
+        }) = inner
+        else {
+            panic!("expected rs_ensurecontiguous, got {inner:?}");
+        };
+        assert_eq!(outer_func.name(), "rs_ensurecontiguous");
+        let Expr::ScalarFunction(ScalarFunction {
+            func: loader_func, ..
+        }) = &outer_args[0]
+        else {
+            panic!("expected rs_ensureloaded inside, got {:?}", outer_args[0]);
+        };
+        assert_eq!(loader_func.name(), "rs_ensureloaded");
+
+        // Second pass: idempotent no-op.
+        let second = first
+            .data
+            .transform_up(|e| {
+                rewrite_expr_node(
+                    e,
+                    &schema,
+                    Some(&udf),
+                    Some(&contig),
+                    &HashSet::new(),
+                    &HashSet::new(),
+                )
+            })
+            .unwrap();
+        assert!(!second.transformed);
+        assert_eq!(count_ensure_loaded(&second.data), 1);
+        assert_eq!(count_ensure_contiguous(&second.data), 1);
+    }
+
+    #[tokio::test]
+    async fn optimizer_fixpoint_dedupes_ensure_contiguous_and_ensure_loaded_across_cse() {
+        use crate::optimizer::register_ensure_loaded_optimizer;
+        use datafusion::catalog::MemTable;
+        use datafusion::physical_plan::displayable;
+        use datafusion::prelude::SessionContext;
+
+        let builder =
+            register_ensure_loaded_optimizer(SessionStateBuilder::new().with_default_features())
+                .unwrap();
+        let ctx = SessionContext::new_with_state(builder.build());
+        ctx.register_udf(ScalarUDF::clone(&fake_ensure_loaded_udf()));
+        ctx.register_udf(ScalarUDF::clone(&fake_ensure_contiguous_udf()));
+        ctx.register_udf(ScalarUDF::clone(&needs_pixels_and_contiguous_udf(
+            "rs_mock_a",
+        )));
+        ctx.register_udf(ScalarUDF::clone(&needs_pixels_and_contiguous_udf(
+            "rs_mock_b",
+        )));
+        let schema = Arc::new(Schema::new(vec![
+            SedonaType::Raster.to_storage_field("rast", true).unwrap(),
+        ]));
+        let table = MemTable::try_new(schema, vec![vec![]]).unwrap();
+        ctx.register_table("t", Arc::new(table)).unwrap();
+
+        let df = ctx
+            .sql("SELECT rs_mock_a(rast) AS a, rs_mock_b(rast) AS b FROM t")
+            .await
+            .unwrap();
+
+        let physical = df.create_physical_plan().await.unwrap();
+        let physical_str = displayable(physical.as_ref()).indent(true).to_string();
+        assert_eq!(
+            physical_str.matches("rs_ensureloaded").count(),
+            1,
+            "{physical_str}"
+        );
+        assert_eq!(
+            physical_str.matches("rs_ensurecontiguous").count(),
             1,
             "{physical_str}"
         );

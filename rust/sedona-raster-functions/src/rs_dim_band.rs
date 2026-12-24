@@ -29,6 +29,7 @@ use sedona_schema::datatypes::SedonaType;
 use sedona_schema::matchers::ArgMatcher;
 
 use crate::executor::RasterExecutor;
+use crate::rs_ensure_contiguous::NEEDS_CONTIGUOUS_METADATA_KEY;
 use crate::rs_ensure_loaded::{NEEDS_PIXELS_METADATA_KEY, RETURNS_BYTES_METADATA_KEY};
 use crate::rs_slice::{extract_slice, require_any_band_has_dim};
 
@@ -45,6 +46,7 @@ pub fn rs_dimtoband_udf() -> SedonaScalarUDF {
         Volatility::Immutable,
     )
     .with_metadata(NEEDS_PIXELS_METADATA_KEY, "true")
+    .with_metadata(NEEDS_CONTIGUOUS_METADATA_KEY, "true")
     .with_metadata(RETURNS_BYTES_METADATA_KEY, "true")
 }
 
@@ -164,6 +166,7 @@ pub fn rs_bandtodim_udf() -> SedonaScalarUDF {
         Volatility::Immutable,
     )
     .with_metadata(NEEDS_PIXELS_METADATA_KEY, "true")
+    .with_metadata(NEEDS_CONTIGUOUS_METADATA_KEY, "true")
     .with_metadata(RETURNS_BYTES_METADATA_KEY, "true")
 }
 

@@ -19,7 +19,7 @@ use arrow_buffer::Buffer;
 use sedona_schema::raster::BandDataType;
 
 use crate::band_builder::BandWriter;
-use crate::band_builder::MAX_BAND_DATA_LEN;
+use crate::band_builder::{MAX_BAND_DATA_LEN, check_band_data_len};
 use crate::builder::StartBandArgs;
 use crate::error::RasterError;
 use crate::view_entries::ViewEntries;
@@ -121,6 +121,155 @@ impl<'a> NdBuffer<'a> {
                 ),
             ))),
         }
+    }
+
+    /// Materialize the visible region into `out` as a packed row-major
+    /// (C-order) byte buffer — the strided-to-contiguous repack behind
+    /// `RS_EnsureContiguous`.
+    ///
+    /// `out` is cleared and refilled with `Π shape × byte_size` bytes: the
+    /// visible elements walked in C-order (last axis fastest), each read from
+    /// `buffer[pos .. pos + byte_size]` where
+    /// `pos = offset + Σ idx[i] × strides[i]`. Handles zero strides
+    /// (broadcast) and negative strides (reverse iteration) uniformly.
+    ///
+    /// Passing the same `out` across rows reuses its capacity without per-row
+    /// heap allocation. Validates shape/stride consistency, `MAX_BAND_DATA_LEN`
+    /// bounds (guarding against oversized broadcast views), and buffer bounds
+    /// before indexing.
+    pub fn materialize_into(&self, out: &mut Vec<u8>) -> Result<(), RasterError> {
+        out.clear();
+        let ndim = self.shape.len();
+        if ndim != self.strides.len() {
+            return Err(RasterError::Invalid(format!(
+                "shape length ({ndim}) does not match strides length ({})",
+                self.strides.len()
+            )));
+        }
+        if self.shape.iter().any(|&d| d < 0) {
+            return Err(RasterError::Invalid(format!(
+                "band shape {:?} contains a negative dimension",
+                self.shape
+            )));
+        }
+        if ndim == 0 || self.shape.contains(&0) {
+            return Ok(());
+        }
+
+        let byte_size = self.data_type.byte_size();
+        let total_elems = self.shape.iter().try_fold(1usize, |acc, &d| {
+            usize::try_from(d)
+                .ok()
+                .and_then(|u| acc.checked_mul(u))
+                .ok_or_else(|| {
+                    RasterError::Invalid(format!(
+                        "band shape {:?} element count overflows usize",
+                        self.shape
+                    ))
+                })
+        })?;
+        let total_bytes = total_elems.checked_mul(byte_size).ok_or_else(|| {
+            RasterError::Invalid(format!(
+                "band shape {:?} ({total_elems} elements × {byte_size} bytes) overflows usize",
+                self.shape
+            ))
+        })?;
+        check_band_data_len(total_bytes)?;
+
+        // Fast path: already packed C-order — single memcpy from the borrowed slice.
+        if self.is_contiguous() {
+            let bytes = self.as_contiguous()?;
+            out.extend_from_slice(bytes);
+            return Ok(());
+        }
+
+        // Validate the full reachable byte range up front so the copy loop
+        // cannot index out of bounds even on negative or unvalidated strides.
+        let mut first = i128::from(self.offset);
+        let mut last = first;
+        for (&size, &stride) in self.shape.iter().zip(&self.strides) {
+            let span = i128::from(size - 1)
+                .checked_mul(i128::from(stride))
+                .ok_or_else(|| {
+                    RasterError::External(Box::new(sedona_common::sedona_internal_datafusion_err!(
+                        "band view byte range overflows i128"
+                    )))
+                })?;
+            first = first.checked_add(span.min(0)).ok_or_else(|| {
+                RasterError::External(Box::new(sedona_common::sedona_internal_datafusion_err!(
+                    "band view byte range overflows i128"
+                )))
+            })?;
+            last = last.checked_add(span.max(0)).ok_or_else(|| {
+                RasterError::External(Box::new(sedona_common::sedona_internal_datafusion_err!(
+                    "band view byte range overflows i128"
+                )))
+            })?;
+        }
+        let buf_len = self.buffer.len() as i128;
+        if first < 0 || last >= buf_len || (byte_size as i128) > buf_len - last {
+            return Err(RasterError::External(Box::new(
+                sedona_common::sedona_internal_datafusion_err!(
+                    "band view byte range [{first}, {last}+{byte_size}) is out of bounds \
+                     for buffer of length {}",
+                    self.buffer.len()
+                ),
+            )));
+        }
+
+        out.reserve(total_bytes);
+
+        // When the innermost axis is packed C-order (the common case for 2-D
+        // tile crops like RS_LazyTile), copy whole rows instead of individual
+        // elements.
+        if self.strides[ndim - 1] == byte_size as i64 {
+            let row_bytes = (self.shape[ndim - 1] as usize) * byte_size;
+            let outer_ndim = ndim - 1;
+            let outer_count = total_bytes / row_bytes;
+            let mut idx = vec![0i64; outer_ndim];
+            for _ in 0..outer_count {
+                let mut pos = i128::from(self.offset);
+                for (k, &i) in idx.iter().enumerate() {
+                    pos += i128::from(i) * i128::from(self.strides[k]);
+                }
+                let start = pos as usize;
+                out.extend_from_slice(&self.buffer[start..start + row_bytes]);
+                for k in (0..outer_ndim).rev() {
+                    idx[k] += 1;
+                    if idx[k] < self.shape[k] {
+                        break;
+                    }
+                    idx[k] = 0;
+                }
+            }
+        } else {
+            let mut idx = vec![0i64; ndim];
+            for _ in 0..total_elems {
+                let mut pos = i128::from(self.offset);
+                for (k, &i) in idx.iter().enumerate() {
+                    pos += i128::from(i) * i128::from(self.strides[k]);
+                }
+                let start = pos as usize;
+                out.extend_from_slice(&self.buffer[start..start + byte_size]);
+                for k in (0..ndim).rev() {
+                    idx[k] += 1;
+                    if idx[k] < self.shape[k] {
+                        break;
+                    }
+                    idx[k] = 0;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Materialize the visible region into a fresh packed row-major `Vec<u8>`.
+    /// Convenience wrapper over [`materialize_into`](Self::materialize_into).
+    pub fn materialize_contiguous(&self) -> Result<Vec<u8>, RasterError> {
+        let mut out = Vec::new();
+        self.materialize_into(&mut out)?;
+        Ok(out)
     }
 }
 
@@ -1368,6 +1517,126 @@ mod tests {
     fn is_contiguous_broadcast_is_false() {
         // Zero stride (broadcast) is not packed.
         assert!(!ndbuf(&[2, 3], &[0, 1], 0).is_contiguous());
+    }
+
+    fn ndbuf_over<'a>(
+        bytes: &'a [u8],
+        shape: &[i64],
+        strides: &[i64],
+        offset: u64,
+        data_type: BandDataType,
+    ) -> NdBuffer<'a> {
+        NdBuffer {
+            buffer: bytes,
+            shape: shape.to_vec(),
+            strides: strides.to_vec(),
+            offset,
+            data_type,
+        }
+    }
+
+    #[test]
+    fn materialize_into_contiguous_equals_as_contiguous() {
+        let data: Vec<u8> = (0..6).collect();
+        let buf = ndbuf_over(&data, &[2, 3], &[3, 1], 0, BandDataType::UInt8);
+        let mut out = Vec::new();
+        buf.materialize_into(&mut out).unwrap();
+        assert_eq!(out, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(out.as_slice(), buf.as_contiguous().unwrap());
+    }
+
+    #[test]
+    fn materialize_into_inner_axis_crop_row_copy() {
+        // 2x2 crop starting at (1, 1) inside a 4x4 buffer: innermost stride == 1
+        // exercises the row-copy path.
+        let data: Vec<u8> = (0..16).collect();
+        let buf = ndbuf_over(&data, &[2, 2], &[4, 1], 5, BandDataType::UInt8);
+        assert!(!buf.is_contiguous());
+        assert_eq!(buf.materialize_contiguous().unwrap(), vec![5, 6, 9, 10]);
+    }
+
+    #[test]
+    fn materialize_into_strided_1d() {
+        let data: Vec<u8> = (0..8).collect();
+        let buf = ndbuf_over(&data, &[3], &[2], 1, BandDataType::UInt8);
+        assert!(!buf.is_contiguous());
+        assert_eq!(buf.materialize_contiguous().unwrap(), vec![1, 3, 5]);
+    }
+
+    #[test]
+    fn materialize_into_broadcast_zero_stride() {
+        let data = vec![10u8, 20, 30];
+        let buf = ndbuf_over(&data, &[4, 3], &[0, 1], 0, BandDataType::UInt8);
+        assert!(!buf.is_contiguous());
+        assert_eq!(
+            buf.materialize_contiguous().unwrap(),
+            vec![10, 20, 30, 10, 20, 30, 10, 20, 30, 10, 20, 30]
+        );
+    }
+
+    #[test]
+    fn materialize_into_permutation_and_slice() {
+        let data: Vec<u8> = (0..12).collect();
+        let buf = ndbuf_over(&data, &[3, 2], &[1, 6], 3, BandDataType::UInt8);
+        assert!(!buf.is_contiguous());
+        assert_eq!(
+            buf.materialize_contiguous().unwrap(),
+            vec![3, 9, 4, 10, 5, 11]
+        );
+    }
+
+    #[test]
+    fn materialize_into_reverse_negative_stride() {
+        let data: Vec<u8> = (0..8).collect();
+        let buf = ndbuf_over(&data, &[3], &[-2], 6, BandDataType::UInt8);
+        assert!(!buf.is_contiguous());
+        assert_eq!(buf.materialize_contiguous().unwrap(), vec![6, 4, 2]);
+    }
+
+    #[test]
+    fn materialize_into_multibyte_dtype_respects_element_size() {
+        let data: Vec<u8> = vec![1, 0, 2, 0, 3, 0, 4, 0];
+        let buf = ndbuf_over(&data, &[2], &[4], 0, BandDataType::UInt16);
+        assert!(!buf.is_contiguous());
+        assert_eq!(buf.materialize_contiguous().unwrap(), vec![1, 0, 3, 0]);
+    }
+
+    #[test]
+    fn materialize_into_zero_extent_axis_is_empty() {
+        let data = vec![0u8; 60];
+        let buf = ndbuf_over(&data, &[3, 0, 5], &[20, 5, 1], 0, BandDataType::UInt8);
+        assert!(buf.materialize_contiguous().unwrap().is_empty());
+    }
+
+    #[test]
+    fn materialize_into_reuses_scratch_across_calls() {
+        let long: Vec<u8> = (0..8).collect();
+        let short: Vec<u8> = (100..104).collect();
+        let mut scratch = Vec::new();
+
+        ndbuf_over(&long, &[8], &[1], 0, BandDataType::UInt8)
+            .materialize_into(&mut scratch)
+            .unwrap();
+        assert_eq!(scratch, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        let cap_after_long = scratch.capacity();
+
+        ndbuf_over(&short, &[4], &[1], 0, BandDataType::UInt8)
+            .materialize_into(&mut scratch)
+            .unwrap();
+        assert_eq!(scratch, vec![100, 101, 102, 103]);
+        assert_eq!(scratch.capacity(), cap_after_long);
+    }
+
+    #[test]
+    fn materialize_into_rejects_oversized_broadcast_and_oob() {
+        // Broadcast whose materialized size exceeds MAX_BAND_DATA_LEN (2 GiB)
+        let data = vec![1u8];
+        let huge = ndbuf_over(&data, &[1_000_000, 3_000], &[0, 0], 0, BandDataType::UInt8);
+        assert!(huge.materialize_contiguous().is_err());
+
+        // Out-of-bounds strided access
+        let oob = ndbuf_over(&data, &[2, 2], &[4, 1], 0, BandDataType::UInt8);
+        assert!(oob.materialize_contiguous().is_err());
     }
 
     #[test]
