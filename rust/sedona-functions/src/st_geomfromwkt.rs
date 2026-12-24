@@ -21,6 +21,7 @@ use arrow_schema::DataType;
 use datafusion_common::cast::as_string_view_array;
 use datafusion_common::error::Result;
 use datafusion_common::exec_datafusion_err;
+use datafusion_common::exec_err;
 use datafusion_common::scalar::ScalarValue;
 use datafusion_expr::{ColumnarValue, Volatility};
 use sedona_common::sedona_internal_datafusion_err;
@@ -250,8 +251,8 @@ impl SedonaScalarKernel for STGeoFromEWKT {
         for item in as_string_view_array(&arg_array)? {
             if let Some(ewkt_bytes) = item {
                 match ewkt_bytes.split_once(";") {
-                    Some((maybe_srid, wkt_bytes)) => {
-                        let srid = parse_maybe_srid(maybe_srid);
+                    Some((prefix, wkt_bytes)) => {
+                        let srid = parse_srid_prefix(prefix)?;
                         invoke_scalar_with_srid(
                             wkt_bytes,
                             srid,
@@ -289,22 +290,23 @@ impl SedonaScalarKernel for STGeoFromEWKT {
     }
 }
 
-fn parse_maybe_srid(maybe_srid: &str) -> Option<String> {
-    if !maybe_srid.starts_with("SRID=") {
-        return None;
-    }
-    let srid_str = &maybe_srid[5..];
-    let auth_code = match srid_str.parse::<u32>() {
-        Ok(0) => return None,
-        Ok(4326) => "OGC:CRS84".to_string(),
-        Ok(srid) => format!("EPSG:{srid}"),
-        Err(_) => return None,
-    };
+/// The CRS for the `SRID=<srid>` prefix of an EWKT string
+fn parse_srid_prefix(prefix: &str) -> Result<Option<String>> {
+    // Like the geometry type in WKT, the keyword can be in any case
+    let srid = prefix
+        .split_once('=')
+        .filter(|(keyword, _)| keyword.trim().eq_ignore_ascii_case("SRID"))
+        .and_then(|(_, srid)| srid.trim().parse::<u32>().ok());
 
     // CRS could be validated here
     // https://github.com/apache/sedona-db/issues/501
 
-    Some(auth_code)
+    match srid {
+        Some(0) => Ok(None),
+        Some(4326) => Ok(Some("OGC:CRS84".to_string())),
+        Some(srid) => Ok(Some(format!("EPSG:{srid}"))),
+        None => exec_err!("Expected EWKT to start with 'SRID=<srid>;' but got '{prefix};'"),
+    }
 }
 
 fn invoke_scalar_with_srid(
@@ -455,6 +457,41 @@ mod tests {
             &tester.invoke_array(array_in).unwrap(),
             &expected,
             &tester.return_type().unwrap(),
+        );
+    }
+
+    #[rstest]
+    fn ewkt_srid_prefix_is_lenient(
+        #[values(
+            "srid=3857;POINT (1 2)",
+            " SRID=3857;POINT (1 2)",
+            "SRID = 3857 ; POINT (1 2)"
+        )]
+        ewkt: &str,
+    ) {
+        let udf = st_geomfromewkt_udf();
+        let tester = ScalarUdfTester::new(udf.into(), vec![SedonaType::Arrow(DataType::Utf8)]);
+
+        assert_scalar_equal(
+            &tester.invoke_scalar(ewkt).unwrap(),
+            &create_scalar_item_crs(Some("POINT (1 2)"), Some("EPSG:3857"), &WKB_GEOMETRY),
+            &tester.return_type().unwrap(),
+        );
+    }
+
+    #[rstest]
+    fn ewkt_invalid_srid_prefix(
+        #[values("SRID=", "SRID=abc", "SRID=-1", "SRID=99999999999", "EPSG=3857", "")] prefix: &str,
+    ) {
+        let udf = st_geomfromewkt_udf();
+        let tester = ScalarUdfTester::new(udf.into(), vec![SedonaType::Arrow(DataType::Utf8)]);
+
+        let err = tester
+            .invoke_scalar(format!("{prefix};POINT (1 2)"))
+            .unwrap_err();
+        assert_eq!(
+            err.message(),
+            format!("Expected EWKT to start with 'SRID=<srid>;' but got '{prefix};'")
         );
     }
 
