@@ -65,7 +65,7 @@ S2_WINDOWS_ABSL_LIBS = -L$(CMAKE_PREFIX_PATH)/lib \
 S2_LINK_GROUP_START = -Wl,--start-group
 S2_LINK_GROUP_END = -Wl,--end-group
 S2_LINK_LIBS = $(if $(findstring s2geography,$(FEATURE_FLAGS)),$(S2_LINK_GROUP_START) $(S2_NATIVE_LIBS) $(S2_WINDOWS_ABSL_LIBS) $(S2_LINK_GROUP_END))
-PKG_LIBS = -L$(LIBDIR) -lsedonadbr $(S2_LINK_LIBS) -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdll -lole32 @PKG_LIBS@
+PKG_LIBS = -L$(LIBDIR) -lsedonadbr $(S2_LINK_LIBS) -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdll -lsynchronization -lole32 @PKG_LIBS@
 
 # Rtools doesn't have the linker in the location that cargo expects, so we need
 # to overwrite it via configuration.
