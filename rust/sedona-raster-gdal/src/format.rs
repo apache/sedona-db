@@ -203,7 +203,7 @@ impl FileFormat for GdalRasterFileFormat {
         // query may instead be planned by a different session (for example,
         // through a shared catalog), so replace the source's creation-session
         // budget with the planning session's handle. This also makes a later
-        // `SET sedona.raster.io_concurrency` effective for existing tables.
+        // `SET sedona.raster.gdal_open_concurrency` effective for existing tables.
         let conf = if let Some(budget) = io_budget_from_config(state.config_options()) {
             let source = conf
                 .file_source()
