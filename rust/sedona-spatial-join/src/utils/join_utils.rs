@@ -388,9 +388,20 @@ pub(crate) fn build_batch_from_indices(
     //   reflect match status for the *right* rows, so we build it from `build_indices` (the
     //   build-side indices) rather than `probe_indices`.
     if schema.fields().is_empty() {
+        // For probe-side semi/anti/mark joins, adjust_indices_by_join_type leaves
+        // build_indices at the pre-adjustment matched length and places the output
+        // indices in probe_indices, so use probe_indices.len() for the row count.
+        let row_count = if matches!(
+            join_type,
+            JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark
+        ) {
+            probe_indices.len()
+        } else {
+            build_indices.len()
+        };
         let options = RecordBatchOptions::new()
             .with_match_field_names(true)
-            .with_row_count(Some(build_indices.len()));
+            .with_row_count(Some(row_count));
 
         return Ok(RecordBatch::try_new_with_options(
             Arc::new(schema.clone()),

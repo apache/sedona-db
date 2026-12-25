@@ -1795,7 +1795,7 @@ async fn test_knn_join_with_join_types_correctness(
     )]
     join_type: JoinType,
     #[values(true, false)] query_is_left: bool,
-    #[values(1, 3)] num_partitions: usize,
+    #[values(1, 2, 3)] num_partitions: usize,
     #[values(10, 1000)] max_batch_size: usize,
 ) -> Result<()> {
     // An outer, semi or anti join keeps or drops the rows without a match by the side they are
@@ -1838,11 +1838,18 @@ async fn test_knn_join_with_join_types_correctness(
         &sql,
     )
     .await;
-    // Over several spatial partitions only the outer joins that keep the query side's
-    // unmatched rows are supported; the rest return an error, not wrong rows or a panic.
+    // Over several spatial partitions only the joins that keep or filter the query side
+    // (outer, semi, and anti) are supported; joins that keep or filter the object side
+    // and FULL joins return an error, not wrong rows or a panic.
     let supported_partitioned = matches!(
         (join_type, query_is_left),
-        (JoinType::Left, true) | (JoinType::Right, false)
+        (
+            JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti,
+            true
+        ) | (
+            JoinType::Right | JoinType::RightSemi | JoinType::RightAnti,
+            false
+        )
     );
     if num_partitions > 1 && !supported_partitioned {
         let err = result.expect_err("expected an error over several spatial partitions");
@@ -1943,6 +1950,55 @@ async fn test_knn_mark_joins(
     actual.sort();
 
     assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_knn_mark_joins_partitioned_not_implemented(
+    #[values(JoinType::LeftMark, JoinType::RightMark)] join_type: JoinType,
+    #[values(true, false)] query_is_left: bool,
+) -> Result<()> {
+    let ((left_schema, left_partitions), (right_schema, right_partitions)) =
+        create_knn_test_data((0.1, 10.0), WKB_GEOMETRY)?;
+    let (on, _) = knn_join_with_unmatched_rows(&left_partitions, &right_partitions, query_is_left);
+    let options = SpatialJoinOptions {
+        debug: SpatialJoinDebugOptions {
+            num_spatial_partitions: NumSpatialPartitionsConfig::Fixed(2),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ctx = setup_context(Some(options.clone()), 10)?;
+    ctx.register_table(
+        "L",
+        Arc::new(MemTable::try_new(left_schema, left_partitions)?),
+    )?;
+    ctx.register_table(
+        "R",
+        Arc::new(MemTable::try_new(right_schema, right_partitions)?),
+    )?;
+    let df = ctx
+        .sql(&format!("SELECT * FROM L LEFT JOIN R ON {on}"))
+        .await?;
+    let plan = df.create_physical_plan().await?;
+    let spatial_join_execs = collect_spatial_join_exec(&plan)?;
+    assert_eq!(spatial_join_execs.len(), 1);
+    let exec = spatial_join_execs[0];
+    let mark_exec = SpatialJoinExec::try_new(
+        exec.left.clone(),
+        exec.right.clone(),
+        exec.on.clone(),
+        exec.filter.clone(),
+        &join_type,
+        None,
+        &options,
+    )?;
+
+    let err = datafusion_physical_plan::collect(Arc::new(mark_exec), ctx.task_ctx())
+        .await
+        .expect_err("expected partitioned KNN mark join to return not_impl_err");
+    assert!(err.to_string().contains("apache/sedona-db#1541"), "{err}");
     Ok(())
 }
 
@@ -2893,6 +2949,517 @@ async fn test_knn_left_join_partitioned_k0_all_null_candidates_keeps_unmatched()
         assert!(rids.is_null(i));
     }
 
+    Ok(())
+}
+
+/// Helper to run a query-keeping KNN semi/anti SQL query with the given partition count,
+/// returning sorted query IDs (and checking schema width == 1).
+#[allow(clippy::too_many_arguments)]
+async fn run_query_keeping_knn_semi_anti_ids(
+    join_type: JoinType,
+    num_partitions: usize,
+    batch_size: usize,
+    force_spill: bool,
+    include_tie_breakers: bool,
+    queries_sql: &str,
+    objects_sql: &str,
+    k: usize,
+    extra_filter: &str,
+) -> Result<Vec<i64>> {
+    let options = SpatialJoinOptions {
+        spatial_join_reordering: false,
+        knn_include_tie_breakers: include_tie_breakers,
+        debug: SpatialJoinDebugOptions {
+            num_spatial_partitions: NumSpatialPartitionsConfig::Fixed(num_partitions),
+            force_spill,
+            memory_for_intermittent_usage: None,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ctx = setup_context(Some(options), batch_size)?;
+    let filter_clause = if extra_filter.is_empty() {
+        String::new()
+    } else {
+        format!(" AND {extra_filter}")
+    };
+    let sql = match join_type {
+        JoinType::LeftSemi => format!(
+            "WITH q AS ({queries_sql}), c AS ({objects_sql}) \
+             SELECT q.id FROM q LEFT SEMI JOIN c ON ST_KNN(q.geom, c.geom, {k}){filter_clause}"
+        ),
+        JoinType::LeftAnti => format!(
+            "WITH q AS ({queries_sql}), c AS ({objects_sql}) \
+             SELECT q.id FROM q LEFT ANTI JOIN c ON ST_KNN(q.geom, c.geom, {k}){filter_clause}"
+        ),
+        JoinType::RightSemi => format!(
+            "WITH q AS ({queries_sql}), c AS ({objects_sql}) \
+             SELECT q.id FROM c RIGHT SEMI JOIN q ON ST_KNN(q.geom, c.geom, {k}){filter_clause}"
+        ),
+        JoinType::RightAnti => format!(
+            "WITH q AS ({queries_sql}), c AS ({objects_sql}) \
+             SELECT q.id FROM c RIGHT ANTI JOIN q ON ST_KNN(q.geom, c.geom, {k}){filter_clause}"
+        ),
+        other => unreachable!("unexpected join type: {other:?}"),
+    };
+    let batches = ctx.sql(&sql).await?.collect().await?;
+    let mut ids = Vec::new();
+    for batch in batches {
+        assert_eq!(
+            batch.num_columns(),
+            1,
+            "semi/anti output must contain only the query-side column"
+        );
+        let col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .expect("q.id should be Int64");
+        for i in 0..col.len() {
+            ids.push(col.value(i));
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_knn_semi_anti_partitioned_top_k_before_filter(
+    #[values(
+        JoinType::LeftSemi,
+        JoinType::LeftAnti,
+        JoinType::RightSemi,
+        JoinType::RightAnti
+    )]
+    join_type: JoinType,
+    #[values(2, 3)] num_partitions: usize,
+    #[values(2, 100)] batch_size: usize,
+) -> Result<()> {
+    // Query 1: closest neighbor (10) fails filter, farther neighbor (11) passes -> dropped after top-1 merge.
+    // Query 2: reversed coordinates so the closer failing neighbor is on the opposite side of the partition split.
+    // Query 3: matches multiple neighbors across partitions -> semi emits once, anti excludes.
+    // Query 4: NULL query geometry -> semi excludes, anti includes.
+    // Query 5: disjoint filter tag -> semi excludes, anti includes.
+    let queries_sql = r#"
+        SELECT id, tag, ST_GeomFromText(wkt) AS geom
+        FROM (VALUES
+            (1, 1, 'POINT (0 0)'),
+            (2, 2, 'POINT (100 0)'),
+            (3, 3, 'POINT (50 0)'),
+            (4, 3, CAST(NULL AS VARCHAR)),
+            (5, 99, 'POINT (50 0)')
+        ) AS t(id, tag, wkt)
+    "#;
+    let objects_sql = r#"
+        SELECT cid, tag, ST_Point(x, 0.0) AS geom
+        FROM (VALUES
+            (10, 0, 1.0),
+            (11, 1, 80.0),
+            (20, 0, 99.0),
+            (21, 2, 20.0),
+            (30, 3, 45.0),
+            (31, 3, 55.0),
+            (32, 3, 10.0),
+            (33, 3, 90.0)
+        ) AS t(cid, tag, x)
+    "#;
+    let expected = match join_type {
+        JoinType::LeftSemi | JoinType::RightSemi => vec![3],
+        JoinType::LeftAnti | JoinType::RightAnti => vec![1, 2, 4, 5],
+        _ => unreachable!(),
+    };
+
+    let baseline = run_query_keeping_knn_semi_anti_ids(
+        join_type,
+        1,
+        batch_size,
+        false,
+        false,
+        queries_sql,
+        objects_sql,
+        1,
+        "q.tag = c.tag",
+    )
+    .await?;
+    assert_eq!(baseline, expected);
+
+    let actual = run_query_keeping_knn_semi_anti_ids(
+        join_type,
+        num_partitions,
+        batch_size,
+        true,
+        false,
+        queries_sql,
+        objects_sql,
+        1,
+        "q.tag = c.tag",
+    )
+    .await?;
+    assert_eq!(actual, baseline);
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_knn_semi_anti_partitioned_duplicate_suppression(
+    #[values(
+        JoinType::LeftSemi,
+        JoinType::LeftAnti,
+        JoinType::RightSemi,
+        JoinType::RightAnti
+    )]
+    join_type: JoinType,
+    #[values(2, 3)] num_partitions: usize,
+    #[values(1, 2, 100)] batch_size: usize,
+) -> Result<()> {
+    // k = 3 spans multiple partitions and splits a single probe row across batch_size = 1/2 slices.
+    let queries_sql = r#"
+        SELECT id, tag, ST_Point(x, 0.0) AS geom
+        FROM (VALUES
+            (1, 1, 50.0),
+            (2, 1, 10.0),
+            (3, 9, 90.0)
+        ) AS t(id, tag, x)
+    "#;
+    let objects_sql = r#"
+        SELECT cid, tag, ST_Point(x, 0.0) AS geom
+        FROM (VALUES
+            (10, 1, 49.0),
+            (11, 1, 51.0),
+            (12, 1, 52.0),
+            (13, 1, 9.0),
+            (14, 1, 11.0),
+            (15, 1, 12.0),
+            (16, 0, 89.0),
+            (17, 0, 91.0),
+            (18, 0, 92.0)
+        ) AS t(cid, tag, x)
+    "#;
+    let expected = match join_type {
+        JoinType::LeftSemi | JoinType::RightSemi => vec![1, 2],
+        JoinType::LeftAnti | JoinType::RightAnti => vec![3],
+        _ => unreachable!(),
+    };
+
+    let baseline = run_query_keeping_knn_semi_anti_ids(
+        join_type,
+        1,
+        batch_size,
+        false,
+        false,
+        queries_sql,
+        objects_sql,
+        3,
+        "q.tag = c.tag",
+    )
+    .await?;
+    assert_eq!(baseline, expected);
+
+    let actual = run_query_keeping_knn_semi_anti_ids(
+        join_type,
+        num_partitions,
+        batch_size,
+        true,
+        false,
+        queries_sql,
+        objects_sql,
+        3,
+        "q.tag = c.tag",
+    )
+    .await?;
+    assert_eq!(actual, baseline);
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_knn_semi_anti_partitioned_k0_and_all_null_candidates(
+    #[values(
+        JoinType::LeftSemi,
+        JoinType::LeftAnti,
+        JoinType::RightSemi,
+        JoinType::RightAnti
+    )]
+    join_type: JoinType,
+    #[values(2, 3)] num_partitions: usize,
+    #[values(false, true)] all_null_candidates: bool,
+) -> Result<()> {
+    let queries_sql = r#"
+        SELECT id, ST_GeomFromText(wkt) AS geom
+        FROM (VALUES
+            (1, 'POINT (0 0)'),
+            (2, 'POINT (10 0)'),
+            (3, CAST(NULL AS VARCHAR))
+        ) AS t(id, wkt)
+    "#;
+    let objects_sql = if all_null_candidates {
+        r#"
+            SELECT cid, ST_GeomFromText(wkt) AS geom
+            FROM (VALUES
+                (100, CAST(NULL AS VARCHAR)),
+                (101, CAST(NULL AS VARCHAR)),
+                (102, CAST(NULL AS VARCHAR))
+            ) AS t(cid, wkt)
+        "#
+    } else {
+        r#"
+            SELECT cid, ST_Point(x, 0.0) AS geom
+            FROM (VALUES
+                (100, 0.0),
+                (101, 10.0),
+                (102, 20.0)
+            ) AS t(cid, x)
+        "#
+    };
+    let k = if all_null_candidates { 1 } else { 0 };
+    let expected = match join_type {
+        JoinType::LeftSemi | JoinType::RightSemi => vec![],
+        JoinType::LeftAnti | JoinType::RightAnti => vec![1, 2, 3],
+        _ => unreachable!(),
+    };
+
+    let baseline = run_query_keeping_knn_semi_anti_ids(
+        join_type,
+        1,
+        2,
+        false,
+        false,
+        queries_sql,
+        objects_sql,
+        k,
+        "",
+    )
+    .await?;
+    assert_eq!(baseline, expected);
+
+    let actual = run_query_keeping_knn_semi_anti_ids(
+        join_type,
+        num_partitions,
+        2,
+        true,
+        false,
+        queries_sql,
+        objects_sql,
+        k,
+        "",
+    )
+    .await?;
+    assert_eq!(actual, baseline);
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_knn_semi_anti_partitioned_tie_breakers(
+    #[values(
+        JoinType::LeftSemi,
+        JoinType::LeftAnti,
+        JoinType::RightSemi,
+        JoinType::RightAnti
+    )]
+    join_type: JoinType,
+    #[values(false, true)] include_tie_breakers: bool,
+    #[values(2, 3)] num_partitions: usize,
+) -> Result<()> {
+    // Equidistant candidates across partitions:
+    // Query 1 has two equidistant candidates (d = 10), both passing when include_tie_breakers = true;
+    // when include_tie_breakers = false, only one slot is kept so both passing ensures deterministic parity.
+    // Query 2 has two equidistant candidates (d = 10), neither passing the filter.
+    let queries_sql = r#"
+        SELECT id, tag, ST_Point(x, 0.0) AS geom
+        FROM (VALUES
+            (1, 1, 50.0),
+            (2, 9, 150.0)
+        ) AS t(id, tag, x)
+    "#;
+    let objects_sql = r#"
+        SELECT cid, tag, ST_Point(x, 0.0) AS geom
+        FROM (VALUES
+            (10, 1, 40.0),
+            (11, 1, 60.0),
+            (12, 0, 140.0),
+            (13, 0, 160.0)
+        ) AS t(cid, tag, x)
+    "#;
+    let expected = match join_type {
+        JoinType::LeftSemi | JoinType::RightSemi => vec![1],
+        JoinType::LeftAnti | JoinType::RightAnti => vec![2],
+        _ => unreachable!(),
+    };
+    let baseline = run_query_keeping_knn_semi_anti_ids(
+        join_type,
+        1,
+        2,
+        false,
+        include_tie_breakers,
+        queries_sql,
+        objects_sql,
+        1,
+        "q.tag = c.tag",
+    )
+    .await?;
+    assert_eq!(baseline, expected);
+    let actual = run_query_keeping_knn_semi_anti_ids(
+        join_type,
+        num_partitions,
+        2,
+        true,
+        include_tie_breakers,
+        queries_sql,
+        objects_sql,
+        1,
+        "q.tag = c.tag",
+    )
+    .await?;
+    assert_eq!(actual, baseline);
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_knn_semi_anti_partitioned_empty_schema_projection(
+    #[values(
+        JoinType::LeftSemi,
+        JoinType::LeftAnti,
+        JoinType::RightSemi,
+        JoinType::RightAnti
+    )]
+    join_type: JoinType,
+) -> Result<()> {
+    let run = |num_partitions: usize, force_spill: bool, proj: Option<Vec<usize>>| async move {
+        let options = SpatialJoinOptions {
+            spatial_join_reordering: false,
+            debug: SpatialJoinDebugOptions {
+                num_spatial_partitions: NumSpatialPartitionsConfig::Fixed(num_partitions),
+                force_spill,
+                memory_for_intermittent_usage: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ctx = setup_context(Some(options), 2)?;
+        let join_clause = match join_type {
+            JoinType::LeftSemi => "q LEFT SEMI JOIN c",
+            JoinType::LeftAnti => "q LEFT ANTI JOIN c",
+            JoinType::RightSemi => "c RIGHT SEMI JOIN q",
+            JoinType::RightAnti => "c RIGHT ANTI JOIN q",
+            _ => unreachable!(),
+        };
+        let sql = format!(
+            "WITH q AS ( \
+               SELECT id, tag, ST_GeomFromText(wkt) AS geom FROM (VALUES \
+                 (1, 1, 'POINT (0 0)'), \
+                 (2, 2, 'POINT (50 0)'), \
+                 (3, 2, CAST(NULL AS VARCHAR)) \
+               ) AS t(id, tag, wkt) \
+             ), c AS ( \
+               SELECT cid, tag, ST_Point(x, 0.0) AS geom FROM (VALUES \
+                 (10, 0, 1.0), \
+                 (11, 1, 80.0), \
+                 (12, 2, 49.0), \
+                 (13, 2, 51.0) \
+               ) AS t(cid, tag, x) \
+             ) \
+             SELECT q.id FROM {join_clause} ON ST_KNN(q.geom, c.geom, 1) AND q.tag = c.tag"
+        );
+        let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+        let spatial_join_execs = collect_spatial_join_exec(&plan)?;
+        assert_eq!(spatial_join_execs.len(), 1);
+        let proj_exec = spatial_join_execs[0].with_projection(proj.clone())?;
+        if let Some(ref p) = proj {
+            assert_eq!(proj_exec.schema().fields().len(), p.len());
+        }
+        let batches =
+            datafusion_physical_plan::collect(Arc::new(proj_exec), ctx.task_ctx()).await?;
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        Ok::<usize, datafusion_common::DataFusionError>(total_rows)
+    };
+
+    let expected = match join_type {
+        JoinType::LeftSemi | JoinType::RightSemi => 1,
+        JoinType::LeftAnti | JoinType::RightAnti => 2,
+        _ => unreachable!(),
+    };
+    assert_eq!(run(1, false, Some(vec![])).await?, expected);
+    assert_eq!(run(3, true, None).await?, expected);
+    assert_eq!(run(3, true, Some(vec![])).await?, expected);
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_knn_left_anti_partitioned_wide_payload_matches_baseline(
+    #[values(2, 100)] batch_size: usize,
+) -> Result<()> {
+    let payload_a = "a".repeat(1024);
+    let payload_b = "b".repeat(1024);
+    let payload_c = "c".repeat(1024);
+    let payload_d = "d".repeat(1024);
+    let run = |num_partitions: usize, force_spill: bool| {
+        let sql = format!(
+            r#"
+            WITH q AS (
+                SELECT id, tag, payload, ST_GeomFromText(wkt) AS geom
+                FROM (VALUES
+                    (1, 1, '{payload_a}', 'POINT (0 0)'),
+                    (2, 1, '{payload_b}', 'POINT (10 0)'),
+                    (3, 2, '{payload_c}', 'POINT (20 0)'),
+                    (4, 2, '{payload_d}', CAST(NULL AS VARCHAR))
+                ) AS t(id, tag, payload, wkt)
+            ), c AS (
+                SELECT cid, tag, ST_Point(x, 0.0) AS geom
+                FROM (VALUES
+                    (10, 0, 1.0),
+                    (11, 1, 2.0),
+                    (20, 0, 11.0),
+                    (21, 0, 12.0),
+                    (30, 2, 20.5)
+                ) AS t(cid, tag, x)
+            )
+            SELECT q.id, q.payload
+            FROM q LEFT ANTI JOIN c
+            ON ST_KNN(q.geom, c.geom, 2) AND q.tag = c.tag
+            ORDER BY q.id
+        "#
+        );
+        async move {
+            let options = SpatialJoinOptions {
+                spatial_join_reordering: false,
+                debug: SpatialJoinDebugOptions {
+                    num_spatial_partitions: NumSpatialPartitionsConfig::Fixed(num_partitions),
+                    force_spill,
+                    memory_for_intermittent_usage: None,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let ctx = setup_context(Some(options), batch_size)?;
+            let batches = ctx.sql(&sql).await?.collect().await?;
+            let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .expect("q.id should be Int64");
+            let payloads = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("q.payload should be Utf8");
+            Ok::<Vec<(i64, String)>, datafusion_common::DataFusionError>(
+                (0..batch.num_rows())
+                    .map(|i| (ids.value(i), payloads.value(i).to_string()))
+                    .collect(),
+            )
+        }
+    };
+
+    let expected = vec![(2, payload_b.clone()), (4, payload_d.clone())];
+    let baseline = run(1, false).await?;
+    assert_eq!(baseline, expected);
+    let actual = run(3, true).await?;
+    assert_eq!(actual, baseline);
     Ok(())
 }
 
