@@ -21,7 +21,7 @@ use arrow_array::{cast::AsArray, Array, ArrayRef};
 use arrow_schema::{DataType, Field, FieldRef};
 use datafusion_common::{cast::as_binary_array, error::Result, DataFusionError, ScalarValue};
 use datafusion_expr::{Accumulator, ColumnarValue};
-use geos::Geom;
+use geos::{CoordDimensions, Geom, GeometryTypes};
 use sedona_common::sedona_internal_err;
 use sedona_expr::{
     aggregate_udf::{SedonaAccumulator, SedonaAccumulatorRef},
@@ -97,6 +97,30 @@ fn is_geos_empty(geom: &geos::Geometry) -> Result<bool> {
         .map_err(|e| DataFusionError::Execution(format!("Failed to check if empty: {e}")))
 }
 
+fn is_identical_2d_polygon(a: &geos::Geometry, b: &geos::Geometry) -> Result<bool> {
+    let is_2d_polygon = |geom: &geos::Geometry| -> Result<bool> {
+        let geom_type = geom
+            .geometry_type()
+            .map_err(|e| DataFusionError::Execution(format!("Failed to get geometry type: {e}")))?;
+        if geom_type != GeometryTypes::Polygon {
+            return Ok(false);
+        }
+
+        let dimension = geom.get_coordinate_dimension().map_err(|e| {
+            DataFusionError::Execution(format!("Failed to get coordinate dimension: {e}"))
+        })?;
+        Ok(dimension == CoordDimensions::TwoD)
+    };
+
+    if !is_2d_polygon(a)? || !is_2d_polygon(b)? {
+        return Ok(false);
+    }
+
+    a.equals_exact(b, 0.0).map_err(|e| {
+        DataFusionError::Execution(format!("Failed to compare polygons for equality: {e}"))
+    })
+}
+
 fn estimate_geos_heap_bytes(geom: &geos::Geometry) -> Result<usize> {
     let num_coords = geom.get_num_coordinates().map_err(|e| {
         DataFusionError::Execution(format!("Failed to get geometry coordinate count: {e}"))
@@ -146,6 +170,8 @@ impl IntersectionAccumulator {
             IntersectionState::Geometry(current_geom) => {
                 if is_geos_empty(&geom)? {
                     self.set_empty();
+                    Ok(())
+                } else if is_identical_2d_polygon(current_geom, &geom)? {
                     Ok(())
                 } else {
                     let next = current_geom.intersection(&geom).map_err(|e| {
@@ -390,6 +416,69 @@ mod tests {
         assert_intersection_equals(
             &tester.aggregate_wkt(contained).unwrap(),
             Some("POLYGON((1 1, 2 1, 2 2, 1 2, 1 1))"),
+        );
+    }
+
+    #[test]
+    fn identical_2d_polygon_helper() {
+        let parse = |wkt| geos::Geometry::new_from_wkt(wkt).unwrap();
+        let polygon = parse("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))");
+
+        assert!(is_identical_2d_polygon(&polygon, &polygon).unwrap());
+        assert!(
+            is_identical_2d_polygon(&polygon, &parse("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))"))
+                .unwrap()
+        );
+
+        // Rotated ring start is not structurally equal under equals_exact.
+        assert!(
+            !is_identical_2d_polygon(&polygon, &parse("POLYGON ((2 0, 2 2, 0 2, 0 0, 2 0))"))
+                .unwrap()
+        );
+        assert!(
+            !is_identical_2d_polygon(&polygon, &parse("POLYGON ((0 0, 2 0, 2 3, 0 2, 0 0))"))
+                .unwrap()
+        );
+        assert!(!is_identical_2d_polygon(
+            &polygon,
+            &parse("MULTIPOLYGON (((0 0, 2 0, 2 2, 0 2, 0 0)))")
+        )
+        .unwrap());
+        assert!(!is_identical_2d_polygon(
+            &parse("POLYGON Z ((0 0 1, 2 0 1, 2 2 1, 0 2 1, 0 0 1))"),
+            &parse("POLYGON Z ((0 0 1, 2 0 1, 2 2 1, 0 2 1, 0 0 1))")
+        )
+        .unwrap());
+        assert!(!is_identical_2d_polygon(
+            &parse("POLYGON M ((0 0 1, 2 0 1, 2 2 1, 0 2 1, 0 0 1))"),
+            &parse("POLYGON M ((0 0 1, 2 0 1, 2 2 1, 0 2 1, 0 0 1))")
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn duplicate_2d_polygons_across_batches() {
+        let tester = AggregateUdfTester::new(create_udf().into(), vec![WKB_GEOMETRY]);
+        let polygon = "POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))";
+
+        assert_intersection_equals(
+            &tester
+                .aggregate_wkt(vec![
+                    vec![Some(polygon), Some(polygon)],
+                    vec![Some(polygon), Some(polygon)],
+                ])
+                .unwrap(),
+            Some(polygon),
+        );
+        assert_intersection_equals(
+            &tester
+                .aggregate_wkt(vec![
+                    vec![Some(polygon), Some(polygon)],
+                    vec![Some("POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1))")],
+                    vec![Some("POLYGON ((1 1, 2 1, 2 2, 1 2, 1 1))")],
+                ])
+                .unwrap(),
+            Some("POLYGON ((1 1, 2 1, 2 2, 1 2, 1 1))"),
         );
     }
 
