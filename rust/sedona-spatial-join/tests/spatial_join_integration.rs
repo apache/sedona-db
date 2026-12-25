@@ -3387,6 +3387,82 @@ async fn test_knn_semi_anti_partitioned_empty_schema_projection(
     Ok(())
 }
 
+#[rstest]
+#[tokio::test]
+async fn test_knn_left_anti_partitioned_wide_payload_matches_baseline(
+    #[values(2, 100)] batch_size: usize,
+) -> Result<()> {
+    let payload_a = "a".repeat(1024);
+    let payload_b = "b".repeat(1024);
+    let payload_c = "c".repeat(1024);
+    let payload_d = "d".repeat(1024);
+    let run = |num_partitions: usize, force_spill: bool| {
+        let sql = format!(
+            r#"
+            WITH q AS (
+                SELECT id, tag, payload, ST_GeomFromText(wkt) AS geom
+                FROM (VALUES
+                    (1, 1, '{payload_a}', 'POINT (0 0)'),
+                    (2, 1, '{payload_b}', 'POINT (10 0)'),
+                    (3, 2, '{payload_c}', 'POINT (20 0)'),
+                    (4, 2, '{payload_d}', CAST(NULL AS VARCHAR))
+                ) AS t(id, tag, payload, wkt)
+            ), c AS (
+                SELECT cid, tag, ST_Point(x, 0.0) AS geom
+                FROM (VALUES
+                    (10, 0, 1.0),
+                    (11, 1, 2.0),
+                    (20, 0, 11.0),
+                    (21, 0, 12.0),
+                    (30, 2, 20.5)
+                ) AS t(cid, tag, x)
+            )
+            SELECT q.id, q.payload
+            FROM q LEFT ANTI JOIN c
+            ON ST_KNN(q.geom, c.geom, 2) AND q.tag = c.tag
+            ORDER BY q.id
+        "#
+        );
+        async move {
+            let options = SpatialJoinOptions {
+                spatial_join_reordering: false,
+                debug: SpatialJoinDebugOptions {
+                    num_spatial_partitions: NumSpatialPartitionsConfig::Fixed(num_partitions),
+                    force_spill,
+                    memory_for_intermittent_usage: None,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let ctx = setup_context(Some(options), batch_size)?;
+            let batches = ctx.sql(&sql).await?.collect().await?;
+            let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .expect("q.id should be Int64");
+            let payloads = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("q.payload should be Utf8");
+            Ok::<Vec<(i64, String)>, datafusion_common::DataFusionError>(
+                (0..batch.num_rows())
+                    .map(|i| (ids.value(i), payloads.value(i).to_string()))
+                    .collect(),
+            )
+        }
+    };
+
+    let expected = vec![(2, payload_b.clone()), (4, payload_d.clone())];
+    let baseline = run(1, false).await?;
+    assert_eq!(baseline, expected);
+    let actual = run(3, true).await?;
+    assert_eq!(actual, baseline);
+    Ok(())
+}
+
 // A spatial join must return `Poll::Pending` now and then while it works, even when it has
 // no output yet. A query is cancelled by dropping its stream, which only takes effect at
 // such a point (#1554).

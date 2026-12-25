@@ -450,6 +450,11 @@ impl SpatialJoinStream {
                 JoinType::RightAnti => KNNResultsOutputMode::UnmatchedOnly,
                 _ => KNNResultsOutputMode::AllMatches,
             };
+            let merger_schema = if output_mode == KNNResultsOutputMode::UnmatchedOnly {
+                Arc::new(Schema::empty())
+            } else {
+                self.schema.clone()
+            };
             self.knn_results_merger = Some(Box::new(
                 KNNResultsMerger::try_new(
                     knn.k as usize,
@@ -458,7 +463,7 @@ impl SpatialJoinStream {
                     self.target_output_batch_size,
                     Arc::clone(&self.runtime_env),
                     self.spill_compression,
-                    self.schema.clone(),
+                    merger_schema,
                     SpillMetrics::new(&self.metrics_set, self.probe_partition_id),
                 )?
                 .with_output_mode(output_mode),
@@ -1384,6 +1389,10 @@ impl SpatialJoinBatchIterator {
         progress: &mut ProbeProgress,
     ) -> Result<Option<RecordBatch>> {
         let need_merge_knn_results = progress.knn.is_some();
+        let discard_matched_rows = progress
+            .knn
+            .as_ref()
+            .is_some_and(|knn| knn.knn_results_merger.discards_matched_rows());
 
         let Some((build_indices, probe_indices, distances)) =
             // join_type is already the emission join type (build treated as "left").
@@ -1415,7 +1424,14 @@ impl SpatialJoinBatchIterator {
             } else {
                 self.join_type
             };
+            let empty_schema = Schema::empty();
+            let output_schema = if discard_matched_rows {
+                &empty_schema
+            } else {
+                self.schema.as_ref()
+            };
             self.build_joined_batch(
+                output_schema,
                 &build_partial_batch,
                 build_indices_array,
                 probe_indices_array.clone(),
@@ -1425,7 +1441,12 @@ impl SpatialJoinBatchIterator {
         } else if need_merge_knn_results {
             // For KNN joins, it's possible that after filtering there is no matched result.
             // In this case, we still need to call merge.ingest to update the K-nearest-so-far distances.
-            RecordBatch::new_empty(self.schema.clone())
+            let empty_schema = if discard_matched_rows {
+                Arc::new(Schema::empty())
+            } else {
+                self.schema.clone()
+            };
+            RecordBatch::new_empty(empty_schema)
         } else {
             return Ok(None);
         };
@@ -1493,9 +1514,14 @@ impl SpatialJoinBatchIterator {
                 .map(|i| (i as usize) + self.offset_in_partition)
                 .collect();
             let ingested = if !empty_raw.is_empty() {
+                let empty_schema = if knn.knn_results_merger.discards_matched_rows() {
+                    Arc::new(Schema::empty())
+                } else {
+                    self.schema.clone()
+                };
                 knn.knn_results_merger
                     .ingest(
-                        RecordBatch::new_empty(self.schema.clone()),
+                        RecordBatch::new_empty(empty_schema),
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
@@ -1537,6 +1563,7 @@ impl SpatialJoinBatchIterator {
         let build_indices_array = UInt64Array::from(Vec::<u64>::new());
         let probe_indices_array = UInt32Array::from(Vec::<u32>::new());
         let batch = self.build_joined_batch(
+            self.schema.as_ref(),
             &build_empty_batch,
             build_indices_array,
             probe_indices_array,
@@ -1705,6 +1732,7 @@ impl SpatialJoinBatchIterator {
 
     fn build_joined_batch(
         &self,
+        output_schema: &Schema,
         partial_build_batch: &RecordBatch,
         build_indices: UInt64Array,
         probe_indices: UInt32Array,
@@ -1731,7 +1759,7 @@ impl SpatialJoinBatchIterator {
 
         // Build the final result batch
         build_batch_from_indices(
-            &self.schema,
+            output_schema,
             partial_build_batch,
             &self.probe_evaluated_batch.batch,
             &build_indices,

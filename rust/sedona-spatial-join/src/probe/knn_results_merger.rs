@@ -712,6 +712,14 @@ impl KNNResultsMerger {
         self
     }
 
+    /// Whether matched row payloads are discarded in this output mode.
+    ///
+    /// When true, callers should ingest zero-column row batches with the
+    /// matched row count so wide query rows are never written to spill files.
+    pub(crate) fn discards_matched_rows(&self) -> bool {
+        self.output_mode == KNNResultsOutputMode::UnmatchedOnly
+    }
+
     pub fn rotate(&mut self, probing_last_index: bool) -> Result<()> {
         self.state.previous_file = self
             .state
@@ -1460,6 +1468,7 @@ fn truncate_row_selectors_to_top_k(
 
 #[cfg(test)]
 mod test {
+    use arrow::array::RecordBatchOptions;
     use arrow::compute::take_record_batch;
     use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
     use rand::{RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
@@ -2439,6 +2448,98 @@ mod test {
         )
         .await
         .unwrap();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_knn_results_merger_unmatched_only_zero_column_rows(
+        #[values(1, 2, 100)] target_batch_size: usize,
+    ) -> Result<()> {
+        let zero_column_batch = |num_rows: usize| {
+            let options = RecordBatchOptions::new()
+                .with_match_field_names(true)
+                .with_row_count(Some(num_rows));
+            RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &options)
+        };
+
+        let runtime_env = Arc::new(RuntimeEnv::default());
+        let metrics_set = ExecutionPlanMetricsSet::new();
+        let spill_metrics = SpillMetrics::new(&metrics_set, 0);
+        let mut merger = KNNResultsMerger::try_new(
+            3,
+            false,
+            target_batch_size,
+            runtime_env,
+            SpillCompression::Uncompressed,
+            Arc::new(Schema::empty()),
+            spill_metrics,
+        )?
+        .with_output_mode(KNNResultsOutputMode::UnmatchedOnly);
+        assert!(merger.discards_matched_rows());
+
+        // The spill schema should only retain row offsets/distances, not query columns.
+        let DataType::List(row_dist_field) = merger.spill_schema.field(1).data_type() else {
+            panic!("rows field should be a list");
+        };
+        let DataType::Struct(row_dist_fields) = row_dist_field.data_type() else {
+            panic!("rows items should be a struct");
+        };
+        let DataType::Struct(row_fields) = row_dist_fields[0].data_type() else {
+            panic!("row field should be a struct");
+        };
+        assert!(row_fields.is_empty());
+
+        assert!(
+            merger
+                .ingest(
+                    zero_column_batch(1)?,
+                    vec![1],
+                    vec![2.0],
+                    vec![0, 0, 0, 1],
+                    vec![1.0, 2.0, 3.0, 2.0],
+                    vec![],
+                )
+                .await?
+                .is_none()
+        );
+        assert!(merger.produce_batch_until(4).await?.is_none());
+
+        merger.rotate(false)?;
+        assert!(
+            merger
+                .ingest(
+                    zero_column_batch(2)?,
+                    vec![0, 1],
+                    vec![5.0, 3.0],
+                    vec![0, 1],
+                    vec![5.0, 3.0],
+                    vec![],
+                )
+                .await?
+                .is_none()
+        );
+        assert!(merger.produce_batch_until(4).await?.is_none());
+
+        merger.rotate(true)?;
+        assert!(
+            merger
+                .ingest(
+                    zero_column_batch(2)?,
+                    vec![1, 3],
+                    vec![1.5, 4.0],
+                    vec![1, 3],
+                    vec![1.5, 4.0],
+                    vec![2],
+                )
+                .await?
+                .is_none()
+        );
+        assert!(merger.produce_batch_until(4).await?.is_none());
+
+        let mut unmatched = merger.take_pending_unmatched_probe_indices();
+        unmatched.sort_unstable();
+        assert_eq!(unmatched, vec![0, 2]);
+        Ok(())
     }
 
     #[rstest]
