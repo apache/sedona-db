@@ -360,10 +360,12 @@ impl SedonaScalarKernel for STGeoHashItemCrs {
         // Rebuild the arguments against the unwrapped item so the geometry path
         // below is the same one the type-level kernel takes. A scalar argument
         // stays scalar, so that `WkbExecutor` still sizes the batch from
-        // whichever argument is an array.
+        // whichever argument is an array. A null row can still have an item, so
+        // propagate the nulls to the items.
+        let (_, columns) = struct_array.flatten();
         let item_arg = match &args[0] {
-            ColumnarValue::Array(_) => ColumnarValue::Array(struct_array.column(0).clone()),
-            _ => ColumnarValue::Scalar(ScalarValue::try_from_array(struct_array.column(0), 0)?),
+            ColumnarValue::Array(_) => ColumnarValue::Array(columns[0].clone()),
+            _ => ColumnarValue::Scalar(ScalarValue::try_from_array(&columns[0], 0)?),
         };
         let mut item_arg_types = vec![item_type.clone()];
         let mut item_args = vec![item_arg];

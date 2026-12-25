@@ -20,6 +20,7 @@ use arrow_array::{
     Array,
     builder::{StringViewBuilder, UInt32Builder},
 };
+use arrow_buffer::NullBuffer;
 use arrow_schema::DataType;
 use datafusion_common::{
     Result, ScalarValue,
@@ -137,8 +138,10 @@ impl SedonaScalarKernel for StSridItemCrs {
         let crs_string_array = as_string_view_array(item_crs_struct_array.column(1))?;
         let mut crs_to_srid_mapping = CachedCrsToSRIDMapping::with_capacity(item_array.len());
 
-        if let Some(item_nulls) = item_array.nulls() {
-            for (is_valid, maybe_crs) in zip(item_nulls, crs_string_array) {
+        // A null row can still have an item
+        let nulls = NullBuffer::union(item_crs_struct_array.nulls(), item_array.nulls());
+        if let Some(nulls) = &nulls {
+            for (is_valid, maybe_crs) in zip(nulls, crs_string_array) {
                 if !is_valid {
                     builder.append_null();
                     continue;
@@ -244,18 +247,20 @@ impl SedonaScalarKernel for StCrsItemCrs {
         let item_array = item_crs_struct_array.column(0);
         let crs_array = item_crs_struct_array.column(1);
 
-        if crs_array.null_count() == 0 && item_crs_struct_array.null_count() == 0 {
+        // A null row can still have an item
+        let nulls = NullBuffer::union(item_crs_struct_array.nulls(), item_array.nulls());
+
+        if crs_array.null_count() == 0 && nulls.is_none() {
             return executor.finish(crs_array.clone());
         }
 
         // Otherwise we need to build the output. We could potentially do some unioning
         // of null buffers in the case where we have zero NULL crses but some null items.
-        let item_nulls = item_array.nulls();
         let crs_string_array = as_string_view_array(crs_array)?;
         let mut builder = StringViewBuilder::with_capacity(executor.num_iterations());
 
-        if let Some(item_nulls) = item_nulls {
-            for (is_valid, maybe_crs) in zip(item_nulls, crs_string_array) {
+        if let Some(nulls) = &nulls {
+            for (is_valid, maybe_crs) in zip(nulls, crs_string_array) {
                 if is_valid {
                     builder.append_value(maybe_crs.unwrap_or("0"))
                 } else {
@@ -282,7 +287,9 @@ mod test {
     use sedona_geometry::types::Edges;
     use sedona_schema::crs::deserialize_crs;
     use sedona_schema::datatypes::{WKB_GEOMETRY, WKB_GEOMETRY_ITEM_CRS};
-    use sedona_testing::create::{create_array, create_array_item_crs, create_scalar_item_crs};
+    use sedona_testing::create::{
+        create_array, create_array_item_crs, create_scalar_item_crs, with_null_rows,
+    };
     use sedona_testing::testers::ScalarUdfTester;
 
     /// An item_crs-shaped struct whose `item` is not spatial, i.e. what
@@ -568,5 +575,39 @@ mod test {
 
         let result = tester.invoke_array(item_crs_array).unwrap();
         assert_eq!(&result, &expected_crs);
+    }
+
+    #[test]
+    fn item_crs_null_rows_are_null() {
+        let array = with_null_rows(
+            &create_array_item_crs(
+                &[Some("POINT (0 1)"), Some("POINT (2 3)")],
+                [Some("EPSG:4326"), Some("EPSG:4326")],
+                &WKB_GEOMETRY,
+            ),
+            vec![true, false],
+        );
+
+        for udf in [
+            st_srid_udf(),
+            st_crs_udf(),
+            crate::st_asewkb::st_asewkb_udf(),
+            crate::st_geohash::st_geohash_udf(),
+        ] {
+            let udf: ScalarUDF = udf.into();
+            let name = udf.name().to_string();
+            let tester = ScalarUdfTester::new(udf, vec![WKB_GEOMETRY_ITEM_CRS.clone()]);
+
+            let result = tester.invoke_array(array.clone()).unwrap();
+            assert!(!result.is_null(0), "{name}");
+            assert!(result.is_null(1), "{name}");
+
+            let struct_array = as_struct_array(&array).unwrap();
+            let null_scalar = ScalarValue::Struct(Arc::new(struct_array.slice(1, 1)));
+            assert!(
+                tester.invoke_scalar(null_scalar).unwrap().is_null(),
+                "{name}"
+            );
+        }
     }
 }

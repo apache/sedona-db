@@ -94,6 +94,22 @@ pub fn create_array_item_crs<'a>(
     ))
 }
 
+/// Replace the nulls of an item_crs [`ArrayRef`], leaving its items and CRSes as they are
+///
+/// This is how a CASE expression, for example, leaves rows out of its result.
+/// Panics if the array is not a struct array of the same length.
+pub fn with_null_rows(item_crs_array: &ArrayRef, is_valid: Vec<bool>) -> ArrayRef {
+    let struct_array = item_crs_array
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    Arc::new(StructArray::new(
+        struct_array.fields().clone(),
+        struct_array.columns().to_vec(),
+        Some(is_valid.into()),
+    ))
+}
+
 /// Create the storage [`ScalarValue`] from a WKT literal
 ///
 /// Panics on invalid WKT or unsupported data type. Item CRS values
