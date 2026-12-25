@@ -41,8 +41,9 @@ use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr, expressions::Bi
 ///    - `distance >= st_distance(geom1, geom2)` - Threshold is greater than or equal to distance
 ///    - `distance > st_distance(geom1, geom2)` - Threshold is strictly greater than distance
 ///
-/// All forms are logically equivalent but may appear differently in SQL queries. The parser
-/// normalizes them into this common structure for uniform processing.
+/// The parser normalizes all forms into this common structure for uniform processing. It does
+/// not record whether the comparison was strict: a caller that needs exact results for `<` or
+/// `>` must also evaluate the original expression.
 pub struct ParsedDistancePredicate {
     /// The first geometry argument in the distance predicate
     pub arg0: Arc<dyn PhysicalExpr>,

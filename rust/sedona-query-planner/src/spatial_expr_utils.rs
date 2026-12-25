@@ -139,7 +139,15 @@ fn extract_spatial_predicate(
     }
 
     if let Some(distance_predicate) = match_distance_predicate(expr, column_indices) {
-        return Some((SpatialPredicate::Distance(distance_predicate), None));
+        // The join keeps pairs that are exactly at the distance, so a strict comparison
+        // stays in the remainder to leave them out.
+        let is_strict = expr
+            .downcast_ref::<BinaryExpr>()
+            .is_some_and(|e| matches!(e.op(), Operator::Lt | Operator::Gt));
+        return Some((
+            SpatialPredicate::Distance(distance_predicate),
+            is_strict.then(|| Arc::clone(expr)),
+        ));
     }
 
     if let Some(binary_expr) = expr.downcast_ref::<BinaryExpr>() {

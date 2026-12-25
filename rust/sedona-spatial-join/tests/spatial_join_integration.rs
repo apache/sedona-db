@@ -28,7 +28,7 @@ use datafusion::{
     prelude::{SessionConfig, SessionContext},
 };
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{JoinSide, Result, Statistics, stats::Precision};
+use datafusion_common::{JoinSide, Result, Statistics, cast::as_int64_array, stats::Precision};
 use datafusion_execution::TaskContext;
 use datafusion_expr::{ColumnarValue, Expr, JoinType};
 use datafusion_physical_plan::filter::FilterExec;
@@ -623,6 +623,45 @@ async fn test_distance_join_with_conf(
         assert_eq!(&actual_result, &expected_results[idx]);
     }
 
+    Ok(())
+}
+
+/// A strict comparison leaves out the pairs that are exactly at the distance
+#[rstest]
+#[tokio::test]
+async fn test_distance_join_at_the_distance(
+    #[values(
+        ("ST_Distance(l.geom, r.geom) < 1.0", "1:10"),
+        ("1.0 > ST_Distance(l.geom, r.geom)", "1:10"),
+        ("ST_Distance(l.geom, r.geom) < l.d", "1:10"),
+        ("ST_Distance(l.geom, r.geom) < 1.0 AND l.id < r.id", "1:10"),
+        ("ST_Distance(l.geom, r.geom) <= 1.0", "1:10 1:11 2:12"),
+        ("1.0 >= ST_Distance(l.geom, r.geom)", "1:10 1:11 2:12"),
+        ("ST_DWithin(l.geom, r.geom, 1.0)", "1:10 1:11 2:12")
+    )]
+    (on, expected): (&str, &str),
+) -> Result<()> {
+    let ctx = setup_context(Some(SpatialJoinOptions::default()), 8192)?;
+    let sql = format!(
+        "WITH l AS (SELECT * FROM (VALUES (1, 1.0, ST_Point(0.0, 0.0)), (2, 1.0, ST_Point(100.0, 0.0))) AS t(id, d, geom)), \
+         r AS (SELECT * FROM (VALUES (10, ST_Point(0.5, 0.0)), (11, ST_Point(0.0, 1.0)), (12, ST_Point(101.0, 0.0))) AS t(id, geom)) \
+         SELECT l.id l_id, r.id r_id FROM l JOIN r ON {on}"
+    );
+
+    let df = ctx.sql(&sql).await?;
+    let plan = df.clone().create_physical_plan().await?;
+    assert_eq!(collect_spatial_join_exec(&plan)?.len(), 1);
+
+    let mut pairs = Vec::new();
+    for batch in df.collect().await? {
+        let l_ids = as_int64_array(batch.column(0))?;
+        let r_ids = as_int64_array(batch.column(1))?;
+        for (l_id, r_id) in l_ids.values().iter().zip(r_ids.values()) {
+            pairs.push(format!("{l_id}:{r_id}"));
+        }
+    }
+    pairs.sort();
+    assert_eq!(pairs.join(" "), expected);
     Ok(())
 }
 
