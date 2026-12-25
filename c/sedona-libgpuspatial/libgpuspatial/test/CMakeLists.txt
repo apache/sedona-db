@@ -22,6 +22,10 @@ if(GPUSPATIAL_BUILD_TESTS)
   target_link_libraries(gpuspatial_testing_test PRIVATE geoarrow GTest::gtest_main
                                                         GTest::gmock_main gpuspatial)
 
+  add_executable(memory_manager_test memory_manager_test.cc)
+  target_link_libraries(memory_manager_test PRIVATE GTest::gtest_main GTest::gmock_main
+                                                    gpuspatial)
+
   add_executable(array_stream_test main.cc array_stream_test.cc array_stream.cc)
   target_link_libraries(array_stream_test
                         PRIVATE cuda
@@ -117,6 +121,7 @@ if(GPUSPATIAL_BUILD_TESTS)
   include(GoogleTest)
 
   gtest_discover_tests(gpuspatial_testing_test)
+  gtest_discover_tests(memory_manager_test)
   gtest_discover_tests(array_stream_test)
   gtest_discover_tests(loader_test)
   gtest_discover_tests(distance_test)
