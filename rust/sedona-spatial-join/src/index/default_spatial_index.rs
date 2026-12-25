@@ -595,8 +595,8 @@ impl SpatialIndex for DefaultSpatialIndex {
                     .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
                 // Include all results up to and including those with the same distance as the k-th result.
-                // Compare against the k-th distance from this pass so pass-1 segment-selection rounding
-                // cannot drop ties at large distances.
+                // Compare against the k-th distance from this pass rather than the pass-1 cutoff so
+                // small distance rounding differences cannot drop ties at large distances.
                 let tie_distance = all_distances_with_indices
                     .get(k_idx)
                     .map_or(max_distance, |&(d, _)| d);

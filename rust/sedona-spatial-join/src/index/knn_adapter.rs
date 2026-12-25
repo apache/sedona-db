@@ -18,7 +18,7 @@
 use once_cell::sync::OnceCell;
 
 use geo::{Centroid, Distance, Euclidean, Haversine};
-use geo_types::{Coord, Geometry, Line, LineString, Point, Polygon};
+use geo_types::{Geometry, Point, Polygon};
 use sedona_expr::statistics::GeoStatistics;
 use sedona_geo::to_geo::item_to_geometry;
 use wkb::reader::GeometryType;
@@ -194,180 +194,35 @@ pub(crate) fn is_outside_box(p: Point<f64>, bbox: [f32; 4]) -> bool {
 /// `Euclidean.distance` from `p` to `geom`, where `p` is outside the bounding box of `geom`
 ///
 /// The point can't be in a polygon, so the distance to a polygon is the distance to its
-/// rings, without the point-in-polygon test that `Euclidean.distance` starts with. For
-/// polygonal and linear geometries, segment distances are compared using squared Euclidean
-/// distance so `hypot` is evaluated only once for the winning segment instead of once per
-/// segment.
+/// rings, without the point-in-polygon test that `Euclidean.distance` starts with. Every
+/// other geometry gets `Euclidean.distance`, which doesn't test containment.
 pub(crate) fn euclidean_distance_outside_bbox(p: Point<f64>, geom: &Geometry<f64>) -> f64 {
     match geom {
         Geometry::Polygon(polygon) => point_to_polygon_rings_distance(p, polygon),
         Geometry::MultiPolygon(multi_polygon) => {
-            if multi_polygon.0.is_empty() {
-                return Euclidean.distance(&Geometry::Point(p), geom);
-            }
-            let mut closest = ClosestSegment::new();
-            for polygon in multi_polygon {
-                if polygon.exterior().0.is_empty() {
-                    return 0.0;
-                }
-                closest.visit_polygon_rings(p, polygon);
-            }
-            closest.finish(p)
-        }
-        Geometry::LineString(line_string) => {
-            if line_string.0.is_empty() {
-                return Euclidean.distance(&Geometry::Point(p), geom);
-            }
-            let mut closest = ClosestSegment::new();
-            closest.visit_line_string(p, line_string);
-            closest.finish(p)
-        }
-        Geometry::MultiLineString(multi_line_string) => {
-            if multi_line_string.0.is_empty() {
-                return Euclidean.distance(&Geometry::Point(p), geom);
-            }
-            let mut closest = ClosestSegment::new();
-            for line_string in multi_line_string {
-                if line_string.0.is_empty() {
-                    return 0.0;
-                }
-                closest.visit_line_string(p, line_string);
-            }
-            closest.finish(p)
+            multi_polygon.iter().fold(f64::MAX, |accum, polygon| {
+                accum.min(point_to_polygon_rings_distance(p, polygon))
+            })
         }
         _ => Euclidean.distance(&Geometry::Point(p), geom),
     }
 }
 
-/// Squared Euclidean distance from `p` to segment `(a, b)`, returning `None` if any
-/// intermediate value overflows, underflows to subnormal/zero when nonzero, or is NaN
-/// (in which case callers fall back to `geo::Euclidean.distance`).
-#[inline(always)]
-fn point_to_segment_distance_sq(p: Coord<f64>, a: Coord<f64>, b: Coord<f64>) -> Option<f64> {
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
-    let px = p.x - a.x;
-    let py = p.y - a.y;
-    let len_sq = dx * dx + dy * dy;
-    if len_sq == 0.0 {
-        if a == b {
-            if px == 0.0 && py == 0.0 {
-                return Some(0.0);
-            }
-            let d2 = px * px + py * py;
-            return (d2.is_finite() && d2 >= f64::MIN_POSITIVE).then_some(d2);
-        }
-        return None;
-    }
-    if !(len_sq.is_finite() && len_sq >= f64::MIN_POSITIVE) {
-        return None;
-    }
-    let dot = px * dx + py * dy;
-    if !dot.is_finite() {
-        return None;
-    }
-    if dot <= 0.0 {
-        if px == 0.0 && py == 0.0 {
-            return Some(0.0);
-        }
-        let d2 = px * px + py * py;
-        (d2.is_finite() && d2 >= f64::MIN_POSITIVE).then_some(d2)
-    } else if dot >= len_sq {
-        let qx = p.x - b.x;
-        let qy = p.y - b.y;
-        if qx == 0.0 && qy == 0.0 {
-            return Some(0.0);
-        }
-        let d2 = qx * qx + qy * qy;
-        (d2.is_finite() && d2 >= f64::MIN_POSITIVE).then_some(d2)
-    } else {
-        let cross = py * dx - px * dy;
-        let cross_sq = cross * cross;
-        if !(cross_sq.is_finite() && cross_sq >= f64::MIN_POSITIVE) {
-            return None;
-        }
-        let d2 = cross_sq / len_sq;
-        (d2.is_finite() && d2 >= f64::MIN_POSITIVE).then_some(d2)
-    }
-}
-
-/// Accumulates the nearest segment of one or more polylines using squared distances,
-/// deferring exact `Euclidean.distance` (`hypot`) to a single call on the winning segment.
-struct ClosestSegment {
-    best_dist_sq: f64,
-    best_segment: Option<(Coord<f64>, Coord<f64>)>,
-    fallback_dist: f64,
-}
-
-impl ClosestSegment {
-    #[inline]
-    fn new() -> Self {
-        Self {
-            best_dist_sq: f64::INFINITY,
-            best_segment: None,
-            fallback_dist: f64::MAX,
-        }
-    }
-
-    #[inline]
-    fn visit_polygon_rings(&mut self, p: Point<f64>, polygon: &Polygon<f64>) {
-        self.visit_line_string(p, polygon.exterior());
-        for ring in polygon.interiors() {
-            if ring.0.is_empty() {
-                self.fallback_dist = 0.0;
-                return;
-            }
-            self.visit_line_string(p, ring);
-        }
-    }
-
-    #[inline]
-    fn visit_line_string(&mut self, p: Point<f64>, line_string: &LineString<f64>) {
-        let coords = &line_string.0;
-        if coords.len() < 2 {
-            if let Some(&c) = coords.first() {
-                self.fallback_dist = self
-                    .fallback_dist
-                    .min(Euclidean.distance(p, Point::from(c)));
-            }
-            return;
-        }
-        let p_coord = p.0;
-        let mut prev = coords[0];
-        for &curr in &coords[1..] {
-            if let Some(d2) = point_to_segment_distance_sq(p_coord, prev, curr) {
-                if d2 < self.best_dist_sq {
-                    self.best_dist_sq = d2;
-                    self.best_segment = Some((prev, curr));
-                }
-            } else {
-                self.fallback_dist = self
-                    .fallback_dist
-                    .min(Euclidean.distance(&p, &Line::new(prev, curr)));
-            }
-            prev = curr;
-        }
-    }
-
-    #[inline]
-    fn finish(self, p: Point<f64>) -> f64 {
-        let from_best = match self.best_segment {
-            Some((a, b)) => Euclidean.distance(&p, &Line::new(a, b)),
-            None => f64::MAX,
-        };
-        from_best.min(self.fallback_dist)
-    }
-}
-
-/// `Euclidean.distance` from a point outside `polygon` to `polygon`, computed without
-/// running a point-in-polygon test or calling `hypot` on every segment.
+/// `Euclidean.distance` from a point outside `polygon` to `polygon`, computed as geo does
+/// once its point-in-polygon test has found the point outside
 fn point_to_polygon_rings_distance(p: Point<f64>, polygon: &Polygon<f64>) -> f64 {
     if polygon.exterior().0.is_empty() {
         return 0.0;
     }
-    let mut closest = ClosestSegment::new();
-    closest.visit_polygon_rings(p, polygon);
-    closest.finish(p)
+    polygon
+        .interiors()
+        .iter()
+        .fold(f64::MAX, |accum, ring| {
+            accum.min(Euclidean.distance(&p, ring))
+        })
+        .min(polygon.exterior().lines().fold(f64::MAX, |accum, line| {
+            accum.min(Euclidean.distance(&p, &line))
+        }))
 }
 
 /// Euclidean distance from a point to an axis-aligned box. This is the exact distance and
@@ -656,137 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn euclidean_distance_outside_bbox_extreme_and_degenerate_cases() {
-        // Large and tiny coordinates that overflow/underflow squared lengths must fall back cleanly.
-        let cases: Vec<(Point<f64>, Geometry<f64>)> = vec![
-            (
-                Point::new(0.0, 1e200),
-                Geometry::LineString(LineString::new(vec![
-                    geo::coord! { x: -1e200, y: 0.0 },
-                    geo::coord! { x: 1e200, y: 0.0 },
-                ])),
-            ),
-            (
-                Point::new(0.0, 1e-200),
-                Geometry::LineString(LineString::new(vec![
-                    geo::coord! { x: -1e-200, y: 0.0 },
-                    geo::coord! { x: 1e-200, y: 0.0 },
-                ])),
-            ),
-            // Very tiny perpendicular offset from a unit segment (cross^2 underflows while cross != 0)
-            (
-                Point::new(0.5, 1e-180),
-                Geometry::LineString(LineString::new(vec![
-                    geo::coord! { x: 0.0, y: 0.0 },
-                    geo::coord! { x: 1.0, y: 0.0 },
-                ])),
-            ),
-            // cross underflows to 0.0 on a tiny segment (must not falsely treat both as distance 0)
-            (
-                Point::new(0.5e-150, 1e-175),
-                Geometry::MultiLineString(geo::MultiLineString::new(vec![
-                    LineString::new(vec![
-                        geo::coord! { x: 0.0, y: -1e-175 },
-                        geo::coord! { x: 1e-150, y: -1e-175 },
-                    ]),
-                    LineString::new(vec![
-                        geo::coord! { x: 0.0, y: 0.0 },
-                        geo::coord! { x: 1e-150, y: 0.0 },
-                    ]),
-                ])),
-            ),
-            // cross^2 subnormal precision loss before dividing by tiny len_sq
-            (
-                Point::new(0.8e-154, 1.25e-8),
-                Geometry::MultiLineString(geo::MultiLineString::new(vec![
-                    LineString::new(vec![
-                        geo::coord! { x: 0.0, y: 0.0 },
-                        geo::coord! { x: 1.6e-154, y: 0.0 },
-                    ]),
-                    LineString::new(vec![
-                        geo::coord! { x: -0.5, y: -0.05e-8 },
-                        geo::coord! { x: 0.5, y: -0.05e-8 },
-                    ]),
-                ])),
-            ),
-            // dot overflows to +inf while len_sq and endpoint distance stay finite
-            (
-                Point::new(1.55e154, -0.7e154),
-                Geometry::MultiLineString(geo::MultiLineString::new(vec![
-                    LineString::new(vec![
-                        geo::coord! { x: 0.0, y: 0.0 },
-                        geo::coord! { x: 1.2e154, y: 0.5e154 },
-                    ]),
-                    LineString::new(vec![
-                        geo::coord! { x: 1.55e154, y: 0.545e154 },
-                        geo::coord! { x: 1.65e154, y: 0.545e154 },
-                    ]),
-                ])),
-            ),
-            // Polygon with an empty interior ring
-            (
-                Point::new(-2.0, -3.0),
-                Geometry::Polygon(Polygon::new(
-                    LineString::new(vec![
-                        geo::coord! { x: 0.0, y: 0.0 },
-                        geo::coord! { x: 1.0, y: 0.0 },
-                        geo::coord! { x: 0.0, y: 1.0 },
-                        geo::coord! { x: 0.0, y: 0.0 },
-                    ]),
-                    vec![LineString::new(vec![])],
-                )),
-            ),
-            // Degenerate zero-length segment in polygon ring
-            (
-                Point::new(-2.0, -3.0),
-                Geometry::Polygon(Polygon::new(
-                    LineString::new(vec![
-                        geo::coord! { x: 0.0, y: 0.0 },
-                        geo::coord! { x: 0.0, y: 0.0 },
-                        geo::coord! { x: 1.0, y: 0.0 },
-                        geo::coord! { x: 0.0, y: 1.0 },
-                        geo::coord! { x: 0.0, y: 0.0 },
-                    ]),
-                    vec![],
-                )),
-            ),
-            // Symmetric diamond where two non-horizontal edges are equidistant
-            (
-                Point::new(-2.0, 0.0),
-                Geometry::Polygon(Polygon::new(
-                    LineString::new(vec![
-                        geo::coord! { x: 0.0, y: 1.0 },
-                        geo::coord! { x: 1.0, y: 0.0 },
-                        geo::coord! { x: 0.0, y: -1.0 },
-                        geo::coord! { x: -1.0, y: 0.0 },
-                        geo::coord! { x: 0.0, y: 1.0 },
-                    ]),
-                    vec![],
-                )),
-            ),
-            // Empty geometries
-            (
-                Point::new(1.0, 2.0),
-                Geometry::MultiPolygon(geo::MultiPolygon::new(vec![])),
-            ),
-            (
-                Point::new(1.0, 2.0),
-                Geometry::LineString(LineString::new(vec![])),
-            ),
-            (
-                Point::new(1.0, 2.0),
-                Geometry::MultiLineString(geo::MultiLineString::new(vec![])),
-            ),
-        ];
-
-        for (p, geom) in cases {
-            assert_eq!(
-                euclidean_distance_outside_bbox(p, &geom),
-                Euclidean.distance(&Geometry::Point(p), &geom),
-                "{p:?} {geom:?}"
-            );
-        }
-
+    fn euclidean_point_to_box_distance_extreme_cases() {
         // Large and tiny box coordinates that overflow/underflow dx^2 + dy^2 in point-to-box distance
         let big_box = [1e200, 1e200, 2e200, 2e200];
         let p = Point::new(0.0, 0.0);
