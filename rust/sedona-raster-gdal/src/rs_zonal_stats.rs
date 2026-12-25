@@ -185,7 +185,9 @@ pub fn rs_zonal_stats_udf() -> SedonaScalarUDF {
         Volatility::Immutable,
     )
     // Reads band pixels, so the planner materializes OutDb rasters via
-    // RS_EnsureLoaded first.
+    // RS_EnsureLoaded first. Strided in-database bands are repacked inside the
+    // kernel for only the selected band, after the ROI overlap check, so unused
+    // bands and non-intersecting tiles are never materialized.
     .with_metadata(NEEDS_PIXELS_METADATA_KEY, "true")
 }
 
@@ -308,6 +310,7 @@ impl SedonaScalarKernel for RsZonalStats {
         let mut builder = Float64Builder::with_capacity(num_iterations);
         let mut scratch: Vec<f64> = Vec::new();
         let mut mask_scratch: Vec<u8> = Vec::new();
+        let mut band_scratch: Vec<u8> = Vec::new();
 
         // The executor only sees (raster, roi); the option columns are advanced
         // in lockstep below.
@@ -360,6 +363,7 @@ impl SedonaScalarKernel for RsZonalStats {
                         &params,
                         &mut scratch,
                         &mut mask_scratch,
+                        &mut band_scratch,
                     )? {
                         // Compute only the requested statistic, not all of them.
                         RoiCoverage::Collected => {
@@ -490,6 +494,7 @@ impl SedonaScalarKernel for RsZonalStatsAll {
         let mut builders = ZonalStatsBuilders::with_capacity(num_iterations);
         let mut scratch: Vec<f64> = Vec::new();
         let mut mask_scratch: Vec<u8> = Vec::new();
+        let mut band_scratch: Vec<u8> = Vec::new();
 
         let exec_arg_types = [arg_types[0].clone(), arg_types[1].clone()];
         let exec_args = [args[0].clone(), args[1].clone()];
@@ -531,6 +536,7 @@ impl SedonaScalarKernel for RsZonalStatsAll {
                         &params,
                         &mut scratch,
                         &mut mask_scratch,
+                        &mut band_scratch,
                     )? {
                         RoiCoverage::Collected => {
                             builders.push_stats(&compute_statistics(&mut scratch))
@@ -655,9 +661,10 @@ impl ZonalStatsBuilders {
 /// RS_ZonalStatsAll, only the requested one for RS_ZonalStats — so this shared
 /// collection never computes statistics the caller would discard.
 ///
-/// `scratch` is a reused buffer for the selected pixel values and `mask_scratch`
-/// for the rasterized roi mask, both reused so the per-row computation does not
-/// allocate a fresh `Vec` each call.
+/// `scratch` is a reused buffer for the selected pixel values, `mask_scratch`
+/// for the rasterized roi mask, and `band_scratch` for repacking a strided
+/// selected band; all are reused so the per-row computation does not allocate a
+/// fresh `Vec` each call.
 fn collect_zonal_values(
     gdal: &Gdal,
     raster: &RasterRefImpl<'_>,
@@ -665,6 +672,7 @@ fn collect_zonal_values(
     params: &ZonalStatsParams,
     scratch: &mut Vec<f64>,
     mask_scratch: &mut Vec<u8>,
+    band_scratch: &mut Vec<u8>,
 ) -> Result<RoiCoverage> {
     let num_bands = raster.num_bands();
     let band_num = resolve_band(params.band, num_bands)?;
@@ -720,13 +728,22 @@ fn collect_zonal_values(
         mask_scratch,
     )?;
 
-    // Read the band once (zero-copy borrow) and collect the selected values.
+    // Read the selected band once. A strided view is repacked into the reused
+    // scratch buffer only now, after the overlap check and band selection, so
+    // unused bands and non-intersecting tiles are never materialized.
     let nd_buffer = band
         .nd_buffer()
         .with_context(|| format!("RS_ZonalStats: failed to read band {band_num}"))?;
-    let band_bytes = nd_buffer
-        .as_contiguous()
-        .with_context(|| format!("RS_ZonalStats: band {band_num} is not contiguous"))?;
+    let band_bytes: &[u8] = if nd_buffer.is_contiguous() {
+        nd_buffer.as_contiguous().with_context(|| {
+            format!("RS_ZonalStats: failed to access contiguous band {band_num}")
+        })?
+    } else {
+        nd_buffer.materialize_into(band_scratch).map_err(|e| {
+            exec_datafusion_err!("RS_ZonalStats: failed to materialize band {band_num}: {e}")
+        })?;
+        band_scratch.as_slice()
+    };
     let expected = width
         .checked_mul(height)
         .and_then(|n| n.checked_mul(byte_size))
