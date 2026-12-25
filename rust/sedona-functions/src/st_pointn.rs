@@ -16,7 +16,7 @@
 // under the License.
 use arrow_array::builder::BinaryBuilder;
 use arrow_schema::DataType;
-use datafusion_common::{ScalarValue, error::Result};
+use datafusion_common::{cast::as_int64_array, error::Result};
 use datafusion_expr::{ColumnarValue, Volatility};
 use geo_traits::{CoordTrait, GeometryTrait, LineStringTrait};
 use sedona_common::sedona_internal_err;
@@ -81,13 +81,14 @@ impl SedonaScalarKernel for STPointN {
             WKB_MIN_PROBABLE_BYTES * executor.num_iterations(),
         );
 
-        let maybe_n: Option<i64> = match &args[1].cast_to(&DataType::Int64, None)? {
-            ColumnarValue::Scalar(ScalarValue::Int64(maybe_n)) => *maybe_n,
-            _ => None, // pass invalid n value so that all
-        };
+        let n_value = args[1]
+            .cast_to(&DataType::Int64, None)?
+            .to_array(executor.num_iterations())?;
+        let n_array = as_int64_array(&n_value)?;
+        let mut n_iter = n_array.iter();
 
         executor.execute_wkb_void(|maybe_wkb| {
-            let n = match maybe_n {
+            let n = match n_iter.next().unwrap() {
                 // n is 1-origin, so 0 is invalid value
                 Some(n) if n != 0 => n,
                 _ => {
@@ -137,6 +138,8 @@ fn write_wkb_point_from_coord(
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::create_array;
+    use datafusion_common::ScalarValue;
     use datafusion_expr::ScalarUDF;
     use rstest::rstest;
     use sedona_schema::datatypes::{WKB_GEOGRAPHY_ITEM_CRS, WKB_GEOMETRY_ITEM_CRS};
@@ -276,6 +279,43 @@ mod tests {
             .invoke_array_scalar(input_others.clone(), ScalarValue::Int64(Some(2)))
             .unwrap();
         assert_array_equal(&result_others, &expected_others, &sedona_type);
+    }
+
+    #[rstest]
+    fn udf_array_n(#[values(WKB_GEOMETRY, WKB_GEOGRAPHY)] sedona_type: SedonaType) {
+        let tester = ScalarUdfTester::new(
+            st_pointn_udf().into(),
+            vec![sedona_type.clone(), SedonaType::Arrow(DataType::Int64)],
+        );
+        let line = "LINESTRING (11 12, 21 22, 31 32)";
+        let n = create_array!(Int64, [Some(1), Some(3), Some(-2), Some(0), Some(4), None]);
+        let expected = create_array(
+            &[
+                Some("POINT (11 12)"),
+                Some("POINT (31 32)"),
+                Some("POINT (21 22)"),
+                None,
+                None,
+                None,
+            ],
+            &sedona_type,
+        );
+
+        // A column of n with a column of geometries
+        let lines = create_array(&[Some(line); 6], &sedona_type);
+        let result = tester.invoke_arrays(vec![lines, n.clone()]).unwrap();
+        assert_array_equal(&result, &expected, &sedona_type);
+
+        // A column of n with a single geometry
+        let result = tester.invoke_scalar_array(line, n).unwrap();
+        assert_array_equal(&result, &expected, &sedona_type);
+
+        // A NULL geometry only affects its own row
+        let lines = create_array(&[None, Some(line)], &sedona_type);
+        let n = create_array!(Int64, [Some(1), Some(2)]);
+        let result = tester.invoke_arrays(vec![lines, n]).unwrap();
+        let expected = create_array(&[None, Some("POINT (21 22)")], &sedona_type);
+        assert_array_equal(&result, &expected, &sedona_type);
     }
 
     #[rstest]
