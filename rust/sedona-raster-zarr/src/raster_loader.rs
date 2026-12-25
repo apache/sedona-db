@@ -997,7 +997,7 @@ impl AsyncRasterLoader for ZarrLoader {
 
 /// Return a rectangular, unit-stride subset in source-axis order. Views with
 /// permutation, stride, reversal, or broadcast retain the full-source fallback.
-fn native_subset(view: &ViewEntries) -> Option<(Vec<u64>, Vec<u64>)> {
+pub(crate) fn native_subset(view: &ViewEntries) -> Option<(Vec<u64>, Vec<u64>)> {
     let mut start = Vec::with_capacity(view.len());
     let mut shape = Vec::with_capacity(view.len());
     for (axis, entry) in view.iter().enumerate() {

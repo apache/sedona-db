@@ -27,6 +27,7 @@
 //! loader transparently — they return whatever is in the `data` column
 //! verbatim, surfacing a clear error when the column is empty.
 
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use arrow_buffer::Buffer;
@@ -38,9 +39,13 @@ use datafusion_common::{Result as DFResult, config_err};
 use sedona_common::option::{RasterResources, SedonaOptions};
 use sedona_schema::raster::BandDataType;
 
+use crate::chunk::parse_codecs;
 use crate::chunk_cache::{NoChunkCache, RasterChunkCache};
+use crate::chunk_codec::{ChunkCodec, ChunkIo, StandardCodecs};
+use crate::fetch_limits::FetchLimits;
 use crate::io_budget::RasterIoBudget;
 use crate::view_entries::ViewEntries;
+use datafusion_execution::object_store::ObjectStoreRegistry;
 
 /// Everything a backend needs to materialise a single OutDb band's bytes.
 ///
@@ -167,6 +172,8 @@ pub trait AsyncRasterLoader: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Default)]
 pub struct RasterLoaderRegistry {
     loaders: Vec<Arc<dyn AsyncRasterLoader>>,
+    /// Chunk codec implementations by the codec name they claim.
+    codecs: HashMap<String, Arc<dyn ChunkCodec>>,
 }
 
 impl RasterLoaderRegistry {
@@ -229,6 +236,30 @@ impl RasterLoaderRegistry {
     /// True if no loader is registered.
     pub fn is_empty(&self) -> bool {
         self.loaders.is_empty()
+    }
+
+    /// Register a [`ChunkCodec`] for the codec name it reports, replacing
+    /// any earlier one for that name.
+    pub fn register_codec(&mut self, codec: Arc<dyn ChunkCodec>) {
+        self.codecs.insert(codec.name().to_string(), codec);
+    }
+
+    /// The [`ChunkCodec`] that decodes bands with these `codecs`: the one
+    /// registered for the name of the first codec, or [`StandardCodecs`]
+    /// when none is.
+    pub fn codec_for(&self, codecs: &str) -> Result<Arc<dyn ChunkCodec>, ArrowError> {
+        let parsed =
+            parse_codecs(codecs).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?;
+        let Some(first) = parsed.first() else {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "codecs '{codecs}' is an empty list"
+            )));
+        };
+        Ok(self
+            .codecs
+            .get(&first.name)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(StandardCodecs)))
     }
 }
 
@@ -321,6 +352,10 @@ pub struct RasterLoaderConfig {
     /// The session's [`RasterIoBudget`], shared with the session's GDAL
     /// loader and read by `RS_FromPath`.
     pub io_budget: RasterIoBudgetOption,
+    /// The session's object stores, which band chunks are read from.
+    pub object_stores: ObjectStoresOption,
+    /// The session's limits on chunk reads through those stores.
+    pub fetch_limits: FetchLimitsOption,
 }
 
 impl RasterLoaderConfig {
@@ -331,6 +366,8 @@ impl RasterLoaderConfig {
             registry: RasterLoaderRegistryOption::new(registry),
             cache: RasterChunkCacheOption::default(),
             io_budget: RasterIoBudgetOption::default(),
+            object_stores: ObjectStoresOption::default(),
+            fetch_limits: FetchLimitsOption::default(),
         }
     }
 
@@ -357,11 +394,18 @@ impl RasterLoaderConfig {
         self.io_budget.0.clone()
     }
 
-    /// Insert this config into a session's `extensions` and attach its budget
-    /// and cache to the session's [`SedonaOptions`] runtime as its
-    /// [`RasterResources`]. Both are sized from the session's current
-    /// `sedona.raster.io_concurrency` and `sedona.raster.cache_max_bytes`
-    /// here, and `SET` resizes them from then on. Insert [`SedonaOptions`]
+    /// The session's limits on chunk reads.
+    pub fn fetch_limits(&self) -> FetchLimits {
+        self.fetch_limits.0.clone()
+    }
+
+    /// Insert this config into a session's `extensions` and attach its
+    /// budget, fetch limits and cache to the session's [`SedonaOptions`]
+    /// runtime as its [`RasterResources`]. They are sized from the session's
+    /// current `sedona.raster.gdal_open_concurrency`,
+    /// `sedona.raster.fetch_concurrency`, `sedona.raster.fetch_buffer_bytes`
+    /// and `sedona.raster.cache_max_bytes` here, and `SET` resizes them from
+    /// then on. Insert [`SedonaOptions`]
     /// first. A config inserted any other way keeps the sizes it was built
     /// with.
     pub fn install(self, extensions: &mut Extensions) {
@@ -369,20 +413,68 @@ impl RasterLoaderConfig {
             let resources = SessionRasterResources {
                 cache: self.cache(),
                 io_budget: self.io_budget(),
+                fetch_limits: self.fetch_limits(),
             };
-            resources.set_io_concurrency(options.raster.io_concurrency);
+            resources.set_gdal_open_concurrency(options.raster.gdal_open_concurrency);
+            resources.set_fetch_concurrency(options.raster.fetch_concurrency);
+            resources.set_fetch_buffer_bytes(options.raster.fetch_buffer_bytes);
+            resources.set_decoder_fetch_buffer_bytes(options.raster.decoder_fetch_buffer_bytes);
             resources.set_cache_max_bytes(options.raster.cache_max_bytes);
             options.runtime = options.runtime.with_raster_resources(Arc::new(resources));
         }
         extensions.insert(self);
     }
+
+    /// Attach the session's object stores (its `RuntimeEnv`'s registry).
+    pub fn with_object_stores(mut self, stores: Arc<dyn ObjectStoreRegistry>) -> Self {
+        self.object_stores = ObjectStoresOption(Some(stores));
+        self
+    }
+
+    /// What band chunks are read through: the session's object stores and
+    /// fetch limits, or `None` until object stores are attached.
+    pub fn chunk_io(&self) -> Option<ChunkIo> {
+        let stores = self.object_stores.0.as_ref()?;
+        Some(ChunkIo::new(Arc::clone(stores), self.fetch_limits()))
+    }
 }
 
-/// The budget and cache that `SET sedona.raster.io_concurrency` and
-/// `SET sedona.raster.cache_max_bytes` resize, attached to the session's
-/// `SedonaRuntime` by [`RasterLoaderConfig::install`].
+/// `ConfigField`-shaped handle to the session's object store registry, so
+/// it rides in the same `ConfigOptions` extension as the loader registry.
+/// Compares by identity; SQL cannot set it.
+#[derive(Debug, Clone, Default)]
+pub struct ObjectStoresOption(Option<Arc<dyn ObjectStoreRegistry>>);
+
+impl PartialEq for ObjectStoresOption {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl ConfigField for ObjectStoresOption {
+    fn visit<V: Visit>(&self, v: &mut V, key: &str, description: &'static str) {
+        match &self.0 {
+            Some(_) => v.some(key, "ObjectStoreRegistry", description),
+            None => v.none(key, description),
+        }
+    }
+
+    fn set(&mut self, key: &str, _value: &str) -> DFResult<()> {
+        config_err!("Can't set {key} from SQL")
+    }
+}
+
+/// The budget, fetch limits and cache that `SET` resizes
+/// (`sedona.raster.gdal_open_concurrency`, `sedona.raster.fetch_concurrency`,
+/// `sedona.raster.fetch_buffer_bytes`, `sedona.raster.cache_max_bytes`),
+/// attached to the session's `SedonaRuntime` by
+/// [`RasterLoaderConfig::install`].
 ///
-/// It holds the two handles and never the loader registry: a loader that
+/// It holds those handles and never the loader registry: a loader that
 /// keeps a `SedonaRuntime` would otherwise reach itself through the
 /// runtime, and the cycle would keep it and its cache alive after the
 /// session is dropped.
@@ -390,10 +482,23 @@ impl RasterLoaderConfig {
 struct SessionRasterResources {
     cache: Arc<dyn RasterChunkCache>,
     io_budget: RasterIoBudget,
+    fetch_limits: FetchLimits,
 }
 
 impl RasterResources for SessionRasterResources {
-    fn set_io_concurrency(&self, limit: usize) {
+    fn set_fetch_concurrency(&self, limit: usize) {
+        self.fetch_limits.set_fetch_concurrency(limit);
+    }
+
+    fn set_fetch_buffer_bytes(&self, max_bytes: usize) {
+        self.fetch_limits.set_buffer_bytes(max_bytes);
+    }
+
+    fn set_decoder_fetch_buffer_bytes(&self, max_bytes: usize) {
+        self.fetch_limits.set_decoder_buffer_bytes(max_bytes);
+    }
+
+    fn set_gdal_open_concurrency(&self, limit: usize) {
         self.io_budget.set_limit(limit);
     }
 
@@ -404,7 +509,7 @@ impl RasterResources for SessionRasterResources {
 
 /// The session's [`RasterIoBudget`], or `None` when the session carries no
 /// [`RasterLoaderConfig`] (a bare DataFusion context). Its limit is
-/// `sedona.raster.io_concurrency`, kept current by `SET` when the config was
+/// `sedona.raster.gdal_open_concurrency`, kept current by `SET` when the config was
 /// installed with [`RasterLoaderConfig::install`], so reading it here never
 /// resizes it.
 pub fn io_budget_from_config(config: &ConfigOptions) -> Option<RasterIoBudget> {
@@ -414,7 +519,7 @@ pub fn io_budget_from_config(config: &ConfigOptions) -> Option<RasterIoBudget> {
 /// `ConfigField`-shaped handle to the session's [`RasterIoBudget`], so it
 /// rides in the same `ConfigOptions` extension as the loader registry.
 /// Compares by identity; SQL cannot set it (the limit is
-/// `sedona.raster.io_concurrency`, applied by `SET`).
+/// `sedona.raster.gdal_open_concurrency`, applied by `SET`).
 #[derive(Debug, Clone, Default)]
 pub struct RasterIoBudgetOption(RasterIoBudget);
 
@@ -432,6 +537,39 @@ impl ConfigField for RasterIoBudgetOption {
                 "RasterIoBudget {{ limit: {}, in_use: {} }}",
                 self.0.limit(),
                 self.0.in_use()
+            ),
+            description,
+        )
+    }
+
+    fn set(&mut self, key: &str, _value: &str) -> DFResult<()> {
+        config_err!("Can't set {key} from SQL")
+    }
+}
+
+/// `ConfigField`-shaped handle to the session's [`FetchLimits`], so they
+/// ride in the same `ConfigOptions` extension as the loader registry.
+/// Compares by identity; SQL cannot set it (the limits are
+/// `sedona.raster.fetch_concurrency` and `sedona.raster.fetch_buffer_bytes`,
+/// applied by `SET`).
+#[derive(Debug, Clone, Default)]
+pub struct FetchLimitsOption(FetchLimits);
+
+impl PartialEq for FetchLimitsOption {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl ConfigField for FetchLimitsOption {
+    fn visit<V: Visit>(&self, v: &mut V, key: &str, description: &'static str) {
+        v.some(
+            key,
+            format!(
+                "FetchLimits {{ fetch_concurrency: {}, buffer_bytes: {}, reserved_bytes: {} }}",
+                self.0.fetch_concurrency(),
+                self.0.buffer_bytes(),
+                self.0.reserved_bytes()
             ),
             description,
         )
@@ -520,6 +658,26 @@ impl ConfigField for RasterLoaderConfig {
             v,
             &io_budget_key,
             "Session budget of blocking raster file operations in flight",
+        );
+        let object_stores_key = if key_prefix.is_empty() {
+            "object_stores".to_string()
+        } else {
+            format!("{key_prefix}.object_stores")
+        };
+        self.object_stores.visit(
+            v,
+            &object_stores_key,
+            "Session object stores that raster band chunks are read from",
+        );
+        let fetch_limits_key = if key_prefix.is_empty() {
+            "fetch_limits".to_string()
+        } else {
+            format!("{key_prefix}.fetch_limits")
+        };
+        self.fetch_limits.visit(
+            v,
+            &fetch_limits_key,
+            "Session limits on raster chunk reads in flight",
         );
     }
 
@@ -775,18 +933,53 @@ mod tests {
         // A query planned now keeps this snapshot of the options.
         let planned = config.clone();
 
-        config.set("sedona.raster.io_concurrency", "5").unwrap();
+        let limits = config
+            .extensions
+            .get::<RasterLoaderConfig>()
+            .unwrap()
+            .fetch_limits();
+        assert_eq!(
+            limits.fetch_concurrency(),
+            sedona_common::option::DEFAULT_RASTER_FETCH_CONCURRENCY
+        );
+
+        config
+            .set("sedona.raster.gdal_open_concurrency", "5")
+            .unwrap();
         config.set("sedona.raster.cache_max_bytes", "0").unwrap();
+        config.set("sedona.raster.fetch_concurrency", "7").unwrap();
+        config
+            .set("sedona.raster.fetch_buffer_bytes", "4096")
+            .unwrap();
         assert_eq!(budget.limit(), 5);
         assert_eq!(budget.available(), 5);
         assert_eq!(cache.max_bytes(), 0);
+        assert_eq!(limits.fetch_concurrency(), 7);
+        assert_eq!(limits.buffer_bytes(), 4096);
+        // Every snapshot reads through the same limits.
+        let planned_limits = planned
+            .extensions
+            .get::<RasterLoaderConfig>()
+            .unwrap()
+            .chunk_io();
+        assert!(planned_limits.is_none(), "no object stores attached");
+        assert!(
+            planned
+                .extensions
+                .get::<RasterLoaderConfig>()
+                .unwrap()
+                .fetch_limits()
+                .ptr_eq(&limits)
+        );
 
         // The older query sees the new limit and does not restore its own.
         assert_eq!(io_budget_from_config(&planned).unwrap().limit(), 5);
         assert_eq!(budget.limit(), 5);
         assert_eq!(cache.max_bytes(), 0);
 
-        config.set("sedona.raster.io_concurrency", "0").unwrap();
+        config
+            .set("sedona.raster.gdal_open_concurrency", "0")
+            .unwrap();
         assert_eq!(budget.limit(), 1);
 
         // The budget shows up among the extension's entries.
@@ -819,13 +1012,28 @@ mod tests {
 
         let mut config = ConfigOptions::new();
         config.extensions.insert(SedonaOptions::default());
-        config.set("sedona.raster.io_concurrency", "2").unwrap();
+        config
+            .set("sedona.raster.gdal_open_concurrency", "2")
+            .unwrap();
         config.set("sedona.raster.cache_max_bytes", "0").unwrap();
-        RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
-            .with_cache(Arc::clone(&cache))
-            .with_io_budget(budget.clone())
-            .install(&mut config.extensions);
+        config.set("sedona.raster.fetch_concurrency", "3").unwrap();
+        config
+            .set("sedona.raster.fetch_buffer_bytes", "100")
+            .unwrap();
+        config
+            .set("sedona.raster.decoder_fetch_buffer_bytes", "50")
+            .unwrap();
+        let loader_config =
+            RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
+                .with_cache(Arc::clone(&cache))
+                .with_io_budget(budget.clone());
+        let limits = loader_config.fetch_limits();
+        loader_config.install(&mut config.extensions);
 
+        assert_eq!(limits.fetch_concurrency(), 3);
+        assert_eq!(limits.buffer_bytes(), 100);
+        assert_eq!(limits.decoder_buffer_bytes(), 50);
+        assert_eq!(limits.for_decoders().buffer_bytes(), 50);
         assert_eq!(budget.limit(), 2);
         assert_eq!(cache.max_bytes(), 0);
         assert_eq!(cache.stats().entries, 0);
