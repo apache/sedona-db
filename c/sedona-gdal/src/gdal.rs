@@ -204,6 +204,23 @@ impl Gdal {
         vsi::create_mem_file(self.api, file_name, data)
     }
 
+    /// Expose `data` as a VSI in-memory file without copying it, unlinked
+    /// when the returned guard is dropped.
+    /// See also [`vsi::borrow_mem_file`].
+    ///
+    /// # Safety
+    ///
+    /// As [`vsi::borrow_mem_file`]: close everything opened on the file
+    /// before dropping the guard, and open nothing on it for writing.
+    pub unsafe fn borrow_mem_file<'a>(
+        &self,
+        file_name: &str,
+        data: &'a [u8],
+    ) -> Result<vsi::BorrowedMemFile<'a>> {
+        // SAFETY: the caller upholds this function's contract.
+        unsafe { vsi::borrow_mem_file(self.api, file_name, data) }
+    }
+
     /// Delete a VSI in-memory file.
     /// See also [`vsi::unlink_mem_file`].
     pub fn unlink_mem_file(&self, file_name: &str) -> Result<()> {

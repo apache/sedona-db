@@ -133,6 +133,8 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use arrow_buffer::{Buffer, MemoryPool, alloc::Allocation};
 use lru::LruCache;
 use sedona_schema::raster::BandDataType;
+
+use crate::chunk::BandChunk;
 use twox_hash::XxHash3_128;
 
 /// What `RS_EnsureLoaded` caches loaded OutDb bytes through; see the
@@ -226,6 +228,35 @@ impl ChunkKey {
         }
         put(&(data_type as u32).to_le_bytes());
         Self(XxHash3_128::oneshot(input))
+    }
+
+    /// The key for a band's `chunk` decoded by its `codecs` into
+    /// `data_type`. A whole object keys as [`Self::new`] does; a byte range
+    /// adds its offset and size to the decoding part, and a checksum itself,
+    /// so an object replaced at the same uri is not served from the entry of
+    /// the one before it. `None` for inline
+    /// bytes (already in the row, nothing to fetch) and for a chunk with no
+    /// uri or half a range, which the codec rejects.
+    pub fn for_chunk(chunk: &BandChunk<'_>, codecs: &str, data_type: BandDataType) -> Option<Self> {
+        if chunk.inline.is_some() {
+            return None;
+        }
+        let uri = chunk.uri?;
+        // A codecs list is JSON and starts with `[`, a range with a digit and
+        // a checksum with `#`, so no two kinds of decoding part are equal.
+        let range = match (chunk.offset, chunk.size) {
+            (None, None) => None,
+            (Some(offset), Some(size)) => Some(format!("{offset}+{size}\n")),
+            _ => return None,
+        };
+        let checksum = chunk
+            .checksum
+            .map(|checksum| format!("#{}:{checksum}", checksum.len()));
+        if range.is_none() && checksum.is_none() {
+            return Some(Self::new(uri, Some(codecs), data_type));
+        }
+        let decoding = [checksum.unwrap_or_default(), range.unwrap_or_default()].concat() + codecs;
+        Some(Self::new(uri, Some(&decoding), data_type))
     }
 
     /// The key's 16 bytes, for a cache tier that names entries by key
@@ -1614,6 +1645,68 @@ mod tests {
         assert_eq!(cache.stats().idle_bytes, 0);
         drop(clone);
         assert_eq!(cache.stats().idle_bytes, 100);
+    }
+
+    #[test]
+    fn chunk_keys_cover_byte_ranges_and_skip_inline_bytes() {
+        let codecs = r#"["zstd"]"#;
+        let dt = BandDataType::UInt8;
+        let whole = BandChunk::whole_object("s3://b/k");
+        let range = |offset, size| BandChunk {
+            offset: Some(offset),
+            size: Some(size),
+            ..whole
+        };
+        assert_eq!(
+            ChunkKey::for_chunk(&whole, codecs, dt),
+            Some(ChunkKey::new("s3://b/k", Some(codecs), dt))
+        );
+        let keys = [
+            ChunkKey::for_chunk(&whole, codecs, dt),
+            ChunkKey::for_chunk(&range(0, 10), codecs, dt),
+            ChunkKey::for_chunk(&range(10, 10), codecs, dt),
+            ChunkKey::for_chunk(&range(0, 11), codecs, dt),
+            ChunkKey::for_chunk(
+                &BandChunk {
+                    checksum: Some("ETAG:a"),
+                    ..whole
+                },
+                codecs,
+                dt,
+            ),
+            ChunkKey::for_chunk(
+                &BandChunk {
+                    checksum: Some("ETAG:b"),
+                    ..whole
+                },
+                codecs,
+                dt,
+            ),
+            ChunkKey::for_chunk(
+                &BandChunk {
+                    checksum: Some("ETAG:a"),
+                    ..range(0, 10)
+                },
+                codecs,
+                dt,
+            ),
+        ];
+        for (i, a) in keys.iter().enumerate() {
+            assert!(a.is_some());
+            for b in &keys[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        let inline = BandChunk {
+            inline: Some(b"x"),
+            ..whole
+        };
+        assert_eq!(ChunkKey::for_chunk(&inline, codecs, dt), None);
+        let half = BandChunk {
+            offset: Some(0),
+            ..whole
+        };
+        assert_eq!(ChunkKey::for_chunk(&half, codecs, dt), None);
     }
 
     #[test]

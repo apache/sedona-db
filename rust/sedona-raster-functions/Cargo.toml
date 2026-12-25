@@ -48,11 +48,15 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 wkb = { workspace = true }
 
 [dev-dependencies]
+datafusion-execution = { workspace = true }
 criterion = { workspace = true }
+futures = { workspace = true }
+object_store = { workspace = true }
 sedona-testing = { workspace = true, features = ["criterion"] }
 sedona-proj = { workspace = true, features = ["proj-sys"] }
 rstest = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+url = { workspace = true }
 
 [[bench]]
 harness = false
