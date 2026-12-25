@@ -515,9 +515,20 @@ impl IterGeo for ArrayRef {
             SedonaType::Arrow(DataType::Struct(fields)) if sedona_type.is_item_crs() => {
                 let struct_array = as_struct_array(self)?;
                 let item_type = SedonaType::from_storage_field(&fields[0])?;
-                struct_array
-                    .column(0)
-                    .iter_as_wkb_bytes(&item_type, num_iterations, func)
+                let items = struct_array.column(0);
+                let Some(nulls) = struct_array.nulls() else {
+                    return items.iter_as_wkb_bytes(&item_type, num_iterations, func);
+                };
+
+                // A null row can still have an item
+                let mut validity = nulls.iter();
+                let mut func_if_valid = |item: Option<&'a [u8]>| {
+                    let is_valid = validity.next().unwrap_or(false);
+                    func(item.filter(|_| is_valid))
+                };
+                let func_if_valid: &mut dyn FnMut(Option<&'a [u8]>) -> Result<()> =
+                    &mut func_if_valid;
+                items.iter_as_wkb_bytes(&item_type, num_iterations, func_if_valid)
             }
             _ => {
                 // We could cast here as a fallback, iterate and cast per-element, or
@@ -541,6 +552,10 @@ impl ScalarGeo for ScalarValue {
                     && s.fields()[0].name() == "item"
                     && s.fields()[1].name() == "crs" =>
             {
+                if s.is_null(0) {
+                    return Ok(None);
+                }
+
                 let item_type = SedonaType::from_storage_field(&s.fields()[0])?;
                 let mut out = None;
                 s.column(0).iter_as_wkb_bytes(&item_type, 1, |v| {

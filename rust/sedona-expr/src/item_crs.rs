@@ -264,7 +264,9 @@ impl Accumulator for ItemCrsAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         // The input is an item_crs struct array; extract the item and crs columns
         let struct_array = as_struct_array(&values[0])?;
-        let item_array = struct_array.column(0).clone();
+        // A null row can still have an item, so propagate the nulls to the items
+        let (_, columns) = struct_array.flatten();
+        let item_array = columns[0].clone();
         let crs_array = as_string_view_array(struct_array.column(1))?;
 
         // Check and track CRS values

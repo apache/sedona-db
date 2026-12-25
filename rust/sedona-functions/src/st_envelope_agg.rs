@@ -457,7 +457,7 @@ mod test {
     };
     use sedona_testing::{
         compare::{assert_array_equal, assert_scalar_equal, assert_scalar_equal_wkb_geometry},
-        create::{create_array, create_scalar},
+        create::{create_array, create_scalar, with_null_rows},
         testers::AggregateUdfTester,
     };
 
@@ -547,6 +547,34 @@ mod test {
             &tester.aggregate_wkt(batches).unwrap(),
             &expected,
             &tester.return_type().unwrap(),
+        );
+    }
+
+    #[test]
+    fn udf_ignores_item_crs_null_rows() {
+        let tester = AggregateUdfTester::new(
+            st_envelope_agg_udf().into(),
+            vec![WKB_GEOMETRY_ITEM_CRS.clone()],
+        );
+        let batch = with_null_rows(
+            &create_array(
+                &[
+                    Some("POINT (0 1)"),
+                    Some("POINT (100 100)"),
+                    Some("POINT (2 3)"),
+                ],
+                &WKB_GEOMETRY_ITEM_CRS,
+            ),
+            vec![true, false, true],
+        );
+
+        assert_scalar_equal(
+            &tester.aggregate(&vec![batch]).unwrap(),
+            &create_scalar(
+                Some("POLYGON((0 1, 0 3, 2 3, 2 1, 0 1))"),
+                &WKB_GEOMETRY_ITEM_CRS,
+            ),
+            &WKB_GEOMETRY_ITEM_CRS,
         );
     }
 
