@@ -15,10 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! GDAL backend implementing [`sedona_raster::raster_loader::AsyncRasterLoader`].
+//! GDAL reads behind the `sedona.gdal` codec ([`crate::chunk_codec::GdalCodec`]).
 //!
-//! Reads OutDb raster bands identified by a `#band=N` URI fragment via
-//! GDAL's blocking API. The blocking work runs on the runtime's blocking
+//! Reads OutDb raster bands whose codec is `sedona.gdal` — `chunk.uri` is
+//! the file and the codec's `band` selects the band — via GDAL's blocking
+//! API. The blocking work runs on the runtime's blocking
 //! pool, as `SpawnedTask`s, so the caller's async runtime is not stalled. Each read opens its file, reads the requested bands, and closes
 //! it again; the loader keeps no datasets open between calls. Repeat loads
 //! are served before they reach the loader, by `RS_EnsureLoaded`'s session
@@ -39,7 +40,7 @@
 //! partition at once, and the budget is what the storage sees in total, not
 //! per partition. A session gives its loader the session's budget, which
 //! `RS_FromPath`'s file opens draw on as well, so the cap is on pixel reads
-//! and header opens together (`sedona.raster.io_concurrency`).
+//! and header opens together (`sedona.raster.gdal_open_concurrency`).
 //!
 //! Each blocking task waits for its permit on its own thread; the call never
 //! waits for the budget as a future (the budget has no async acquire; see
@@ -83,11 +84,9 @@
 //! (corrupt metadata, accidentally-huge bands) at the boundary so they
 //! can't tie up a blocking-pool thread.
 //!
-//! Registered against the per-session
-//! [`RasterLoaderRegistry`](sedona_raster::raster_loader::RasterLoaderRegistry)
-//! under the format key `"gdal"`. The `sedona` crate constructs a
-//! [`GdalLoader`] during `SedonaContext` construction and registers
-//! it during session bootstrap.
+//! `RS_EnsureLoaded` does not call [`GdalLoader`]: `sedona.gdal` bands are
+//! read by [`GdalCodec`](crate::chunk_codec::GdalCodec), which opens fetched
+//! bytes with this module's validation and strip reads, and takes no permit.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -95,26 +94,21 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use arrow_buffer::Buffer;
 use arrow_schema::ArrowError;
-use async_trait::async_trait;
 use datafusion_common::{DataFusionError, Result as DFResult};
 use datafusion_common_runtime::SpawnedTask;
 use futures::StreamExt;
 use futures::stream::FuturesOrdered;
 use sedona_gdal::raster::rasterband::RasterBand;
 use sedona_raster::io_budget::RasterIoBudget;
-use sedona_raster::raster_loader::{AsyncRasterLoader, RasterLoadRequest, RasterLoadResult};
-use sedona_raster::traits::{is_spatial_dim_pair, split_outdb_band_fragment};
+use sedona_raster::raster_loader::{RasterLoadRequest, RasterLoadResult};
+use sedona_raster::traits::is_spatial_dim_pair;
 use sedona_raster::view_entries::ViewEntries;
 use sedona_schema::raster::BandDataType;
 use tokio::sync::oneshot;
 
-use crate::gdal_common::{convert_gdal_err, gdal_to_band_data_type, open_gdal_dataset, with_gdal};
-
-/// Diagnostic name for the GDAL raster loader (reported via
-/// [`AsyncRasterLoader::name`]). GDAL is a catch-all loader — it doesn't key
-/// off a specific `outdb_format` — so this is an identity label, not a
-/// dispatch key.
-pub const GDAL_FORMAT: &str = "gdal";
+use crate::gdal_common::{
+    convert_gdal_err, gdal_codec_band, gdal_to_band_data_type, open_gdal_dataset, with_gdal,
+};
 
 /// Maximum bytes a single OutDb load request will produce.
 ///
@@ -128,7 +122,7 @@ pub const GDAL_FORMAT: &str = "gdal";
 /// the override.
 pub const MAX_OUTDB_LOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// GDAL-backed `AsyncRasterLoader`.
+/// Reads bands of files GDAL opens.
 ///
 /// The only state is the I/O budget, which clones share. Datasets are opened
 /// per read and closed when the read returns (see the module docs).
@@ -174,7 +168,7 @@ impl Default for GdalLoader {
 
 impl GdalLoader {
     /// A loader with a budget of its own, of
-    /// [`DEFAULT_RASTER_IO_CONCURRENCY`](sedona_raster::io_budget::DEFAULT_RASTER_IO_CONCURRENCY).
+    /// [`DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY`](sedona_raster::io_budget::DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY).
     /// A session uses [`Self::with_budget`] instead.
     pub fn new() -> Self {
         Self {
@@ -227,22 +221,13 @@ impl Drop for CancelOnDrop {
     }
 }
 
-#[async_trait]
-impl AsyncRasterLoader for GdalLoader {
-    fn name(&self) -> &str {
-        GDAL_FORMAT
-    }
-
-    /// GDAL is the catch-all byte loader: it attempts any band format,
-    /// including the `None` that `RS_FromPath` emits — it opens the file
-    /// with GDAL regardless of the declared format. Registered first so
-    /// format-specific loaders (e.g. Zarr) registered later win for the
-    /// formats they claim.
-    fn supports_format(&self, _format: Option<&str>) -> bool {
-        true
-    }
-
-    async fn load(&self, reqs: &[&RasterLoadRequest]) -> Result<Vec<RasterLoadResult>, ArrowError> {
+impl GdalLoader {
+    /// Read each request's band, GDAL opening `uri` itself: the band of
+    /// the file the request's `sedona.gdal` codec names.
+    pub async fn load(
+        &self,
+        reqs: &[&RasterLoadRequest<'_>],
+    ) -> Result<Vec<RasterLoadResult>, ArrowError> {
         let load_requests = reqs
             .iter()
             .map(|req| self.validate_one(req))
@@ -263,11 +248,11 @@ struct GdalWindow {
     height: usize,
 }
 
-struct OwnedGdalLoadRequest {
+pub(crate) struct OwnedGdalLoadRequest {
     uri: String,
-    /// `uri` without its `#band=N` fragment: the file to open.
+    /// The file to open: the band's `chunk.uri`.
     path: String,
-    /// The fragment's band, 1 if it has none.
+    /// The `sedona.gdal` codec's band, 1 if it names none.
     band: usize,
     window: GdalWindow,
     expected_bytes: usize,
@@ -277,9 +262,46 @@ struct OwnedGdalLoadRequest {
     result_view: ViewEntries,
 }
 
+/// The layout half of a read: the band's dims, shape, view and pixel type.
+pub(crate) struct ReadShape<'a> {
+    pub(crate) dim_names: &'a [&'a str],
+    pub(crate) source_shape: &'a [i64],
+    pub(crate) view: &'a ViewEntries,
+    pub(crate) data_type: BandDataType,
+}
+
+impl<'a> ReadShape<'a> {
+    fn of(req: &'a RasterLoadRequest<'a>) -> Self {
+        Self {
+            dim_names: req.dim_names,
+            source_shape: req.source_shape,
+            view: req.view,
+            data_type: req.data_type,
+        }
+    }
+}
+
 impl GdalLoader {
     /// Validate one request and return the information we'll queue onto the worker
     fn validate_one(&self, req: &RasterLoadRequest) -> Result<OwnedGdalLoadRequest, ArrowError> {
+        let band =
+            gdal_codec_band(req.codec).map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
+        Self::validate_read(
+            req.uri,
+            req.uri.to_string(),
+            band as usize,
+            &ReadShape::of(req),
+        )
+    }
+
+    /// Check one read of `band` (1-based) of the file GDAL opens at `path`
+    /// and work out the window to read. `uri` names the band in errors.
+    pub(crate) fn validate_read(
+        uri: &str,
+        path: String,
+        band: usize,
+        req: &ReadShape<'_>,
+    ) -> Result<OwnedGdalLoadRequest, ArrowError> {
         // Validate request shape synchronously, before spawning a blocking
         // task — these are programming errors, no point queueing them
         // onto a worker.
@@ -365,13 +387,10 @@ impl GdalLoader {
             )));
         }
 
-        let (path, band) = split_outdb_band_fragment(req.uri)
-            .map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
-
         Ok(OwnedGdalLoadRequest {
-            uri: req.uri.to_string(),
+            uri: uri.to_string(),
             path,
-            band: band as usize,
+            band,
             window,
             expected_bytes: expected_bytes_u64 as usize,
             byte_size,
@@ -533,7 +552,7 @@ fn native_window(view: &ViewEntries) -> Option<GdalWindow> {
 /// Read every requested band of one file, in request order, on the calling
 /// (blocking) thread. Returns each band's bytes tagged with its request
 /// index.
-fn read_file(
+pub(crate) fn read_file(
     reqs: Vec<(usize, OwnedGdalLoadRequest)>,
     cancel: &AtomicBool,
 ) -> DFResult<Vec<(usize, RasterLoadResult)>> {
@@ -654,10 +673,19 @@ mod tests {
     use super::*;
     use crate::gdal_common::with_gdal;
     use sedona_gdal::raster::types::Buffer as GdalBuffer;
-    use sedona_raster::io_budget::DEFAULT_RASTER_IO_CONCURRENCY;
+    use sedona_raster::chunk::{Codec, parse_container_codec};
+    use sedona_raster::io_budget::DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY;
     use sedona_raster::view_entries::{ViewEntries, ViewEntry};
     use sedona_schema::raster::BandDataType;
+    use std::sync::LazyLock;
     use tempfile::TempDir;
+
+    /// The `sedona.gdal` codec selecting band `band`.
+    fn band_codec(band: i64) -> Codec {
+        parse_container_codec(&sedona_raster::chunk::gdal_codecs(band)).unwrap()
+    }
+
+    static BAND_1: LazyLock<Codec> = LazyLock::new(|| band_codec(1));
 
     /// Write a 2-row × 3-col UInt8 GeoTIFF and return its path. Pixels
     /// `0..6` in row-major C-order.
@@ -709,11 +737,12 @@ mod tests {
     async fn gdal_loader_reads_2d_uint8_geotiff() {
         let tmp = TempDir::new().unwrap();
         let path = write_uint8_geotiff(&tmp, "fixture.tif");
-        let uri = format!("{path}#band=1");
+        let uri = path.to_string();
 
         let loader = GdalLoader::new();
         let req = RasterLoadRequest {
             uri: &uri,
+            codec: &BAND_1,
             dim_names: &["y", "x"],
             source_shape: &[2, 3],
             view: &ViewEntries::identity_for_shape(&[2, 3]),
@@ -729,7 +758,7 @@ mod tests {
     async fn gdal_loader_reads_only_a_native_tile_window() {
         let tmp = TempDir::new().unwrap();
         let path = write_pattern_geotiff(&tmp, "tile-window.tif", 8, 8);
-        let uri = format!("{path}#band=1");
+        let uri = path.to_string();
         let view = ViewEntries::new(vec![
             ViewEntry {
                 source_axis: 0,
@@ -746,6 +775,7 @@ mod tests {
         ]);
         let req = RasterLoadRequest {
             uri: &uri,
+            codec: &BAND_1,
             dim_names: &["y", "x"],
             source_shape: &[8, 8],
             view: &view,
@@ -784,6 +814,7 @@ mod tests {
         ]);
         let req = RasterLoadRequest {
             uri: "ignored",
+            codec: &BAND_1,
             dim_names: &["y", "x"],
             source_shape: &[1 << 16, 1 << 16],
             view: &view,
@@ -804,6 +835,7 @@ mod tests {
         let loader = GdalLoader::new();
         let req = RasterLoadRequest {
             uri: &uri,
+            codec: &BAND_1,
             dim_names: &["y", "x"],
             source_shape: &[2, 3],
             view: &ViewEntries::identity_for_shape(&[2, 3]),
@@ -818,6 +850,7 @@ mod tests {
         let loader = GdalLoader::new();
         let req = RasterLoadRequest {
             uri: "ignored",
+            codec: &BAND_1,
             dim_names: &["t", "y", "x"],
             source_shape: &[2, 3, 4],
             view: &ViewEntries::identity_for_shape(&[2, 3, 4]),
@@ -835,6 +868,7 @@ mod tests {
         let loader = GdalLoader::new();
         let req = RasterLoadRequest {
             uri: "ignored",
+            codec: &BAND_1,
             dim_names: &["x", "y"], // transposed — not a recognized (y, x) pair
             source_shape: &[2, 3],
             view: &ViewEntries::identity_for_shape(&[2, 3]),
@@ -851,11 +885,12 @@ mod tests {
     async fn gdal_loader_accepts_latlon_dim_names() {
         let tmp = TempDir::new().unwrap();
         let path = write_uint8_geotiff(&tmp, "latlon.tif");
-        let uri = format!("{path}#band=1");
+        let uri = path.to_string();
 
         let loader = GdalLoader::new();
         let req = RasterLoadRequest {
             uri: &uri,
+            codec: &BAND_1,
             dim_names: &["lat", "lon"],
             source_shape: &[2, 3],
             view: &ViewEntries::identity_for_shape(&[2, 3]),
@@ -871,11 +906,12 @@ mod tests {
     async fn gdal_loader_errors_when_dtype_disagrees_with_file() {
         let tmp = TempDir::new().unwrap();
         let path = write_uint8_geotiff(&tmp, "dtype_mismatch.tif");
-        let uri = format!("{path}#band=1");
+        let uri = path.to_string();
 
         let loader = GdalLoader::new();
         let req = RasterLoadRequest {
             uri: &uri,
+            codec: &BAND_1,
             dim_names: &["y", "x"],
             source_shape: &[2, 3],
             view: &ViewEntries::identity_for_shape(&[2, 3]), // File is UInt8 but we claim Int16 — should fail with a
@@ -894,7 +930,8 @@ mod tests {
     async fn gdal_loader_errors_on_missing_file() {
         let loader = GdalLoader::new();
         let req = RasterLoadRequest {
-            uri: "/nonexistent/path/to/file.tif#band=1",
+            uri: "/nonexistent/path/to/file.tif",
+            codec: &BAND_1,
             dim_names: &["y", "x"],
             source_shape: &[2, 3],
             view: &ViewEntries::identity_for_shape(&[2, 3]),
@@ -910,11 +947,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = write_uint8_geotiff(&tmp, "oob_band.tif");
         // File has 1 band; ask for band 5.
-        let uri = format!("{path}#band=5");
+        let codec = band_codec(5);
 
         let loader = GdalLoader::new();
         let req = RasterLoadRequest {
-            uri: &uri,
+            uri: &path,
+            codec: &codec,
             dim_names: &["y", "x"],
             source_shape: &[2, 3],
             view: &ViewEntries::identity_for_shape(&[2, 3]),
@@ -939,6 +977,7 @@ mod tests {
         // struct; only the cap should reject it.)
         let req = RasterLoadRequest {
             uri: "ignored",
+            codec: &BAND_1,
             dim_names: &["y", "x"],
             source_shape: &[1 << 16, 1 << 16],
             view: &ViewEntries::identity_for_shape(&[1 << 16, 1 << 16]),
@@ -958,11 +997,12 @@ mod tests {
         // multiple strips, exercising the block-iter loop.
         let tmp = TempDir::new().unwrap();
         let path = write_pattern_geotiff(&tmp, "multistrip.tif", 16, 64);
-        let uri = format!("{path}#band=1");
+        let uri = path.to_string();
 
         let loader = GdalLoader::new();
         let req = RasterLoadRequest {
             uri: &uri,
+            codec: &BAND_1,
             dim_names: &["y", "x"],
             source_shape: &[64, 16],
             view: &ViewEntries::identity_for_shape(&[64, 16]),
@@ -1035,10 +1075,10 @@ mod tests {
         path_str
     }
 
-    /// `n` distinct 2 × 3 UInt8 GeoTIFFs, returned as `#band=1` URIs.
+    /// `n` distinct 2 × 3 UInt8 GeoTIFFs, returned as paths.
     fn write_many_geotiffs(dir: &TempDir, n: usize) -> Vec<String> {
         (0..n)
-            .map(|i| format!("{}#band=1", write_uint8_geotiff(dir, &format!("f{i}.tif"))))
+            .map(|i| write_uint8_geotiff(dir, &format!("f{i}.tif")))
             .collect()
     }
 
@@ -1052,6 +1092,7 @@ mod tests {
             .iter()
             .map(|uri| RasterLoadRequest {
                 uri,
+                codec: &BAND_1,
                 dim_names: &["y", "x"],
                 source_shape: &[2, 3],
                 view: &view,
@@ -1066,7 +1107,7 @@ mod tests {
     fn with_concurrency_clamps_to_at_least_one() {
         assert_eq!(
             GdalLoader::new().concurrency(),
-            DEFAULT_RASTER_IO_CONCURRENCY
+            DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY
         );
         assert_eq!(GdalLoader::new().with_concurrency(0).concurrency(), 1);
         assert_eq!(GdalLoader::new().with_concurrency(3).concurrency(), 3);
@@ -1086,27 +1127,28 @@ mod tests {
         let a = write_uint8_geotiff(&tmp, "a.tif"); // 2 × 3, pixels 0..6
         let b = write_pattern_geotiff(&tmp, "b.tif", 4, 2); // 2 × 4, pixels 0..8
         let c = write_two_band_geotiff(&tmp, "c.tif"); // 2 × 3, bands 10.. and 20..
-        let a_uri = format!("{a}#band=1");
-        let b_uri = format!("{b}#band=1");
-        let c1_uri = format!("{c}#band=1");
-        let c2_uri = format!("{c}#band=2");
+        let a_uri = a.to_string();
+        let b_uri = b.to_string();
+        let c1_uri = c.to_string();
+        let band_2 = band_codec(2);
         let view_a = ViewEntries::identity_for_shape(&[2, 3]);
         let view_b = ViewEntries::identity_for_shape(&[2, 4]);
-        let req = |uri, shape, view| RasterLoadRequest {
+        let req = |uri, codec, shape, view| RasterLoadRequest {
             uri,
+            codec,
             dim_names: &["y", "x"],
             source_shape: shape,
             view,
             data_type: BandDataType::UInt8,
         };
-        let req_a = req(&a_uri, &[2, 3], &view_a);
-        let req_b = req(&b_uri, &[2, 4], &view_b);
-        let req_c1 = req(&c1_uri, &[2, 3], &view_a);
-        let req_c2 = req(&c2_uri, &[2, 3], &view_a);
+        let req_a = req(&a_uri, &*BAND_1, &[2, 3], &view_a);
+        let req_b = req(&b_uri, &*BAND_1, &[2, 4], &view_b);
+        let req_c1 = req(&c1_uri, &*BAND_1, &[2, 3], &view_a);
+        let req_c2 = req(&c, &band_2, &[2, 3], &view_a);
 
         // Serial and fanned-out must agree, and both must preserve request
         // order, including two bands of one file split around other files.
-        for concurrency in [1, DEFAULT_RASTER_IO_CONCURRENCY] {
+        for concurrency in [1, DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY] {
             let loader = GdalLoader::new().with_concurrency(concurrency);
             let results = loader
                 .load(&[&req_c2, &req_a, &req_b, &req_c1, &req_a])
@@ -1129,7 +1171,7 @@ mod tests {
         let uris: Vec<String> = (0..48)
             .map(|i| {
                 let path = write_pattern_geotiff(&tmp, &format!("p{i}.tif"), 3, 2 + i);
-                format!("{path}#band=1")
+                path.to_string()
             })
             .collect();
         let views: Vec<ViewEntries> = (0..48)
@@ -1139,6 +1181,7 @@ mod tests {
         let reqs: Vec<RasterLoadRequest> = (0..48)
             .map(|i| RasterLoadRequest {
                 uri: &uris[i],
+                codec: &BAND_1,
                 dim_names: &["y", "x"],
                 source_shape: &shapes[i],
                 view: &views[i],
@@ -1186,8 +1229,8 @@ mod tests {
         // file's error, at any budget, and leaves the budget intact.
         let tmp = TempDir::new().unwrap();
         let mut uris = write_many_geotiffs(&tmp, 12);
-        uris.insert(5, "/nonexistent/path/to/file.tif#band=1".to_string());
-        for concurrency in [1, 4, DEFAULT_RASTER_IO_CONCURRENCY] {
+        uris.insert(5, "/nonexistent/path/to/file.tif".to_string());
+        for concurrency in [1, 4, DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY] {
             let loader = GdalLoader::new().with_concurrency(concurrency);
             let err = load_uris(&loader, &uris).await.unwrap_err();
             assert!(
@@ -1259,10 +1302,7 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let uris = Arc::new(write_many_geotiffs(&tmp, 24));
-        let paths: Vec<String> = uris
-            .iter()
-            .map(|uri| uri.trim_end_matches("#band=1").to_string())
-            .collect();
+        let paths: Vec<String> = uris.to_vec();
 
         for limit in [1, 3] {
             // A session's wiring: one budget, handed to the loader and to
@@ -1275,7 +1315,7 @@ mod tests {
                 .with_io_budget(budget.clone())
                 .install(&mut config.extensions);
             config
-                .set("sedona.raster.io_concurrency", &limit.to_string())
+                .set("sedona.raster.gdal_open_concurrency", &limit.to_string())
                 .unwrap();
             let config = Arc::new(config);
             let kernel = Arc::new(RsFromPath::default());
@@ -1349,10 +1389,7 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let uris = write_many_geotiffs(&tmp, 4);
-        let paths: Vec<String> = uris
-            .iter()
-            .map(|uri| uri.trim_end_matches("#band=1").to_string())
-            .collect();
+        let paths: Vec<String> = uris.to_vec();
         let budget = RasterIoBudget::default();
         let loader = GdalLoader::new().with_budget(budget.clone());
         let mut config = ConfigOptions::new();
@@ -1360,7 +1397,9 @@ mod tests {
         RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
             .with_io_budget(budget.clone())
             .install(&mut config.extensions);
-        config.set("sedona.raster.io_concurrency", "1").unwrap();
+        config
+            .set("sedona.raster.gdal_open_concurrency", "1")
+            .unwrap();
         assert_eq!(budget.limit(), 1);
         // Held elsewhere, so both the load and `RS_FromPath` have to wait.
         let held = budget.try_acquire().unwrap();

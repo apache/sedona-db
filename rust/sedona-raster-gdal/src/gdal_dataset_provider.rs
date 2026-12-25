@@ -28,13 +28,13 @@ use sedona_raster::error::RasterResultExt;
 use sedona_raster::geo_transform::{GeoTransform, GeoTransformEx};
 
 use sedona_common::SedonaOptions;
-use sedona_raster::traits::{RasterRef, split_outdb_band_fragment};
+use sedona_raster::traits::RasterRef;
 use sedona_schema::raster::BandDataType;
 
 use crate::gdal_common::{
-    band_data_type_to_gdal, bytes_to_f64, convert_gdal_err, normalize_outdb_source_path,
-    open_gdal_dataset, raster_geo_transform, raster_ref_to_gdal_empty, raster_ref_to_gdal_mem,
-    set_band_nodata_from_bytes,
+    band_data_type_to_gdal, bytes_to_f64, convert_gdal_err, gdal_band_source,
+    normalize_outdb_source_path, open_gdal_dataset, raster_geo_transform, raster_ref_to_gdal_empty,
+    raster_ref_to_gdal_mem, set_band_nodata_from_bytes,
 };
 
 /// A GDAL dataset constructed from a `RasterRef`.
@@ -302,15 +302,13 @@ impl GDALDatasetCache {
                     )
                     .map_err(convert_gdal_err)?;
             } else {
-                let uri = band.outdb_uri().ok_or_else(|| {
-                    exec_datafusion_err!("Band {} is out-db but missing outdb_uri", i)
-                })?;
-                let (url, source_band_num_u32) = split_outdb_band_fragment(uri)?;
+                let (url, source_band_num_u32) = gdal_band_source(band.as_ref())
+                    .map_err(|e| exec_datafusion_err!("Band {i}: {e}"))?;
                 let source_band_num: usize = source_band_num_u32
                     .try_into()
                     .map_err(|_| exec_datafusion_err!("Band {} out-db band_id is too large", i))?;
 
-                let source_dataset = self.get_or_create_outdb_source(gdal, &url, None)?;
+                let source_dataset = self.get_or_create_outdb_source(gdal, url, None)?;
 
                 // If GDALGetGeoTransform(hdsSrc, ogt) fails, we fall back to (0, 1, 0, 0, 0, -1),
                 // which is the identity transform.
@@ -498,14 +496,14 @@ impl VrtKey {
                 (Some(bytes), _) => Some(bytes_to_f64(bytes, &band_type)?.to_bits()),
                 (None, _) => None,
             };
-            // Out-db bands recover their source path + band from the `#band=N`
-            // URI; in-db bands have no URI hint here.
-            let (outdb_url, outdb_band_id) = match band.outdb_uri() {
-                Some(uri) => {
-                    let (url, band_num) = split_outdb_band_fragment(uri)?;
-                    (Some(normalize_outdb_source_path(&url)), Some(band_num))
-                }
-                None => (None, None),
+            // Out-db bands recover their source path + band from the chunk
+            // URI and the `sedona.gdal` codec; in-db bands are keyed by their
+            // bytes, so their chunk (provenance) is not part of the key.
+            let (outdb_url, outdb_band_id) = if band.is_indb() {
+                (None, None)
+            } else {
+                let (url, band_num) = gdal_band_source(band.as_ref())?;
+                (Some(normalize_outdb_source_path(url)), Some(band_num))
             };
             band_keys.push(VrtBandKey {
                 is_indb: band.is_indb(),
@@ -607,6 +605,7 @@ fn compute_vrt_simple_source_windows(
 #[cfg(test)]
 mod tests {
     use super::{GDALDatasetCache, GDALDatasetProvider};
+    use sedona_raster::chunk::{BandChunk, gdal_codecs};
     use std::rc::Rc;
 
     use arrow_array::StructArray;
@@ -643,7 +642,7 @@ mod tests {
     }
 
     /// Two-band GeoTIFF on disk: band 1 is filled with `band1_fill`, band 2
-    /// with `band2_fill`. Used to exercise `#band=2` selection end-to-end.
+    /// with `band2_fill`. Used to exercise GDAL codec band 2 selection end-to-end.
     fn create_two_band_source_tiff(temp_dir: &TempDir, band1_fill: u8, band2_fill: u8) -> String {
         let path = temp_dir.path().join("two_band.tif");
         let path_str = path.to_string_lossy().to_string();
@@ -677,7 +676,8 @@ mod tests {
         builder
             .start_band(StartBandArgs {
                 nodata: Some(&[0u8]),
-                outdb_uri: Some(&format!("{path}#band=1")),
+                chunk: Some(BandChunk::whole_object(path)),
+                codecs: Some(&gdal_codecs(1)),
                 ..StartBandArgs::new(&["y", "x"], &[8, 8], BandDataType::UInt8)
             })
             .unwrap();
@@ -703,7 +703,8 @@ mod tests {
         builder
             .start_band(StartBandArgs {
                 nodata: Some(&[0u8]),
-                outdb_uri: Some(&format!("{path}#band=1")),
+                chunk: Some(BandChunk::whole_object(path)),
+                codecs: Some(&gdal_codecs(1)),
                 ..StartBandArgs::new(&["y", "x"], &[8, 8], BandDataType::UInt8)
             })
             .unwrap();
@@ -978,8 +979,8 @@ mod tests {
         builder
             .start_band(StartBandArgs {
                 nodata: Some(&[0u8]),
-                outdb_uri: Some(&path),
-                outdb_format: Some("geotiff"),
+                chunk: Some(BandChunk::whole_object(&path)),
+                codecs: Some(&gdal_codecs(1)),
                 ..StartBandArgs::new(&["y", "x"], &[8, 8], BandDataType::UInt8)
             })
             .unwrap();
@@ -1001,7 +1002,7 @@ mod tests {
     }
 
     #[test]
-    fn test_provider_selects_outdb_band_via_band_fragment() {
+    fn test_provider_selects_outdb_band_via_gdal_codec() {
         let temp_dir = TempDir::new().unwrap();
         // Source TIFF: band 1 filled with 7s, band 2 filled with 99s.
         let path = create_two_band_source_tiff(&temp_dir, 7u8, 99u8);
@@ -1014,7 +1015,8 @@ mod tests {
         builder
             .start_band(StartBandArgs {
                 nodata: Some(&[0u8]),
-                outdb_uri: Some(&format!("{path}#band=2")),
+                chunk: Some(BandChunk::whole_object(&path)),
+                codecs: Some(&gdal_codecs(2)),
                 ..StartBandArgs::new(&["y", "x"], &[8, 8], BandDataType::UInt8)
             })
             .unwrap();

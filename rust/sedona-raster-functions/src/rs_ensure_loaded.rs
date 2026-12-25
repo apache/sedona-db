@@ -19,13 +19,14 @@
 //! the pixel bytes of any OutDb bands in the input raster column.
 //!
 //! Walks every input row, identifies bands whose `data` column is empty
-//! (the schema-OutDb discriminator), groups them by `outdb_format`,
-//! dispatches each via the [`RasterLoaderRegistry`] held on `SedonaContext`,
+//! (the schema-OutDb discriminator), resolves each band's `codecs` to a
+//! [`ChunkCodec`] through the [`RasterLoaderRegistry`] held on `SedonaContext`,
+//! groups the bands by codec,
 //! and assembles an output `RecordBatch` of the same row count whose
 //! `data` columns are populated with the loaded bytes. InDb bands pass
 //! through unchanged. Other band/raster metadata is preserved verbatim.
 //!
-//! The loaders are async ([`AsyncRasterLoader`]), but the UDF is an
+//! The codecs are async ([`ChunkCodec`]), but the UDF is an
 //! ordinary synchronous `ScalarUDFImpl`: it runs the load on a dedicated
 //! tokio runtime (see [`loader_runtime`]) and blocks the calling thread
 //! until the batch is loaded. A sync UDF is planned and evaluated like any
@@ -44,19 +45,18 @@ use arrow_array::{Array, ArrayRef, StructArray};
 use arrow_buffer::Buffer;
 use arrow_schema::{DataType, FieldRef};
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::{Result, plan_err};
+use datafusion_common::{Result, exec_datafusion_err, plan_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use sedona_common::{sedona_internal_datafusion_err, sedona_internal_err};
 use sedona_raster::array::RasterStructArray;
 use sedona_raster::builder::{RasterBuilder, RasterOverrides};
+use sedona_raster::chunk::{BandChunk, fill_buffer};
 use sedona_raster::chunk_cache::{CachedChunk, ChunkKey, NoChunkCache, RasterChunkCache};
-use sedona_raster::raster_loader::{
-    AsyncRasterLoader, RasterLoadRequest, RasterLoadResult, RasterLoaderConfig,
-    RasterLoaderRegistry,
-};
-use sedona_raster::traits::{BandOverrides, Override, RasterRef};
+use sedona_raster::chunk_codec::{ChunkCodec, ChunkIo, ChunkLoadRequest, StandardCodecs, load};
+use sedona_raster::raster_loader::{RasterLoadResult, RasterLoaderConfig, RasterLoaderRegistry};
+use sedona_raster::traits::{BandOverrides, BandRef, Override, RasterRef};
 use sedona_raster::view_entries::ViewEntries;
 use sedona_schema::raster::BandDataType;
 use tokio::runtime::{Builder, Handle, Runtime, RuntimeFlavor};
@@ -114,8 +114,9 @@ impl RsEnsureLoaded {
             // across queries the underlying storage may change, so the
             // result isn't `Immutable`. Note that the simplifier does fold
             // `Stable` calls whose arguments are constant, so a call over a
-            // constant raster is evaluated at plan time; OutDb references
-            // come from `RS_FromPath`, which is `Volatile` and never folded.
+            // constant raster is evaluated at plan time. `RS_FromPath` is
+            // `Volatile` and never folded, but an OutDb reference written as
+            // a constant `RS_FromStruct` is loaded then.
             signature: Signature::any(1, Volatility::Stable),
         }
     }
@@ -131,11 +132,9 @@ impl RsEnsureLoaded {
 /// workers are never blocked by query execution, and the calling thread
 /// only waits for the result (see [`block_on_loader_runtime`]).
 ///
-/// Multi-threaded with tokio's default worker count: a load fans out over
-/// many chunks (`buffer_unordered` in the Zarr loader), decodes on the
-/// worker that fetched them, and GDAL and Python loaders hop to the
-/// blocking pool, so one partition's load keeps several workers busy. The
-/// threads sit idle while nothing is loading.
+/// Multi-threaded with tokio's default worker count: a load fetches
+/// chunks a few ahead of the one being decoded, and codecs decode on the
+/// blocking pool. The threads sit idle while nothing is loading.
 ///
 /// Like any tokio runtime held in a Python process, the workers do not
 /// survive `fork()`: a forked child that inherits an initialised runtime
@@ -240,15 +239,83 @@ fn registry_handle_from_config(
         })
 }
 
-fn lookup_loader(
+/// The chunk and `codecs` an OutDb band is loaded from. Whether the codec
+/// can read that form of chunk (a container codec reads whole objects; the
+/// standard codecs also read byte ranges and inline bytes) is the codec's
+/// to check.
+fn loadable_chunk(band: &dyn BandRef) -> std::result::Result<(OwnedChunk, String), String> {
+    let Some(chunk) = band.chunk() else {
+        return Err("has no data and no chunk to load it from".to_string());
+    };
+    if chunk.uri.is_none() && chunk.inline.is_none() {
+        return Err("has a chunk with neither a uri nor inline bytes".to_string());
+    }
+    let Some(codecs) = band.codecs() else {
+        return Err(format!(
+            "has a chunk ({chunk:?}) but no codecs to decode it"
+        ));
+    };
+    Ok((OwnedChunk::from(&chunk), codecs.to_string()))
+}
+
+/// A band's chunk, owned so a load can be planned before any `await`.
+#[derive(Debug, Clone)]
+struct OwnedChunk {
+    uri: Option<String>,
+    offset: Option<i64>,
+    size: Option<i64>,
+    checksum: Option<String>,
+    inline: Option<Vec<u8>>,
+}
+
+impl OwnedChunk {
+    fn from(chunk: &BandChunk<'_>) -> Self {
+        Self {
+            uri: chunk.uri.map(str::to_string),
+            offset: chunk.offset,
+            size: chunk.size,
+            checksum: chunk.checksum.map(str::to_string),
+            inline: chunk.inline.map(<[u8]>::to_vec),
+        }
+    }
+
+    fn as_ref(&self) -> BandChunk<'_> {
+        BandChunk {
+            uri: self.uri.as_deref(),
+            offset: self.offset,
+            size: self.size,
+            checksum: self.checksum.as_deref(),
+            inline: self.inline.as_deref(),
+        }
+    }
+}
+
+fn lookup_codec(
     registry: &Arc<RwLock<RasterLoaderRegistry>>,
-    format: Option<&str>,
-) -> Result<Arc<dyn AsyncRasterLoader>> {
+    codecs: &str,
+) -> Result<Arc<dyn ChunkCodec>> {
     let guard = registry.read().map_err(|e| {
         sedona_internal_datafusion_err!("raster loader registry lock poisoned: {e}")
     })?;
-    // The registry owns format resolution + the missing-loader diagnostic.
-    guard.get_or_error(format)
+    guard
+        .codec_for(codecs)
+        .map_err(|e| exec_datafusion_err!("RS_EnsureLoaded: {e}"))
+}
+
+/// What the session's codecs read through. A session built without
+/// `SedonaContext::new` may have no object stores attached.
+fn chunk_io_from_config(config: &ConfigOptions) -> Result<ChunkIo> {
+    config
+        .extensions
+        .get::<RasterLoaderConfig>()
+        .and_then(RasterLoaderConfig::chunk_io)
+        .ok_or_else(|| {
+            sedona_internal_datafusion_err!(
+                "RS_EnsureLoaded: this session's RasterLoaderConfig has no object stores \
+                 attached; use SedonaContext::new() or attach them with \
+                 RasterLoaderConfig::with_object_stores"
+            )
+        })
 }
 
 /// The session's chunk cache. Its budget is `sedona.raster.cache_max_bytes`,
@@ -346,10 +413,12 @@ impl ScalarUDFImpl for RsEnsureLoaded {
 
         let registry = registry_handle_from_config(&args.config_options)?;
         let cache = chunk_cache_from_config(&args.config_options);
+        let io = chunk_io_from_config(&args.config_options)?;
         let output = block_on_loader_runtime(async move {
             ensure_loaded(
                 &input_array,
-                |format| lookup_loader(&registry, format),
+                |codecs| lookup_codec(&registry, codecs),
+                &io,
                 cache.as_ref(),
             )
             .await
@@ -363,7 +432,7 @@ enum BandBytes {
     /// InDb: the input band is derived into the output as-is — metadata,
     /// view, and a zero-copy share of its bytes — via [`BandRef::copy_into`].
     InDb,
-    /// OutDb: result `pos` of the bundled `load()` issued for loader `group`.
+    /// OutDb: result `pos` of the bundled `load()` issued for codec `group`.
     OutDb { group: usize, pos: usize },
     /// OutDb, served from the session's [`RasterChunkCache`]: whole-source
     /// bytes from an earlier load, laid out in `source_shape`, under the
@@ -373,25 +442,28 @@ enum BandBytes {
 
 /// One OutDb band's load request, owned so it can be assembled before any
 /// `await` (keeping the future straightforwardly `Send`) and borrowed by
-/// the [`RasterLoadRequest`] slice for the duration of the loader call.
+/// the [`ChunkLoadRequest`] slice for the duration of the codec call.
 struct LoadRequestPlan {
-    /// The band's cache key, kept for storing the result.
-    key: ChunkKey,
-    uri: String,
+    /// The band's cache key, kept for storing the result; `None` for a
+    /// chunk that is not cached (inline bytes).
+    key: Option<ChunkKey>,
+    chunk: OwnedChunk,
+    codecs: String,
+    fill_value: Option<Vec<u8>>,
     dim_names: Vec<String>,
     source_shape: Vec<i64>,
     view: ViewEntries,
     data_type: BandDataType,
 }
 
-/// One bundled `load()` call: every OutDb band of the batch whose
-/// `outdb_format` resolved to `loader`, in `(raster_idx, band_idx)` order.
-struct LoaderGroup {
-    loader: Arc<dyn AsyncRasterLoader>,
+/// One bundled `load()` call: every OutDb band of the batch whose codecs
+/// resolved to `codec`, in `(raster_idx, band_idx)` order.
+struct CodecGroup {
+    codec: Arc<dyn ChunkCodec>,
     requests: Vec<LoadRequestPlan>,
 }
 
-/// `RasterLoadRequest::dim_names` is parallel to the *source* shape, while
+/// `ChunkLoadRequest::dim_names` is parallel to the *source* shape, while
 /// [`BandRef::dim_names`] names the *visible* axes. The two only differ when
 /// the view permutes axes: map each visible name back to the source axis it
 /// reads from, falling back to visible order if the view is not a
@@ -423,18 +495,16 @@ fn source_order_dim_names(visible: &[&str], view: &ViewEntries) -> Vec<String> {
 /// Three passes:
 ///
 /// 1. **Plan.** Walk every raster/band. An OutDb band is first looked up
-///    in `cache` by a digest of `(outdb_uri, outdb_format, data_type)`; a
-///    hit needs no loader. A miss is assigned to a loader group — one group per distinct
-///    `outdb_format` (a batch can mix `None` → GDAL, `"zarr"`, and
-///    extension loaders), each format resolved through `lookup` once per
-///    call — unless an identical request (same key, source shape and
-///    view) is already planned, in which case it shares that slot.
-/// 2. **Load.** Issue **one** [`AsyncRasterLoader::load`] per group carrying
-///    every request for that loader. Backends that batch (one blocking
-///    hop, one store/array open, one Python call) only see the win when
-///    the caller hands them the whole batch, so this is where the
-///    bundling happens. Groups are awaited in turn; fan-out *within* a
-///    group is the loader's job. Whole-source results are then stored in
+///    in `cache` by a digest of `(chunk, codecs, data_type)`; a hit needs
+///    no load. A miss is assigned to a codec group — one group per
+///    [`ChunkCodec`] its `codecs` resolve to (a batch can mix
+///    `sedona.gdal`, `sedona.zarr`, standard codecs and extension codecs),
+///    each distinct `codecs` resolved through `lookup` once per call —
+///    unless an identical request (same key, source shape and view) is
+///    already planned, in which case it shares that slot.
+/// 2. **Load.** Issue one [`load`] per group carrying every request for
+///    that codec, so a chunk that several bands name is fetched once.
+///    Groups are awaited in turn. Whole-source results are then stored in
 ///    `cache`, and the output is built from the cached buffer so the two
 ///    share one allocation.
 /// 3. **Build.** Walk the rasters again and assemble the output: InDb
@@ -447,10 +517,11 @@ fn source_order_dim_names(visible: &[&str], view: &ViewEntries) -> Vec<String> {
 async fn ensure_loaded<F>(
     input_array: &ArrayRef,
     mut lookup: F,
+    io: &ChunkIo,
     cache: &dyn RasterChunkCache,
 ) -> Result<ArrayRef>
 where
-    F: FnMut(Option<&str>) -> Result<Arc<dyn AsyncRasterLoader>>,
+    F: FnMut(&str) -> Result<Arc<dyn ChunkCodec>>,
 {
     let input_struct = input_array
         .as_any()
@@ -466,13 +537,12 @@ where
 
     // ---- Pass 1: plan -------------------------------------------------
     let mut bands_by_raster: Vec<Option<Vec<BandBytes>>> = Vec::with_capacity(rasters.len());
-    let mut groups: Vec<LoaderGroup> = Vec::new();
-    // Each distinct `outdb_format` is resolved through the registry once per
-    // call, and groups are keyed on the *resolved loader*: two formats that
-    // resolve to the same backend (e.g. `None` and "geotiff" both landing on
-    // the GDAL catch-all) share one `load()`.
-    let mut loader_by_format: HashMap<Option<String>, Arc<dyn AsyncRasterLoader>> = HashMap::new();
-    let mut group_by_loader: HashMap<usize, usize> = HashMap::new();
+    let mut groups: Vec<CodecGroup> = Vec::new();
+    // Each distinct `codecs` is resolved through the registry once per
+    // call, and groups are keyed on the *resolved codec*: two codec lists
+    // that resolve to the same implementation share one `load()`.
+    let mut codec_by_codecs: HashMap<String, Arc<dyn ChunkCodec>> = HashMap::new();
+    let mut group_by_codec: HashMap<usize, usize> = HashMap::new();
     // Requests already planned in this batch, by cache key. A later band
     // naming the same bytes shares the first's slot instead of asking the
     // loader twice — but only when its source shape and view agree: a
@@ -504,26 +574,53 @@ where
                 continue;
             }
 
-            let uri = band.outdb_uri().ok_or_else(|| {
-                sedona_internal_datafusion_err!(
-                    "RS_EnsureLoaded: OutDb band ({raster_idx},{band_idx}) has empty data \
-                     but no outdb_uri set"
-                )
+            // Standard codecs and a fill value but no chunk: a chunk its
+            // writer left out because it holds only fill (an empty inner
+            // chunk of a Zarr shard). A container codec always needs its
+            // chunk, and without a fill value there is nothing to fill
+            // with; both fall through to the "no chunk" error below.
+            let left_out = match (band.chunk(), band.codecs(), band.fill_value()) {
+                (None, Some(codecs), Some(_)) => {
+                    let codec = match codec_by_codecs.get(codecs) {
+                        Some(codec) => Arc::clone(codec),
+                        None => {
+                            let codec = lookup(codecs)?;
+                            codec_by_codecs.insert(codecs.to_string(), Arc::clone(&codec));
+                            codec
+                        }
+                    };
+                    codec.name() == StandardCodecs.name()
+                }
+                _ => false,
+            };
+            if left_out {
+                let source_shape = band.raw_source_shape().to_vec();
+                let bytes = fill_buffer(&source_shape, band.data_type(), band.fill_value())
+                    .map_err(|e| {
+                        exec_datafusion_err!("RS_EnsureLoaded: band ({raster_idx},{band_idx}) {e}")
+                    })?;
+                bands.push(BandBytes::Cached(CachedChunk {
+                    bytes,
+                    source_shape,
+                    dim_names: source_order_dim_names(&band.dim_names(), band.view()),
+                }));
+                continue;
+            }
+
+            let (chunk, codecs) = loadable_chunk(band.as_ref()).map_err(|e| {
+                exec_datafusion_err!("RS_EnsureLoaded: band ({raster_idx},{band_idx}) {e}")
             })?;
-            // `outdb_format` may be unset (None) — e.g. RS_FromPath emits
-            // null and relies on the catch-all GDAL loader. The registry
-            // resolves None against each loader's `supports_format`.
-            let key = ChunkKey::new(uri, band.outdb_format(), band.data_type());
+            let key = ChunkKey::for_chunk(&chunk.as_ref(), &codecs, band.data_type());
             let dim_names = source_order_dim_names(&band.dim_names(), band.view());
-            if let Some(chunk) = cache.get(&key) {
+            if let Some(cached) = key.as_ref().and_then(|key| cache.get(key)) {
                 // A stale entry whose layout no longer matches the band's
                 // metadata is treated as a miss rather than trusted.
-                if chunk.source_shape == band.raw_source_shape() && chunk.dim_names == dim_names {
-                    bands.push(BandBytes::Cached(chunk));
+                if cached.source_shape == band.raw_source_shape() && cached.dim_names == dim_names {
+                    bands.push(BandBytes::Cached(cached));
                     continue;
                 }
             }
-            if let Some(&(group, pos)) = planned.get(&key) {
+            if let Some(&(group, pos)) = key.as_ref().and_then(|key| planned.get(key)) {
                 let first = &groups[group].requests[pos];
                 if first.source_shape == band.raw_source_shape()
                     && first.dim_names == dim_names
@@ -534,32 +631,35 @@ where
                 }
             }
 
-            let outdb_format = band.outdb_format().map(str::to_string);
-            let loader = match loader_by_format.get(&outdb_format) {
-                Some(loader) => Arc::clone(loader),
+            let codec = match codec_by_codecs.get(&codecs) {
+                Some(codec) => Arc::clone(codec),
                 None => {
-                    let loader = lookup(outdb_format.as_deref())?;
-                    loader_by_format.insert(outdb_format, Arc::clone(&loader));
-                    loader
+                    let codec = lookup(&codecs)?;
+                    codec_by_codecs.insert(codecs.clone(), Arc::clone(&codec));
+                    codec
                 }
             };
-            let loader_id = Arc::as_ptr(&loader) as *const () as usize;
-            let group = *group_by_loader.entry(loader_id).or_insert_with(|| {
-                groups.push(LoaderGroup {
-                    loader,
+            let codec_id = Arc::as_ptr(&codec) as *const () as usize;
+            let group = *group_by_codec.entry(codec_id).or_insert_with(|| {
+                groups.push(CodecGroup {
+                    codec,
                     requests: Vec::new(),
                 });
                 groups.len() - 1
             });
             let requests = &mut groups[group].requests;
             let pos = requests.len();
-            planned.entry(key).or_insert((group, pos));
+            if let Some(key) = key {
+                planned.entry(key).or_insert((group, pos));
+            }
             bands.push(BandBytes::OutDb { group, pos });
             requests.push(LoadRequestPlan {
                 key,
-                uri: uri.to_string(),
+                chunk,
+                codecs,
+                fill_value: band.fill_value().map(<[u8]>::to_vec),
                 dim_names,
-                // Raw source extent plus the band's view: a loader may honour
+                // Raw source extent plus the band's view: a codec may honour
                 // the view and return only the visible region, or ignore it
                 // and return the full source. Its `RasterLoadResult` says
                 // which, and pass 3 builds the output band from that.
@@ -571,47 +671,43 @@ where
         bands_by_raster.push(Some(bands));
     }
 
-    // ---- Pass 2: load, one call per loader -----------------------------
+    // ---- Pass 2: load, one call per codec ------------------------------
     let mut group_results: Vec<Vec<RasterLoadResult>> = Vec::with_capacity(groups.len());
     for group in &groups {
-        // `RasterLoadRequest` borrows; keep the borrowed `&str` dim names
+        // `ChunkLoadRequest` borrows; keep the borrowed `&str` dim names
         // alive alongside the requests for the duration of the call.
         let dim_name_refs: Vec<Vec<&str>> = group
             .requests
             .iter()
             .map(|plan| plan.dim_names.iter().map(String::as_str).collect())
             .collect();
-        let requests: Vec<RasterLoadRequest<'_>> = group
+        let requests: Vec<ChunkLoadRequest<'_>> = group
             .requests
             .iter()
             .zip(&dim_name_refs)
-            .map(|(plan, dim_names)| RasterLoadRequest {
-                uri: &plan.uri,
+            .map(|(plan, dim_names)| ChunkLoadRequest {
+                chunk: plan.chunk.as_ref(),
+                codecs: &plan.codecs,
                 dim_names,
                 source_shape: &plan.source_shape,
                 view: &plan.view,
                 data_type: plan.data_type,
+                fill_value: plan.fill_value.as_deref(),
             })
             .collect();
-        let request_refs: Vec<&RasterLoadRequest<'_>> = requests.iter().collect();
+        let request_refs: Vec<(&dyn ChunkCodec, &ChunkLoadRequest<'_>)> = requests
+            .iter()
+            .map(|req| (group.codec.as_ref(), req))
+            .collect();
 
-        // `load` returns one result per request, in request order (every
-        // backend does; the count is checked below).
-        let results = group.loader.load(&request_refs).await.map_err(|e| {
-            sedona_internal_datafusion_err!(
-                "RS_EnsureLoaded: loader '{}' failed loading {} band(s): {e}",
-                group.loader.name(),
+        // `load` returns one result per request, in request order.
+        let results = load(io, &request_refs).await.map_err(|e| {
+            exec_datafusion_err!(
+                "RS_EnsureLoaded: codec '{}' failed loading {} band(s): {e}",
+                group.codec.name(),
                 request_refs.len()
             )
         })?;
-        if results.len() != request_refs.len() {
-            return sedona_internal_err!(
-                "RS_EnsureLoaded: loader '{}' returned {} result(s) for {} request(s)",
-                group.loader.name(),
-                results.len(),
-                request_refs.len()
-            );
-        }
         let results = cache_results(cache, &group.requests, results);
         group_results.push(results);
     }
@@ -708,7 +804,7 @@ where
                     if got as i64 != expected_bytes {
                         return sedona_internal_err!(
                             "RS_EnsureLoaded: band ({raster_idx},{band_idx}) expected \
-                             {expected_bytes} bytes but loader returned {got}"
+                             {expected_bytes} bytes but its codec returned {got}"
                         );
                     }
                     // Whichever layout the loader chose, it must not change
@@ -718,7 +814,7 @@ where
                     let visible = result.view.visible_shape();
                     if visible != band.shape() {
                         return sedona_internal_err!(
-                            "RS_EnsureLoaded: band ({raster_idx},{band_idx}) loader returned \
+                            "RS_EnsureLoaded: band ({raster_idx},{band_idx}) codec returned \
                              visible shape {visible:?}, expected {:?}",
                             band.shape()
                         );
@@ -726,16 +822,22 @@ where
                     // Derive the output band from the input band, swapping in
                     // the layout the loader produced and its bytes (shared
                     // zero-copy into the output `BinaryView` column).
-                    band.copy_into(
-                        &mut builder,
-                        BandOverrides {
-                            source_shape: Some(&result.source_shape),
-                            view: Override::Set(&result.view),
-                            data: Override::Set(&result.bytes),
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| {
+                    let mut overrides = BandOverrides {
+                        source_shape: Some(&result.source_shape),
+                        view: Override::Set(&result.view),
+                        data: Override::Set(&result.bytes),
+                        ..Default::default()
+                    };
+                    // A codec that resolved the view returned part of what
+                    // the chunk holds. The band is now that part, and the
+                    // chunk read with its shape and view would be another.
+                    if result.source_shape != band.raw_source_shape() || result.view != *band.view()
+                    {
+                        overrides.chunk = Override::Clear;
+                        overrides.codecs = Override::Clear;
+                        overrides.fill_value = Override::Clear;
+                    }
+                    band.copy_into(&mut builder, overrides).map_err(|e| {
                         sedona_internal_datafusion_err!(
                             "RS_EnsureLoaded: OutDb derive failed at \
                              ({raster_idx},{band_idx}): {e}"
@@ -787,13 +889,16 @@ fn cache_results(
     for (pos, (result, plan)) in results.iter_mut().zip(requests).enumerate() {
         let whole_source = result.source_shape == plan.source_shape && result.view == plan.view;
         let sized = expected_bytes(&plan.source_shape, plan.data_type) == Some(result.bytes.len());
+        let Some(key) = plan.key else {
+            continue;
+        };
         if !(whole_source && sized) {
             continue;
         }
         let bytes = std::mem::replace(&mut result.bytes, Buffer::from_vec(Vec::<u8>::new()));
         positions.push(pos);
         entries.push((
-            plan.key,
+            key,
             CachedChunk {
                 bytes,
                 source_shape: result.source_shape.clone(),
@@ -810,7 +915,9 @@ fn cache_results(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion_execution::object_store::{DefaultObjectStoreRegistry, ObjectStoreRegistry};
     use sedona_common::option::SedonaOptions;
+    use sedona_raster::chunk::BandChunk;
     use sedona_raster::chunk_cache::{ChunkCacheStats, ENTRY_OVERHEAD, InMemoryChunkCache};
     use sedona_raster::view_entries::ViewEntry;
     use std::sync::Mutex;
@@ -820,6 +927,8 @@ mod tests {
     use async_trait::async_trait;
     use sedona_raster::array::RasterStructArray;
     use sedona_raster::builder::{RasterBuilder, StartBandArgs};
+    use sedona_raster::chunk_codec::{FetchedChunk, StandardCodecs};
+    use sedona_raster::fetch_limits::FetchLimits;
     use sedona_raster::raster_loader::{RasterLoadResult, RasterLoaderRegistry};
     use sedona_raster::traits::RasterRef;
     use sedona_schema::raster::BandDataType;
@@ -834,38 +943,33 @@ mod tests {
     }
 
     #[async_trait]
-    impl AsyncRasterLoader for RecordingLoader {
+    impl ChunkCodec for RecordingLoader {
         fn name(&self) -> &str {
             "recording"
         }
-        fn supports_format(&self, _format: Option<&str>) -> bool {
-            true
-        }
-        async fn load(
+        async fn decode(
             &self,
-            reqs: &[&RasterLoadRequest],
-        ) -> Result<Vec<RasterLoadResult>, arrow_schema::ArrowError> {
-            let mut results = Vec::with_capacity(reqs.len());
-            for req in reqs {
-                self.seen.lock().unwrap().push((
-                    req.uri.to_string(),
-                    req.source_shape.to_vec(),
-                    req.data_type,
-                    req.dim_names.iter().map(|s| s.to_string()).collect(),
-                ));
-                let elements: i64 = req.source_shape.iter().copied().product();
-                let len = elements as usize * req.data_type.byte_size();
-                // Fill with a recognisable pattern: byte i = (i % 251) as u8.
-                let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-                results.push(RasterLoadResult::unresolved(Buffer::from_vec(bytes), req));
-            }
-            Ok(results)
+            req: &ChunkLoadRequest<'_>,
+            _chunk: FetchedChunk,
+        ) -> Result<RasterLoadResult, arrow_schema::ArrowError> {
+            self.seen.lock().unwrap().push((
+                req.chunk.uri.unwrap().to_string(),
+                req.source_shape.to_vec(),
+                req.data_type,
+                req.dim_names.iter().map(|s| s.to_string()).collect(),
+            ));
+            let elements: i64 = req.source_shape.iter().copied().product();
+            let len = elements as usize * req.data_type.byte_size();
+            // Fill with a recognisable pattern: byte i = (i % 251) as u8.
+            let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            Ok(unresolved(Buffer::from_vec(bytes), req))
         }
     }
 
     /// Build a 1-row raster with one OutDb band ready for the loader to
     /// materialise.
-    fn build_outdb_input(uri: &str, format: &str, source_shape: &[i64]) -> StructArray {
+    fn build_outdb_input(uri: &str, codec: &str, source_shape: &[i64]) -> StructArray {
+        let codecs = format!(r#"["{codec}"]"#);
         let mut b = RasterBuilder::new(1);
         b.start_raster_nd(
             &[0.0, 1.0, 0.0, 0.0, 0.0, -1.0],
@@ -876,8 +980,8 @@ mod tests {
         .unwrap();
         b.start_band(StartBandArgs {
             name: Some("band0"),
-            outdb_uri: Some(uri),
-            outdb_format: Some(format),
+            chunk: Some(BandChunk::whole_object(uri)),
+            codecs: Some(&codecs),
             ..StartBandArgs::new(&["y", "x"], source_shape, BandDataType::UInt8)
         })
         .unwrap();
@@ -888,8 +992,84 @@ mod tests {
         b.finish().unwrap()
     }
 
+    #[tokio::test]
+    async fn ensure_loaded_fills_a_band_whose_chunk_was_left_out() {
+        // An empty inner chunk of a shard: codecs and a fill value, no
+        // chunk. It loads as fill without calling any codec.
+        let mut b = RasterBuilder::new(1);
+        b.start_raster_nd(&[0.0, 1.0, 0.0, 0.0, 0.0, -1.0], &["y", "x"], &[2, 3], None)
+            .unwrap();
+        b.start_band(StartBandArgs {
+            codecs: Some(r#"[{"configuration":{"endian":"little"},"name":"bytes"}]"#),
+            fill_value: Some(&[9]),
+            ..StartBandArgs::new(&["y", "x"], &[2, 3], BandDataType::UInt8)
+        })
+        .unwrap();
+        b.band_data_writer().append_value([0u8; 0]);
+        b.finish_band().unwrap();
+        b.finish_raster().unwrap();
+        let input: ArrayRef = Arc::new(b.finish().unwrap());
+
+        let out = ensure_loaded(
+            &input,
+            |_| Ok(Arc::new(StandardCodecs) as Arc<dyn ChunkCodec>),
+            &test_io(),
+            &NoChunkCache,
+        )
+        .await
+        .unwrap();
+        assert_eq!(band_bytes_and_ptr(&out, 0).0, vec![9u8; 6]);
+    }
+
+    #[tokio::test]
+    async fn ensure_loaded_errors_on_a_missing_chunk_it_cannot_fill() {
+        // A container codec always needs its chunk, and standard codecs
+        // without a fill value have nothing to fill with.
+        for (codecs, fill_value) in [
+            (
+                r#"[{"configuration":{"band":1},"name":"sedona.gdal"}]"#,
+                Some(&[9u8][..]),
+            ),
+            (
+                r#"[{"configuration":{"endian":"little"},"name":"bytes"}]"#,
+                None,
+            ),
+        ] {
+            let mut b = RasterBuilder::new(1);
+            b.start_raster_nd(&[0.0, 1.0, 0.0, 0.0, 0.0, -1.0], &["y", "x"], &[2, 3], None)
+                .unwrap();
+            b.start_band(StartBandArgs {
+                codecs: Some(codecs),
+                fill_value,
+                ..StartBandArgs::new(&["y", "x"], &[2, 3], BandDataType::UInt8)
+            })
+            .unwrap();
+            b.band_data_writer().append_value([0u8; 0]);
+            b.finish_band().unwrap();
+            b.finish_raster().unwrap();
+            let input: ArrayRef = Arc::new(b.finish().unwrap());
+
+            let gdal = Arc::new(MarkerLoader::new("sedona.gdal"));
+            let err = ensure_loaded(
+                &input,
+                |codecs| {
+                    Ok(if codecs.contains("sedona.gdal") {
+                        Arc::clone(&gdal) as Arc<dyn ChunkCodec>
+                    } else {
+                        Arc::new(StandardCodecs) as Arc<dyn ChunkCodec>
+                    })
+                },
+                &test_io(),
+                &NoChunkCache,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("no chunk"), "{codecs}: {err}");
+        }
+    }
+
     /// Build a 1-row raster with one InDb band — bytes are inline,
-    /// `outdb_uri`/`outdb_format` are null.
+    /// `chunk`/`codecs` are null.
     fn build_indb_input(source_shape: &[i64], data: &[u8]) -> StructArray {
         let mut b = RasterBuilder::new(1);
         b.start_raster_nd(
@@ -910,10 +1090,129 @@ mod tests {
         b.finish().unwrap()
     }
 
-    fn registry_with(loader: Arc<dyn AsyncRasterLoader>) -> Arc<RwLock<RasterLoaderRegistry>> {
+    /// A registry holding only `codec`, under its name.
+    fn registry_with(codec: Arc<dyn ChunkCodec>) -> Arc<RwLock<RasterLoaderRegistry>> {
         let mut reg = RasterLoaderRegistry::new();
-        reg.register(loader);
+        reg.register_codec(codec);
         Arc::new(RwLock::new(reg))
+    }
+
+    /// What the mock codecs are handed: every chunk URI the tests name
+    /// reads as an empty object, since the mocks decode from the request.
+    fn test_io() -> ChunkIo {
+        ChunkIo::new(any_object_stores(), FetchLimits::default())
+    }
+
+    /// Object stores that serve any path as an empty object, for every URI
+    /// scheme and authority the tests use.
+    fn any_object_stores() -> Arc<DefaultObjectStoreRegistry> {
+        let registry = DefaultObjectStoreRegistry::new();
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(EmptyObjects::default());
+        for base in [
+            "file://",
+            "mock://a",
+            "mock://b",
+            "mock://c",
+            "mock://mock",
+            "mock://v",
+            "rec://a",
+            "gated://a",
+            "s3://bucket",
+        ] {
+            let url = url::Url::parse(base).unwrap();
+            registry.register_store(&url, Arc::clone(&store));
+        }
+        Arc::new(registry)
+    }
+
+    /// An in-memory store that creates any object it is asked for, empty.
+    #[derive(Debug, Default)]
+    struct EmptyObjects {
+        inner: object_store::memory::InMemory,
+    }
+
+    impl std::fmt::Display for EmptyObjects {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "EmptyObjects")
+        }
+    }
+
+    #[async_trait]
+    impl object_store::ObjectStore for EmptyObjects {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            use object_store::ObjectStoreExt;
+            if self.inner.head(location).await.is_err() {
+                self.inner
+                    .put(location, object_store::PutPayload::new())
+                    .await?;
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// The whole source for `req`, under its own view.
+    fn unresolved(bytes: Buffer, req: &ChunkLoadRequest<'_>) -> RasterLoadResult {
+        RasterLoadResult {
+            bytes,
+            source_shape: req.source_shape.to_vec(),
+            view: req.view.clone(),
+        }
     }
 
     /// Regression guard: `RS_EnsureLoaded`'s declared output field must
@@ -967,16 +1266,12 @@ mod tests {
         let input: ArrayRef = Arc::new(input_struct);
 
         let loader: Arc<RecordingLoader> = Arc::new(RecordingLoader::default());
-        let loader_dyn: Arc<dyn AsyncRasterLoader> = loader.clone();
-        let reg = registry_with(loader_dyn);
+        let loader_dyn: Arc<dyn ChunkCodec> = loader.clone();
+        let reg: Arc<dyn ChunkCodec> = loader_dyn;
 
-        let out = ensure_loaded(
-            &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
-            &NoChunkCache,
-        )
-        .await
-        .unwrap();
+        let out = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &NoChunkCache)
+            .await
+            .unwrap();
 
         let out_struct = out.as_any().downcast_ref::<StructArray>().unwrap();
         let out_rasters = RasterStructArray::try_new(out_struct).unwrap();
@@ -988,9 +1283,12 @@ mod tests {
             band.nd_buffer().unwrap().as_contiguous().unwrap(),
             &[0, 1, 2, 3, 4, 5]
         );
-        // outdb_uri / outdb_format are preserved as provenance.
-        assert_eq!(band.outdb_uri(), Some("file:///tmp/foo.tif"));
-        assert_eq!(band.outdb_format(), Some("mock"));
+        // chunk / codecs are preserved as provenance.
+        assert_eq!(
+            band.chunk(),
+            Some(BandChunk::whole_object("file:///tmp/foo.tif"))
+        );
+        assert_eq!(band.codecs(), Some(r#"["mock"]"#));
 
         // Loader saw one request.
         let seen = loader.seen.lock().unwrap();
@@ -1007,16 +1305,12 @@ mod tests {
         let input: ArrayRef = Arc::new(input_struct);
 
         let loader: Arc<RecordingLoader> = Arc::new(RecordingLoader::default());
-        let loader_dyn: Arc<dyn AsyncRasterLoader> = loader.clone();
-        let reg = registry_with(loader_dyn);
+        let loader_dyn: Arc<dyn ChunkCodec> = loader.clone();
+        let reg: Arc<dyn ChunkCodec> = loader_dyn;
 
-        let out = ensure_loaded(
-            &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
-            &NoChunkCache,
-        )
-        .await
-        .unwrap();
+        let out = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &NoChunkCache)
+            .await
+            .unwrap();
 
         let out_struct = out.as_any().downcast_ref::<StructArray>().unwrap();
         let out_rasters = RasterStructArray::try_new(out_struct).unwrap();
@@ -1048,16 +1342,12 @@ mod tests {
 
         let input: ArrayRef = Arc::new(input_struct);
         let loader: Arc<RecordingLoader> = Arc::new(RecordingLoader::default());
-        let loader_dyn: Arc<dyn AsyncRasterLoader> = loader.clone();
-        let reg = registry_with(loader_dyn);
+        let loader_dyn: Arc<dyn ChunkCodec> = loader.clone();
+        let reg: Arc<dyn ChunkCodec> = loader_dyn;
 
-        let out = ensure_loaded(
-            &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
-            &NoChunkCache,
-        )
-        .await
-        .unwrap();
+        let out = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &NoChunkCache)
+            .await
+            .unwrap();
 
         let out_struct = out.as_any().downcast_ref::<StructArray>().unwrap();
         let out_rasters = RasterStructArray::try_new(out_struct).unwrap();
@@ -1083,22 +1373,16 @@ mod tests {
             buffer: Buffer,
         }
         #[async_trait]
-        impl AsyncRasterLoader for StableBufferLoader {
+        impl ChunkCodec for StableBufferLoader {
             fn name(&self) -> &str {
                 "stable"
             }
-            fn supports_format(&self, _format: Option<&str>) -> bool {
-                true
-            }
-            async fn load(
+            async fn decode(
                 &self,
-                req: &[&RasterLoadRequest],
-            ) -> Result<Vec<RasterLoadResult>, arrow_schema::ArrowError> {
-                assert_eq!(req.len(), 1);
-                Ok(vec![RasterLoadResult::unresolved(
-                    self.buffer.clone(),
-                    req[0],
-                )])
+                req: &ChunkLoadRequest<'_>,
+                _chunk: FetchedChunk,
+            ) -> Result<RasterLoadResult, arrow_schema::ArrowError> {
+                Ok(unresolved(self.buffer.clone(), req))
             }
         }
 
@@ -1109,16 +1393,12 @@ mod tests {
 
         let input_struct = build_outdb_input("file:///tmp/foo.tif", "mock", &[4, 8]);
         let input: ArrayRef = Arc::new(input_struct);
-        let loader_dyn: Arc<dyn AsyncRasterLoader> = Arc::new(StableBufferLoader { buffer });
-        let reg = registry_with(loader_dyn);
+        let loader_dyn: Arc<dyn ChunkCodec> = Arc::new(StableBufferLoader { buffer });
+        let reg: Arc<dyn ChunkCodec> = loader_dyn;
 
-        let out = ensure_loaded(
-            &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
-            &NoChunkCache,
-        )
-        .await
-        .unwrap();
+        let out = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &NoChunkCache)
+            .await
+            .unwrap();
 
         let out_struct = out.as_any().downcast_ref::<StructArray>().unwrap();
         let out_rasters = RasterStructArray::try_new(out_struct).unwrap();
@@ -1135,24 +1415,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ensure_loaded_errors_when_format_not_registered() {
+    async fn ensure_loaded_sends_unregistered_codecs_to_the_standard_codecs() {
         let input_struct = build_outdb_input("s3://bucket/foo.zarr", "zarr", &[2, 3]);
         let input: ArrayRef = Arc::new(input_struct);
-
-        let reg: Arc<RwLock<RasterLoaderRegistry>> =
-            Arc::new(RwLock::new(RasterLoaderRegistry::new()));
+        let reg = Arc::new(RwLock::new(RasterLoaderRegistry::new()));
 
         let err = ensure_loaded(
             &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
+            |codecs| lookup_codec(&reg, codecs),
+            &test_io(),
             &NoChunkCache,
         )
         .await
-        .unwrap_err();
-        let msg = err.to_string();
+        .unwrap_err()
+        .to_string();
         assert!(
-            msg.contains("zarr"),
-            "expected error to mention missing format 'zarr', got: {msg}"
+            err.contains(&format!("codec '{}'", StandardCodecs.name())),
+            "{err}"
         );
     }
 
@@ -1165,38 +1444,29 @@ mod tests {
         struct ShortLoader;
 
         #[async_trait]
-        impl AsyncRasterLoader for ShortLoader {
+        impl ChunkCodec for ShortLoader {
             fn name(&self) -> &str {
                 "short"
             }
-            fn supports_format(&self, _format: Option<&str>) -> bool {
-                true
-            }
-            async fn load(
+            async fn decode(
                 &self,
-                reqs: &[&RasterLoadRequest],
-            ) -> Result<Vec<RasterLoadResult>, arrow_schema::ArrowError> {
-                // Return one too few bytes (5 instead of 6) for each request.
-                Ok(reqs
-                    .iter()
-                    .map(|req| RasterLoadResult::unresolved(Buffer::from_vec(vec![0u8; 5]), req))
-                    .collect())
+                req: &ChunkLoadRequest<'_>,
+                _chunk: FetchedChunk,
+            ) -> Result<RasterLoadResult, arrow_schema::ArrowError> {
+                // Return one too few bytes (5 instead of 6).
+                Ok(unresolved(Buffer::from_vec(vec![0u8; 5]), req))
             }
         }
 
-        let loader_dyn: Arc<dyn AsyncRasterLoader> = Arc::new(ShortLoader);
-        let reg = registry_with(loader_dyn);
+        let loader_dyn: Arc<dyn ChunkCodec> = Arc::new(ShortLoader);
+        let reg: Arc<dyn ChunkCodec> = loader_dyn;
 
-        let err = ensure_loaded(
-            &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
-            &NoChunkCache,
-        )
-        .await
-        .unwrap_err();
+        let err = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &NoChunkCache)
+            .await
+            .unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("expected") && msg.contains("loader returned"),
+            msg.contains("expected") && msg.contains("codec returned"),
             "expected diagnostic about expected vs actual loader bytes, got: {msg}"
         );
     }
@@ -1231,8 +1501,10 @@ mod tests {
         b.start_band(StartBandArgs {
             name: Some("band0"),
             view: Some(&view),
-            outdb_uri: data.is_none().then_some("file:///tmp/foo.tif"),
-            outdb_format: data.is_none().then_some("mock"),
+            chunk: data
+                .is_none()
+                .then(|| BandChunk::whole_object("file:///tmp/foo.tif")),
+            codecs: data.is_none().then_some(r#"["mock"]"#),
             ..StartBandArgs::new(&["y", "x"], &[4, 8], BandDataType::UInt8)
         })
         .unwrap();
@@ -1249,15 +1521,11 @@ mod tests {
         // output band must keep the band's view over the full bytes.
         let input = build_viewed_input(None);
         let loader: Arc<RecordingLoader> = Arc::new(RecordingLoader::default());
-        let reg = registry_with(loader.clone());
+        let reg: Arc<dyn ChunkCodec> = loader.clone();
 
-        let out = ensure_loaded(
-            &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
-            &NoChunkCache,
-        )
-        .await
-        .unwrap();
+        let out = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &NoChunkCache)
+            .await
+            .unwrap();
 
         let out_struct = out.as_any().downcast_ref::<StructArray>().unwrap();
         let out_rasters = RasterStructArray::try_new(out_struct).unwrap();
@@ -1267,6 +1535,8 @@ mod tests {
         assert_eq!(band.raw_source_shape(), &[4, 8]);
         assert_eq!(band.view(), &row1_view());
         assert!(band.is_indb());
+        // The chunk still describes the band.
+        assert_eq!(band.chunk().unwrap().uri, Some("file:///tmp/foo.tif"));
         // Full source bytes were kept; the view selects row 1 of them.
         let full: Vec<u8> = (0..32).collect();
         assert_eq!(band.nd_buffer().unwrap().buffer, full.as_slice());
@@ -1286,40 +1556,29 @@ mod tests {
         #[derive(Debug)]
         struct ResolvingLoader;
         #[async_trait]
-        impl AsyncRasterLoader for ResolvingLoader {
+        impl ChunkCodec for ResolvingLoader {
             fn name(&self) -> &str {
                 "resolving"
             }
-            fn supports_format(&self, _format: Option<&str>) -> bool {
-                true
-            }
-            async fn load(
+            async fn decode(
                 &self,
-                reqs: &[&RasterLoadRequest],
-            ) -> Result<Vec<RasterLoadResult>, arrow_schema::ArrowError> {
-                Ok(reqs
-                    .iter()
-                    .map(|req| {
-                        let visible = req.view.visible_shape();
-                        RasterLoadResult {
-                            bytes: Buffer::from_vec((100u8..108).collect()),
-                            view: ViewEntries::identity_for_shape(&visible),
-                            source_shape: visible,
-                        }
-                    })
-                    .collect())
+                req: &ChunkLoadRequest<'_>,
+                _chunk: FetchedChunk,
+            ) -> Result<RasterLoadResult, arrow_schema::ArrowError> {
+                let visible = req.view.visible_shape();
+                Ok(RasterLoadResult {
+                    bytes: Buffer::from_vec((100u8..108).collect()),
+                    view: ViewEntries::identity_for_shape(&visible),
+                    source_shape: visible,
+                })
             }
         }
 
         let input = build_viewed_input(None);
-        let reg = registry_with(Arc::new(ResolvingLoader));
-        let out = ensure_loaded(
-            &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
-            &NoChunkCache,
-        )
-        .await
-        .unwrap();
+        let reg: Arc<dyn ChunkCodec> = Arc::new(ResolvingLoader);
+        let out = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &NoChunkCache)
+            .await
+            .unwrap();
 
         let out_struct = out.as_any().downcast_ref::<StructArray>().unwrap();
         let out_rasters = RasterStructArray::try_new(out_struct).unwrap();
@@ -1332,6 +1591,42 @@ mod tests {
             band.nd_buffer().unwrap().as_contiguous().unwrap(),
             &(100u8..108).collect::<Vec<u8>>()[..]
         );
+        // The chunk under the new shape and view would be other pixels.
+        assert!(band.chunk().is_none());
+        assert!(band.codecs().is_none());
+
+        // The same when the resolved view covers the source in another
+        // order, which leaves the shape as it was.
+        let reversed = ViewEntries::new(vec![ViewEntry {
+            source_axis: 0,
+            start: 7,
+            step: -1,
+            steps: 8,
+        }]);
+        let mut b = RasterBuilder::new(1);
+        b.start_raster_nd(&[0.0, 1.0, 0.0, 0.0, 0.0, -1.0], &["x"], &[8], None)
+            .unwrap();
+        b.start_band(StartBandArgs {
+            view: Some(&reversed),
+            chunk: Some(BandChunk::whole_object("file:///tmp/foo.tif")),
+            codecs: Some(r#"["mock"]"#),
+            ..StartBandArgs::new(&["x"], &[8], BandDataType::UInt8)
+        })
+        .unwrap();
+        b.band_data_writer().append_value([]);
+        b.finish_band().unwrap();
+        b.finish_raster().unwrap();
+        let input: ArrayRef = Arc::new(b.finish().unwrap());
+        let out = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &NoChunkCache)
+            .await
+            .unwrap();
+        let out_rasters =
+            RasterStructArray::try_new(out.as_any().downcast_ref::<StructArray>().unwrap())
+                .unwrap();
+        let r = out_rasters.get(0).unwrap();
+        let band = r.band(0).unwrap();
+        assert_eq!(band.raw_source_shape(), &[8]);
+        assert!(band.chunk().is_none());
     }
 
     #[tokio::test]
@@ -1348,15 +1643,11 @@ mod tests {
             band.nd_buffer().unwrap().buffer.as_ptr()
         };
         let loader: Arc<RecordingLoader> = Arc::new(RecordingLoader::default());
-        let reg = registry_with(loader.clone());
+        let reg: Arc<dyn ChunkCodec> = loader.clone();
 
-        let out = ensure_loaded(
-            &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
-            &NoChunkCache,
-        )
-        .await
-        .unwrap();
+        let out = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &NoChunkCache)
+            .await
+            .unwrap();
 
         let out_struct = out.as_any().downcast_ref::<StructArray>().unwrap();
         let out_rasters = RasterStructArray::try_new(out_struct).unwrap();
@@ -1385,8 +1676,8 @@ mod tests {
             .unwrap();
         b.start_band(StartBandArgs {
             name: Some("band0"),
-            outdb_uri: Some("file:///tmp/foo.tif"),
-            outdb_format: Some("mock"),
+            chunk: Some(BandChunk::whole_object("file:///tmp/foo.tif")),
+            codecs: Some(r#"["mock"]"#),
             ..StartBandArgs::new(&["y", "x"], &[2, 3], BandDataType::UInt8)
         })
         .unwrap();
@@ -1397,16 +1688,12 @@ mod tests {
         let input_struct = b.finish().unwrap();
         let input: ArrayRef = Arc::new(input_struct);
 
-        let loader_dyn: Arc<dyn AsyncRasterLoader> = Arc::new(RecordingLoader::default());
-        let reg = registry_with(loader_dyn);
+        let loader_dyn: Arc<dyn ChunkCodec> = Arc::new(RecordingLoader::default());
+        let reg: Arc<dyn ChunkCodec> = loader_dyn;
 
-        let out = ensure_loaded(
-            &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
-            &NoChunkCache,
-        )
-        .await
-        .unwrap();
+        let out = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &NoChunkCache)
+            .await
+            .unwrap();
 
         assert_eq!(out.len(), 2);
         assert!(!out.is_null(0));
@@ -1420,51 +1707,43 @@ mod tests {
     #[derive(Debug)]
     struct MarkerLoader {
         name: String,
-        formats: Vec<String>,
-        calls: Mutex<Vec<Vec<String>>>,
+        /// The chunk URI of each band decoded, in decode order.
+        calls: Mutex<Vec<String>>,
     }
 
     impl MarkerLoader {
-        fn new(name: &str, formats: &[&str]) -> Self {
+        fn new(name: &str) -> Self {
             Self {
                 name: name.to_string(),
-                formats: formats.iter().map(|s| s.to_string()).collect(),
                 calls: Mutex::default(),
             }
         }
 
         fn marker(uri: &str) -> u8 {
-            uri.rsplit('#').next().unwrap().parse().unwrap()
+            uri.rsplit('/').next().unwrap().parse().unwrap()
         }
     }
 
     #[async_trait]
-    impl AsyncRasterLoader for MarkerLoader {
+    impl ChunkCodec for MarkerLoader {
         fn name(&self) -> &str {
             &self.name
         }
-        fn supports_format(&self, format: Option<&str>) -> bool {
-            format.is_some_and(|f| self.formats.iter().any(|x| x == f))
-        }
-        async fn load(
+        async fn decode(
             &self,
-            reqs: &[&RasterLoadRequest],
-        ) -> Result<Vec<RasterLoadResult>, arrow_schema::ArrowError> {
+            req: &ChunkLoadRequest<'_>,
+            _chunk: FetchedChunk,
+        ) -> Result<RasterLoadResult, arrow_schema::ArrowError> {
             self.calls
                 .lock()
                 .unwrap()
-                .push(reqs.iter().map(|r| r.uri.to_string()).collect());
-            Ok(reqs
-                .iter()
-                .map(|req| {
-                    let elements: i64 = req.source_shape.iter().product();
-                    let len = elements as usize * req.data_type.byte_size();
-                    RasterLoadResult::unresolved(
-                        Buffer::from_vec(vec![Self::marker(req.uri); len]),
-                        req,
-                    )
-                })
-                .collect())
+                .push(req.chunk.uri.unwrap().to_string());
+            let elements: i64 = req.source_shape.iter().product();
+            let len = elements as usize * req.data_type.byte_size();
+            Ok(unresolved(
+                Buffer::from_vec(vec![Self::marker(req.chunk.uri.unwrap()); len]),
+                req,
+            ))
         }
     }
 
@@ -1475,7 +1754,7 @@ mod tests {
 
     fn outdb(format: &str, marker: u8) -> BandSpec {
         BandSpec::OutDb {
-            uri: format!("mock://{format}#{marker}"),
+            uri: format!("mock://{format}/{marker}"),
             format: format.to_string(),
         }
     }
@@ -1504,10 +1783,11 @@ mod tests {
                         b.band_data_writer().append_value(pixels);
                     }
                     BandSpec::OutDb { uri, format } => {
+                        let codecs = format!(r#"["{format}"]"#);
                         b.start_band(StartBandArgs {
                             name: Some(&name),
-                            outdb_uri: Some(uri),
-                            outdb_format: Some(format),
+                            chunk: Some(BandChunk::whole_object(uri)),
+                            codecs: Some(&codecs),
                             ..base
                         })
                         .unwrap();
@@ -1530,7 +1810,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ensure_loaded_issues_one_load_per_loader_for_the_whole_batch() {
+    async fn ensure_loaded_decodes_every_band_of_the_batch_once() {
         // 3 rows × 2 OutDb bands of one format → exactly one load() carrying
         // all 6 requests in (row, band) order.
         let input = build_rows(&[
@@ -1538,31 +1818,22 @@ mod tests {
             Some(vec![outdb("mock", 3), outdb("mock", 4)]),
             Some(vec![outdb("mock", 5), outdb("mock", 6)]),
         ]);
-        let loader = Arc::new(MarkerLoader::new("marker", &["mock"]));
-        let reg = registry_with(loader.clone());
+        let loader = Arc::new(MarkerLoader::new("marker"));
+        let reg: Arc<dyn ChunkCodec> = loader.clone();
 
-        let out = ensure_loaded(
-            &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
-            &NoChunkCache,
-        )
-        .await
-        .unwrap();
+        let out = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &NoChunkCache)
+            .await
+            .unwrap();
 
-        let calls = loader.calls.lock().unwrap();
+        let mut calls = loader.calls.lock().unwrap().clone();
+        calls.sort();
         assert_eq!(
-            calls.len(),
-            1,
-            "expected one bundled load(), got {}",
-            calls.len()
-        );
-        assert_eq!(
-            calls[0],
+            calls,
             (1..=6)
-                .map(|m| format!("mock://mock#{m}"))
-                .collect::<Vec<_>>()
+                .map(|m| format!("mock://mock/{m}"))
+                .collect::<Vec<_>>(),
+            "every band is decoded once"
         );
-        drop(calls);
         for (r, b, m) in [
             (0, 0, 1u8),
             (0, 1, 2),
@@ -1588,38 +1859,35 @@ mod tests {
             Some(vec![outdb("b", 3), outdb("a", 4)]),
             Some(vec![outdb("c", 5)]),
         ]);
-        let alpha = Arc::new(MarkerLoader::new("alpha", &["a", "c"]));
-        let beta = Arc::new(MarkerLoader::new("beta", &["b"]));
-        let mut reg = RasterLoaderRegistry::new();
-        reg.register(alpha.clone());
-        reg.register(beta.clone());
-
+        // `alpha` decodes codecs "a" and "c", `beta` codec "b".
+        let alpha = Arc::new(MarkerLoader::new("alpha"));
+        let beta = Arc::new(MarkerLoader::new("beta"));
         let mut lookups = 0usize;
         let out = ensure_loaded(
             &input,
-            |fmt| {
+            |codecs| {
                 lookups += 1;
-                reg.get_or_error(fmt)
+                let codec: Arc<dyn ChunkCodec> = if codecs.contains(r#""b""#) {
+                    beta.clone()
+                } else {
+                    alpha.clone()
+                };
+                Ok(codec)
             },
+            &test_io(),
             &NoChunkCache,
         )
         .await
         .unwrap();
 
         assert_eq!(lookups, 3, "each distinct format resolves once per call");
-        assert_eq!(
-            *alpha.calls.lock().unwrap(),
-            vec![vec![
-                "mock://a#1".to_string(),
-                "mock://a#4".to_string(),
-                "mock://c#5".to_string()
-            ]],
-            "two formats resolving to one loader must share a single load()"
-        );
-        assert_eq!(
-            *beta.calls.lock().unwrap(),
-            vec![vec!["mock://b#2".to_string(), "mock://b#3".to_string()]]
-        );
+        let sorted = |codec: &MarkerLoader| {
+            let mut calls = codec.calls.lock().unwrap().clone();
+            calls.sort();
+            calls
+        };
+        assert_eq!(sorted(&alpha), ["mock://a/1", "mock://a/4", "mock://c/5"]);
+        assert_eq!(sorted(&beta), ["mock://b/2", "mock://b/3"]);
         assert!(out.is_null(1));
         for (r, b, m) in [(0, 0, 1u8), (0, 1, 2), (2, 0, 3), (2, 1, 4), (3, 0, 5)] {
             assert_eq!(band_bytes(&out, r, b), vec![m; 6], "raster {r} band {b}");
@@ -1634,99 +1902,45 @@ mod tests {
             outdb("mock", 9),
             BandSpec::InDb(pixels.clone()),
         ])]);
-        let loader = Arc::new(MarkerLoader::new("marker", &["mock"]));
-        let reg = registry_with(loader.clone());
+        let loader = Arc::new(MarkerLoader::new("marker"));
+        let reg: Arc<dyn ChunkCodec> = loader.clone();
 
-        let out = ensure_loaded(
-            &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
-            &NoChunkCache,
-        )
-        .await
-        .unwrap();
+        let out = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &NoChunkCache)
+            .await
+            .unwrap();
 
-        assert_eq!(
-            *loader.calls.lock().unwrap(),
-            vec![vec!["mock://mock#9".to_string()]]
-        );
+        assert_eq!(*loader.calls.lock().unwrap(), ["mock://mock/9"]);
         assert_eq!(band_bytes(&out, 0, 0), pixels);
         assert_eq!(band_bytes(&out, 0, 1), vec![9u8; 6]);
         assert_eq!(band_bytes(&out, 0, 2), pixels);
     }
 
     #[tokio::test]
-    async fn ensure_loaded_rejects_loader_returning_wrong_result_count() {
-        #[derive(Debug)]
-        struct ExtraResultLoader;
-        #[async_trait]
-        impl AsyncRasterLoader for ExtraResultLoader {
-            fn name(&self) -> &str {
-                "extra"
-            }
-            fn supports_format(&self, _format: Option<&str>) -> bool {
-                true
-            }
-            async fn load(
-                &self,
-                reqs: &[&RasterLoadRequest],
-            ) -> Result<Vec<RasterLoadResult>, arrow_schema::ArrowError> {
-                // One result too many.
-                Ok(reqs
-                    .iter()
-                    .chain(reqs.iter().take(1))
-                    .map(|req| RasterLoadResult::unresolved(Buffer::from_vec(vec![0u8; 6]), req))
-                    .collect())
-            }
-        }
-
-        let input = build_rows(&[Some(vec![outdb("mock", 1)])]);
-        let reg = registry_with(Arc::new(ExtraResultLoader));
-        let err = ensure_loaded(
-            &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
-            &NoChunkCache,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(
-            err.contains("returned 2 result(s) for 1 request(s)"),
-            "{err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn ensure_loaded_names_loader_and_request_count_on_load_failure() {
+    async fn ensure_loaded_names_codec_and_request_count_on_load_failure() {
         #[derive(Debug)]
         struct FailingLoader;
         #[async_trait]
-        impl AsyncRasterLoader for FailingLoader {
+        impl ChunkCodec for FailingLoader {
             fn name(&self) -> &str {
                 "failing"
             }
-            fn supports_format(&self, _format: Option<&str>) -> bool {
-                true
-            }
-            async fn load(
+            async fn decode(
                 &self,
-                _reqs: &[&RasterLoadRequest],
-            ) -> Result<Vec<RasterLoadResult>, arrow_schema::ArrowError> {
+                _req: &ChunkLoadRequest<'_>,
+                _chunk: FetchedChunk,
+            ) -> Result<RasterLoadResult, arrow_schema::ArrowError> {
                 Err(arrow_schema::ArrowError::ExternalError("boom".into()))
             }
         }
 
         let input = build_rows(&[Some(vec![outdb("mock", 1)]), Some(vec![outdb("mock", 2)])]);
-        let reg = registry_with(Arc::new(FailingLoader));
-        let err = ensure_loaded(
-            &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
-            &NoChunkCache,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
+        let reg: Arc<dyn ChunkCodec> = Arc::new(FailingLoader);
+        let err = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &NoChunkCache)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(
-            err.contains("loader 'failing' failed loading 2 band(s)") && err.contains("boom"),
+            err.contains("codec 'failing' failed loading 2 band(s)") && err.contains("boom"),
             "{err}"
         );
     }
@@ -1762,8 +1976,8 @@ mod tests {
             .unwrap();
         b.start_band(StartBandArgs {
             view: Some(&view),
-            outdb_uri: Some("file:///tmp/cube.zarr"),
-            outdb_format: Some("mock"),
+            chunk: Some(BandChunk::whole_object("file:///tmp/cube.zarr")),
+            codecs: Some(r#"["mock"]"#),
             ..StartBandArgs::new(&["t", "y", "x"], &[3, 1, 8], BandDataType::UInt8)
         })
         .unwrap();
@@ -1775,37 +1989,28 @@ mod tests {
         #[derive(Debug)]
         struct IdentityViewLoader;
         #[async_trait]
-        impl AsyncRasterLoader for IdentityViewLoader {
+        impl ChunkCodec for IdentityViewLoader {
             fn name(&self) -> &str {
                 "identity-view"
             }
-            fn supports_format(&self, _format: Option<&str>) -> bool {
-                true
-            }
-            async fn load(
+            async fn decode(
                 &self,
-                reqs: &[&RasterLoadRequest],
-            ) -> Result<Vec<RasterLoadResult>, arrow_schema::ArrowError> {
-                Ok(reqs
-                    .iter()
-                    .map(|req| RasterLoadResult {
-                        bytes: Buffer::from_vec(vec![0u8; 24]),
-                        source_shape: req.source_shape.to_vec(),
-                        view: ViewEntries::identity_for_shape(req.source_shape),
-                    })
-                    .collect())
+                req: &ChunkLoadRequest<'_>,
+                _chunk: FetchedChunk,
+            ) -> Result<RasterLoadResult, arrow_schema::ArrowError> {
+                Ok(RasterLoadResult {
+                    bytes: Buffer::from_vec(vec![0u8; 24]),
+                    source_shape: req.source_shape.to_vec(),
+                    view: ViewEntries::identity_for_shape(req.source_shape),
+                })
             }
         }
 
-        let reg = registry_with(Arc::new(IdentityViewLoader));
-        let err = ensure_loaded(
-            &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
-            &NoChunkCache,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
+        let reg: Arc<dyn ChunkCodec> = Arc::new(IdentityViewLoader);
+        let err = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &NoChunkCache)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("visible shape [3, 1, 8], expected [1, 1, 8]"),
             "{err}"
@@ -1836,8 +2041,8 @@ mod tests {
             .unwrap();
         b.start_band(StartBandArgs {
             view: Some(&transposed),
-            outdb_uri: Some("file:///tmp/foo.tif"),
-            outdb_format: Some("mock"),
+            chunk: Some(BandChunk::whole_object("file:///tmp/foo.tif")),
+            codecs: Some(r#"["mock"]"#),
             ..StartBandArgs::new(&["x", "y"], &[4, 8], BandDataType::UInt8)
         })
         .unwrap();
@@ -1847,14 +2052,10 @@ mod tests {
         let input: ArrayRef = Arc::new(b.finish().unwrap());
 
         let loader: Arc<RecordingLoader> = Arc::new(RecordingLoader::default());
-        let reg = registry_with(loader.clone());
-        let out = ensure_loaded(
-            &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
-            &NoChunkCache,
-        )
-        .await
-        .unwrap();
+        let reg: Arc<dyn ChunkCodec> = loader.clone();
+        let out = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &NoChunkCache)
+            .await
+            .unwrap();
 
         let seen = loader.seen.lock().unwrap();
         assert_eq!(seen[0].1, vec![4, 8]);
@@ -1903,14 +2104,10 @@ mod tests {
     async fn ensure_loaded_handles_an_empty_batch() {
         let input: ArrayRef = Arc::new(RasterBuilder::new(0).finish().unwrap());
         let loader: Arc<RecordingLoader> = Arc::new(RecordingLoader::default());
-        let reg = registry_with(loader.clone());
-        let out = ensure_loaded(
-            &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
-            &NoChunkCache,
-        )
-        .await
-        .unwrap();
+        let reg: Arc<dyn ChunkCodec> = loader.clone();
+        let out = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &NoChunkCache)
+            .await
+            .unwrap();
         assert_eq!(out.len(), 0);
         assert!(loader.seen.lock().unwrap().is_empty());
     }
@@ -1923,14 +2120,10 @@ mod tests {
         b.finish_raster().unwrap();
         let input: ArrayRef = Arc::new(b.finish().unwrap());
         let loader: Arc<RecordingLoader> = Arc::new(RecordingLoader::default());
-        let reg = registry_with(loader.clone());
-        let out = ensure_loaded(
-            &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
-            &NoChunkCache,
-        )
-        .await
-        .unwrap();
+        let reg: Arc<dyn ChunkCodec> = loader.clone();
+        let out = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &NoChunkCache)
+            .await
+            .unwrap();
         let out_struct = out.as_any().downcast_ref::<StructArray>().unwrap();
         let out_rasters = RasterStructArray::try_new(out_struct).unwrap();
         assert_eq!(out_rasters.len(), 1);
@@ -1961,8 +2154,8 @@ mod tests {
             .unwrap();
             b.start_band(StartBandArgs {
                 name: Some("band0"),
-                outdb_uri: Some(uri),
-                outdb_format: Some("mock"),
+                chunk: Some(BandChunk::whole_object(uri)),
+                codecs: Some(r#"["mock"]"#),
                 ..StartBandArgs::new(&["y", "x"], source_shape, dtype)
             })
             .unwrap();
@@ -1988,13 +2181,13 @@ mod tests {
     async fn ensure_loaded_serves_repeated_requests_from_the_cache() {
         let input = build_outdb_rows(&["mock://a"], &[4, 8]);
         let loader: Arc<RecordingLoader> = Arc::new(RecordingLoader::default());
-        let reg = registry_with(loader.clone());
+        let reg: Arc<dyn ChunkCodec> = loader.clone();
         let cache = InMemoryChunkCache::new(1 << 20);
 
-        let first = ensure_loaded(&input, |fmt| reg.read().unwrap().get_or_error(fmt), &cache)
+        let first = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &cache)
             .await
             .unwrap();
-        let second = ensure_loaded(&input, |fmt| reg.read().unwrap().get_or_error(fmt), &cache)
+        let second = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &cache)
             .await
             .unwrap();
 
@@ -2023,15 +2216,11 @@ mod tests {
         // loader once and share one buffer, cache or not.
         let input = build_outdb_rows(&["mock://a", "mock://a", "mock://b"], &[4, 8]);
         let loader: Arc<RecordingLoader> = Arc::new(RecordingLoader::default());
-        let reg = registry_with(loader.clone());
+        let reg: Arc<dyn ChunkCodec> = loader.clone();
 
-        let out = ensure_loaded(
-            &input,
-            |fmt| reg.read().unwrap().get_or_error(fmt),
-            &NoChunkCache,
-        )
-        .await
-        .unwrap();
+        let out = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &NoChunkCache)
+            .await
+            .unwrap();
 
         let seen: Vec<String> = loader
             .seen
@@ -2076,8 +2265,8 @@ mod tests {
             b.start_band(StartBandArgs {
                 name: Some("band0"),
                 view: Some(view),
-                outdb_uri: Some("mock://v"),
-                outdb_format: Some("mock"),
+                chunk: Some(BandChunk::whole_object("mock://v")),
+                codecs: Some(r#"["mock"]"#),
                 ..StartBandArgs::new(&["y", "x"], &[4, 8], BandDataType::UInt8)
             })
             .unwrap();
@@ -2096,10 +2285,10 @@ mod tests {
         // source bytes.
         let input = build_viewed_rows(&[row1_view(), row2_view()]);
         let loader: Arc<RecordingLoader> = Arc::new(RecordingLoader::default());
-        let reg = registry_with(loader.clone());
+        let reg: Arc<dyn ChunkCodec> = loader.clone();
         let cache = InMemoryChunkCache::new(1 << 20);
 
-        ensure_loaded(&input, |fmt| reg.read().unwrap().get_or_error(fmt), &cache)
+        ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &cache)
             .await
             .unwrap();
         assert_eq!(
@@ -2109,7 +2298,7 @@ mod tests {
         );
         assert_eq!(cache.stats().inserts, 1, "one chunk behind both views");
 
-        let out = ensure_loaded(&input, |fmt| reg.read().unwrap().get_or_error(fmt), &cache)
+        let out = ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &cache)
             .await
             .unwrap();
         assert_eq!(
@@ -2147,38 +2336,31 @@ mod tests {
             calls: Mutex<usize>,
         }
         #[async_trait]
-        impl AsyncRasterLoader for ResolvingLoader {
+        impl ChunkCodec for ResolvingLoader {
             fn name(&self) -> &str {
                 "resolving"
             }
-            fn supports_format(&self, _format: Option<&str>) -> bool {
-                true
-            }
-            async fn load(
+            async fn decode(
                 &self,
-                reqs: &[&RasterLoadRequest],
-            ) -> Result<Vec<RasterLoadResult>, arrow_schema::ArrowError> {
+                req: &ChunkLoadRequest<'_>,
+                _chunk: FetchedChunk,
+            ) -> Result<RasterLoadResult, arrow_schema::ArrowError> {
                 *self.calls.lock().unwrap() += 1;
-                Ok(reqs
-                    .iter()
-                    .map(|req| {
-                        let visible = req.view.visible_shape();
-                        RasterLoadResult {
-                            bytes: Buffer::from_vec((100u8..108).collect()),
-                            view: ViewEntries::identity_for_shape(&visible),
-                            source_shape: visible,
-                        }
-                    })
-                    .collect())
+                let visible = req.view.visible_shape();
+                Ok(RasterLoadResult {
+                    bytes: Buffer::from_vec((100u8..108).collect()),
+                    view: ViewEntries::identity_for_shape(&visible),
+                    source_shape: visible,
+                })
             }
         }
 
         let input = build_viewed_input(None);
         let loader = Arc::new(ResolvingLoader::default());
-        let reg = registry_with(loader.clone());
+        let reg: Arc<dyn ChunkCodec> = loader.clone();
         let cache = InMemoryChunkCache::new(1 << 20);
         for _ in 0..2 {
-            ensure_loaded(&input, |fmt| reg.read().unwrap().get_or_error(fmt), &cache)
+            ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &cache)
                 .await
                 .unwrap();
         }
@@ -2218,12 +2400,12 @@ mod tests {
     async fn ensure_loaded_keeps_one_entry_per_data_type_for_a_uri() {
         // Same URI, two dtypes: two keys, two loads, two entries.
         let loader: Arc<RecordingLoader> = Arc::new(RecordingLoader::default());
-        let reg = registry_with(loader.clone());
+        let reg: Arc<dyn ChunkCodec> = loader.clone();
         let cache = InMemoryChunkCache::new(1 << 20);
         for dtype in [BandDataType::UInt8, BandDataType::UInt16] {
             let input = build_outdb_rows_typed(&["mock://a"], &[4, 8], dtype);
             for _ in 0..2 {
-                ensure_loaded(&input, |fmt| reg.read().unwrap().get_or_error(fmt), &cache)
+                ensure_loaded(&input, |_| Ok(Arc::clone(&reg)), &test_io(), &cache)
                     .await
                     .unwrap();
             }
@@ -2236,12 +2418,12 @@ mod tests {
     #[tokio::test]
     async fn ensure_loaded_ignores_the_cache_for_indb_bands_and_null_rows() {
         let loader: Arc<RecordingLoader> = Arc::new(RecordingLoader::default());
-        let reg = registry_with(loader.clone());
+        let reg: Arc<dyn ChunkCodec> = loader.clone();
         let cache = InMemoryChunkCache::new(1 << 20);
 
         let data: Vec<u8> = (0..32).collect();
         let indb: ArrayRef = Arc::new(build_indb_input(&[4, 8], &data));
-        let out = ensure_loaded(&indb, |fmt| reg.read().unwrap().get_or_error(fmt), &cache)
+        let out = ensure_loaded(&indb, |_| Ok(Arc::clone(&reg)), &test_io(), &cache)
             .await
             .unwrap();
         assert_eq!(band_bytes_and_ptr(&out, 0).0, data);
@@ -2249,7 +2431,7 @@ mod tests {
         let mut b = RasterBuilder::new(1);
         b.append_null().unwrap();
         let nulls: ArrayRef = Arc::new(b.finish().unwrap());
-        let out = ensure_loaded(&nulls, |fmt| reg.read().unwrap().get_or_error(fmt), &cache)
+        let out = ensure_loaded(&nulls, |_| Ok(Arc::clone(&reg)), &test_io(), &cache)
             .await
             .unwrap();
         assert!(out.is_null(0));
@@ -2265,9 +2447,9 @@ mod tests {
         registry: Arc<RwLock<RasterLoaderRegistry>>,
     ) -> ScalarFunctionArgs {
         let mut config = ConfigOptions::default();
-        config
-            .extensions
-            .insert(RasterLoaderConfig::from_handle(registry));
+        config.extensions.insert(
+            RasterLoaderConfig::from_handle(registry).with_object_stores(any_object_stores()),
+        );
         let field: FieldRef = Arc::new(
             sedona_schema::datatypes::SedonaType::Raster
                 .to_storage_field("rast", true)
@@ -2330,26 +2512,21 @@ mod tests {
             gate: Mutex<Option<oneshot::Receiver<()>>>,
         }
         #[async_trait]
-        impl AsyncRasterLoader for GatedLoader {
+        impl ChunkCodec for GatedLoader {
             fn name(&self) -> &str {
                 "gated"
             }
-            fn supports_format(&self, _format: Option<&str>) -> bool {
-                true
-            }
-            async fn load(
+            async fn decode(
                 &self,
-                reqs: &[&RasterLoadRequest],
-            ) -> Result<Vec<RasterLoadResult>, arrow_schema::ArrowError> {
+                req: &ChunkLoadRequest<'_>,
+                _chunk: FetchedChunk,
+            ) -> Result<RasterLoadResult, arrow_schema::ArrowError> {
                 let started = self.started.lock().unwrap().take().expect("one load");
                 let gate = self.gate.lock().unwrap().take().expect("one load");
                 let _ = started.send(());
                 gate.await
                     .map_err(|_| arrow_schema::ArrowError::ExternalError("gate dropped".into()))?;
-                Ok(reqs
-                    .iter()
-                    .map(|req| RasterLoadResult::unresolved(Buffer::from_vec(vec![0u8; 6]), req))
-                    .collect())
+                Ok(unresolved(Buffer::from_vec(vec![0u8; 6]), req))
             }
         }
 
@@ -2416,17 +2593,15 @@ mod tests {
         #[derive(Debug)]
         struct FailingLoader;
         #[async_trait]
-        impl AsyncRasterLoader for FailingLoader {
+        impl ChunkCodec for FailingLoader {
             fn name(&self) -> &str {
                 "failing"
             }
-            fn supports_format(&self, _format: Option<&str>) -> bool {
-                true
-            }
-            async fn load(
+            async fn decode(
                 &self,
-                _reqs: &[&RasterLoadRequest],
-            ) -> Result<Vec<RasterLoadResult>, arrow_schema::ArrowError> {
+                _req: &ChunkLoadRequest<'_>,
+                _chunk: FetchedChunk,
+            ) -> Result<RasterLoadResult, arrow_schema::ArrowError> {
                 Err(arrow_schema::ArrowError::ExternalError("boom".into()))
             }
         }
@@ -2435,6 +2610,6 @@ mod tests {
             .invoke_with_args(scalar_args(input, registry_with(Arc::new(FailingLoader))))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("loader 'failing' failed"), "{err}");
+        assert!(err.contains("codec 'failing' failed"), "{err}");
     }
 }
