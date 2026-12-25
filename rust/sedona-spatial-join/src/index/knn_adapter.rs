@@ -21,6 +21,7 @@ use geo::{Centroid, Distance, Euclidean, Haversine};
 use geo_types::{Geometry, Point, Polygon};
 use sedona_expr::statistics::GeoStatistics;
 use sedona_geo::to_geo::item_to_geometry;
+use wkb::reader::GeometryType;
 
 use crate::evaluated_batch::EvaluatedBatch;
 
@@ -31,6 +32,8 @@ pub(crate) struct KnnComponents {
     geometry_cache: Vec<OnceCell<Geometry<f64>>>,
     /// Estimated memory usage for decoded geometries
     estimated_memory_usage: usize,
+    /// True when every non-null indexed geometry is a `Point`.
+    all_points: bool,
 }
 
 /// Heap bytes of the eagerly-allocated `geometry_cache` backbone: one `OnceCell`
@@ -51,16 +54,25 @@ impl KnnComponents {
         // Pre-allocate OnceCell vector
         let geometry_cache = (0..cache_size).map(|_| OnceCell::new()).collect();
         let mut total_wkb_size = 0;
+        let mut all_points = true;
         for batch in indexed_batches {
             for wkb in batch.geom_array.wkbs().iter().flatten() {
                 total_wkb_size += wkb.buf().len();
+                if all_points {
+                    all_points = wkb.geometry_type() == GeometryType::Point;
+                }
             }
         }
 
         Ok(Self {
             geometry_cache,
             estimated_memory_usage: total_wkb_size + cache_backbone_bytes(cache_size),
+            all_points,
         })
+    }
+
+    pub fn is_point_only(&self) -> bool {
+        self.all_points
     }
 
     /// Estimate the maximum memory usage for decoded geometries based on statistics
@@ -96,6 +108,10 @@ impl<'a> SedonaKnnAdapter<'a> {
             data_id_to_batch_pos,
             knn_components,
         }
+    }
+
+    pub fn is_point_only(&self) -> bool {
+        self.knn_components.is_point_only()
     }
 
     /// Get geometry for the given item index with lock-free caching
@@ -212,11 +228,23 @@ fn point_to_polygon_rings_distance(p: Point<f64>, polygon: &Polygon<f64>) -> f64
 /// Euclidean distance from a point to an axis-aligned box. This is the exact distance and
 /// much cheaper than wrapping the box as a [`Geometry::Rect`] and using the generic
 /// geometry distance.
+#[inline(always)]
 pub(crate) fn euclidean_point_to_box_distance(p: Point<f64>, bbox: [f64; 4]) -> f64 {
     let [min_x, min_y, max_x, max_y] = bbox;
     let dx = axis_dist(p.x(), min_x, max_x);
     let dy = axis_dist(p.y(), min_y, max_y);
-    (dx * dx + dy * dy).sqrt()
+    if dx == 0.0 {
+        return dy;
+    }
+    if dy == 0.0 {
+        return dx;
+    }
+    let d2 = dx * dx + dy * dy;
+    if d2.is_finite() && d2 >= f64::MIN_POSITIVE {
+        d2.sqrt()
+    } else {
+        dx.hypot(dy)
+    }
 }
 
 fn axis_dist(v: f64, min: f64, max: f64) -> f64 {
@@ -295,6 +323,53 @@ mod tests {
         let n = 1000;
         let components = KnnComponents::new(n, &[]).unwrap();
         assert_eq!(components.estimated_memory_usage(), n * slot);
+        assert!(components.is_point_only());
+    }
+
+    #[test]
+    fn knn_components_is_point_only() {
+        use crate::operand_evaluator::EvaluatedGeometryArray;
+        use arrow_array::RecordBatch;
+        use arrow_schema::{DataType, Field, Schema};
+        use sedona_schema::datatypes::WKB_GEOMETRY;
+        use sedona_testing::create::create_array;
+        use std::sync::Arc;
+
+        let make_batch = |wkts: &[Option<&str>]| {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "geom",
+                DataType::Binary,
+                true,
+            )]));
+            let geom_array =
+                EvaluatedGeometryArray::try_new(create_array(wkts, &WKB_GEOMETRY), &WKB_GEOMETRY)
+                    .unwrap();
+            EvaluatedBatch {
+                batch: RecordBatch::new_empty(schema),
+                geom_array,
+            }
+        };
+
+        let points = make_batch(&[
+            Some("POINT (1 2)"),
+            None,
+            Some("POINT Z (3 4 5)"),
+            Some("POINT EMPTY"),
+        ]);
+        assert!(KnnComponents::new(4, &[points]).unwrap().is_point_only());
+
+        let nulls = make_batch(&[None, None]);
+        assert!(KnnComponents::new(2, &[nulls]).unwrap().is_point_only());
+
+        let mixed = make_batch(&[Some("POINT (1 2)"), Some("LINESTRING (0 0, 1 1)")]);
+        assert!(!KnnComponents::new(2, &[mixed]).unwrap().is_point_only());
+
+        let multipoint = make_batch(&[Some("MULTIPOINT ((1 2), (3 4))")]);
+        assert!(
+            !KnnComponents::new(1, &[multipoint])
+                .unwrap()
+                .is_point_only()
+        );
     }
 
     #[test]
@@ -433,6 +508,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn euclidean_point_to_box_distance_extreme_cases() {
+        // Large and tiny box coordinates that overflow/underflow dx^2 + dy^2 in point-to-box distance
+        let big_box = [1e200, 1e200, 2e200, 2e200];
+        let p = Point::new(0.0, 0.0);
+        assert_eq!(
+            euclidean_point_to_box_distance(p, big_box),
+            1e200_f64.hypot(1e200)
+        );
+        let tiny_box = [1e-200, 1e-200, 2e-200, 2e-200];
+        assert_eq!(
+            euclidean_point_to_box_distance(p, tiny_box),
+            1e-200_f64.hypot(1e-200)
+        );
     }
 
     #[test]

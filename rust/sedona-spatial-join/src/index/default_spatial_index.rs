@@ -16,6 +16,9 @@
 // under the License.
 
 use std::{
+    cell::RefCell,
+    cmp::Ordering as CmpOrdering,
+    collections::BinaryHeap,
     ops::Range,
     sync::{
         Arc,
@@ -437,46 +440,90 @@ impl SpatialIndex for DefaultSpatialIndex {
             None
         };
 
-        // Use dependency-free callbacks from geo-index. Point probes use a direct
-        // point-to-box distance; other planar probes use the exact geometry-to-rectangle
-        // distance.
-        let initial_results = self.inner.rtree.neighbors_with_callbacks(
-            NeighborsOptions {
-                k: Some(k as usize),
-                max_distance: None,
-                include_tie_breakers: false,
-            },
-            |[min_x, min_y, max_x, max_y]| {
-                let bbox = [min_x as f64, min_y as f64, max_x as f64, max_y as f64];
-                if use_spheroid {
-                    probe_centroid
-                        .map(|c| haversine_point_to_box_lower_bound(c, bbox))
-                        .unwrap_or(0.0)
-                } else if let Geometry::Point(p) = &probe_geom {
-                    euclidean_point_to_box_distance(*p, bbox)
-                } else {
-                    let rect = Geometry::Rect(Rect::new(
-                        coord! { x: bbox[0], y: bbox[1] },
-                        coord! { x: bbox[2], y: bbox[3] },
-                    ));
-                    Euclidean.distance(&probe_geom, &rect)
-                }
-            },
-            |item_index, item_bbox| {
-                // An index with wraparound may hold an item as two boxes, neither of
-                // which contains the whole item
-                if self.inner.wraparound.is_none() {
-                    geometry_accessor.distance_to_indexed_item(
-                        &probe_geom,
-                        item_index as usize,
-                        item_bbox,
-                        use_spheroid,
-                    )
-                } else {
+        // Perform best-first KNN search. When the index has no antimeridian wraparound
+        // and contains non-point geometries, each R-tree leaf box encloses the full item
+        // and every leaf slot has a distinct item_index, so we can defer exact item
+        // distance computation until a leaf box reaches the top of the min-heap and prune
+        // pushes against the running k-th exact distance. Point-only indexes keep
+        // `neighbors_with_callbacks` because evaluating a leaf bound can cost as much as
+        // the point distance itself.
+        let initial_results: Vec<(u32, f64)> = if self.inner.wraparound.is_none()
+            && !geometry_accessor.is_point_only()
+        {
+            if !use_spheroid && let Geometry::Point(p) = &probe_geom {
+                let p = *p;
+                knn_search_rtree(
+                    &self.inner.rtree,
+                    k as usize,
+                    |bbox| {
+                        safe_lower_bound(euclidean_point_to_box_distance(p, bbox.map(f64::from)), 1)
+                    },
+                    |item_index, item_bbox| {
+                        geometry_accessor.distance_to_indexed_item(
+                            &probe_geom,
+                            item_index as usize,
+                            item_bbox,
+                            false,
+                        )
+                    },
+                )
+            } else {
+                knn_search_rtree(
+                    &self.inner.rtree,
+                    k as usize,
+                    |bbox| {
+                        let bbox_f64 = bbox.map(f64::from);
+                        let dist = if use_spheroid {
+                            probe_centroid
+                                .map(|c| haversine_point_to_box_lower_bound(c, bbox_f64))
+                                .unwrap_or(0.0)
+                        } else {
+                            let rect = Geometry::Rect(Rect::new(
+                                coord! { x: bbox_f64[0], y: bbox_f64[1] },
+                                coord! { x: bbox_f64[2], y: bbox_f64[3] },
+                            ));
+                            Euclidean.distance(&probe_geom, &rect)
+                        };
+                        safe_lower_bound(dist, 64)
+                    },
+                    |item_index, item_bbox| {
+                        geometry_accessor.distance_to_indexed_item(
+                            &probe_geom,
+                            item_index as usize,
+                            item_bbox,
+                            use_spheroid,
+                        )
+                    },
+                )
+            }
+        } else {
+            self.inner.rtree.neighbors_with_callbacks(
+                NeighborsOptions {
+                    k: Some(k as usize),
+                    max_distance: None,
+                    include_tie_breakers: false,
+                },
+                |[min_x, min_y, max_x, max_y]| {
+                    let bbox = [min_x as f64, min_y as f64, max_x as f64, max_y as f64];
+                    if use_spheroid {
+                        probe_centroid
+                            .map(|c| haversine_point_to_box_lower_bound(c, bbox))
+                            .unwrap_or(0.0)
+                    } else if let Geometry::Point(p) = &probe_geom {
+                        euclidean_point_to_box_distance(*p, bbox)
+                    } else {
+                        let rect = Geometry::Rect(Rect::new(
+                            coord! { x: bbox[0], y: bbox[1] },
+                            coord! { x: bbox[2], y: bbox[3] },
+                        ));
+                        Euclidean.distance(&probe_geom, &rect)
+                    }
+                },
+                |item_index, _item_bbox| {
                     geometry_accessor.distance(&probe_geom, item_index as usize, use_spheroid)
-                }
-            },
-        );
+                },
+            )
+        };
 
         if initial_results.is_empty() {
             return Ok(QueryResultMetrics {
@@ -485,36 +532,18 @@ impl SpatialIndex for DefaultSpatialIndex {
             });
         }
 
-        let mut final_results: Vec<u32> = initial_results
-            .into_iter()
-            .map(|(index, _)| index)
-            .collect();
+        let mut final_results: Vec<(u32, f64)> = initial_results;
         let mut candidate_count = final_results.len();
 
         // Handle tie-breakers if enabled
         if include_tie_breakers && !final_results.is_empty() && k > 0 {
-            // Calculate distances for the initial k results to find the k-th distance
-            let mut distances_with_indices: Vec<(f64, u32)> = Vec::new();
+            // Ensure initial results are sorted by distance (wraparound fallback may not be).
+            final_results.sort_by(|a, b| a.1.total_cmp(&b.1));
 
-            for &result_idx in &final_results {
-                if (result_idx as usize) < self.inner.data_id_to_batch_pos.len()
-                    && let Some(distance_f64) =
-                        geometry_accessor.distance(&probe_geom, result_idx as usize, use_spheroid)
-                {
-                    distances_with_indices.push((distance_f64, result_idx));
-                }
-            }
-
-            // Sort by distance
-            distances_with_indices
-                .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-
-            // Find the k-th distance (if we have at least k results)
-            if distances_with_indices.len() >= k as usize {
-                let k_idx = (k as usize)
-                    .min(distances_with_indices.len())
-                    .saturating_sub(1);
-                let max_distance = distances_with_indices[k_idx].0;
+            // Find the k-th distance from the sorted initial results (if we have at least k)
+            if final_results.len() >= k as usize {
+                let k_idx = (k as usize).min(final_results.len()).saturating_sub(1);
+                let max_distance = final_results[k_idx].1;
 
                 // For tie-breakers, create spatial envelope around probe centroid and use rtree.search()
 
@@ -565,16 +594,21 @@ impl SpatialIndex for DefaultSpatialIndex {
                 all_distances_with_indices
                     .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-                // Include all results up to and including those with the same distance as the k-th result
-                let mut tie_breaker_results: Vec<u32> = Vec::new();
+                // Include all results up to and including those with the same distance as the k-th result.
+                // Compare against the k-th distance from this pass rather than the pass-1 cutoff so
+                // small distance rounding differences cannot drop ties at large distances.
+                let tie_distance = all_distances_with_indices
+                    .get(k_idx)
+                    .map_or(max_distance, |&(d, _)| d);
+                let mut tie_breaker_results: Vec<(u32, f64)> = Vec::new();
 
                 for (i, &(distance, result_idx)) in all_distances_with_indices.iter().enumerate() {
                     if i < k as usize {
                         // Include the first k results
-                        tie_breaker_results.push(result_idx);
-                    } else if (distance - max_distance).abs() <= DISTANCE_TOLERANCE {
+                        tie_breaker_results.push((result_idx, distance));
+                    } else if (distance - tie_distance).abs() <= DISTANCE_TOLERANCE {
                         // Include tie-breakers (same distance as k-th result)
-                        tie_breaker_results.push(result_idx);
+                        tie_breaker_results.push((result_idx, distance));
                     } else {
                         // No more ties, stop
                         break;
@@ -591,14 +625,11 @@ impl SpatialIndex for DefaultSpatialIndex {
         }
 
         // Convert results to build_batch_positions using existing data_id_to_batch_pos mapping
-        for &result_idx in &final_results {
+        for &(result_idx, dist) in &final_results {
             if (result_idx as usize) < self.inner.data_id_to_batch_pos.len() {
                 build_batch_positions.push(self.inner.data_id_to_batch_pos[result_idx as usize]);
 
                 if let Some(dists) = distances.as_mut() {
-                    let dist = geometry_accessor
-                        .distance(&probe_geom, result_idx as usize, use_spheroid)
-                        .unwrap_or(f64::NAN);
                     dists.push(dist);
                 }
             }
@@ -790,6 +821,276 @@ impl SpatialIndex for DefaultSpatialIndex {
     fn get_actual_execution_mode(&self) -> ExecutionMode {
         self.inner.refiner.actual_execution_mode()
     }
+}
+
+const KNN_KIND_NODE: u64 = 0;
+const KNN_KIND_LEAF_BBOX: u64 = 1;
+const KNN_KIND_EXACT_ITEM: u64 = 2;
+
+#[derive(Clone, Copy)]
+struct KnnHeapEntry {
+    dist: f64,
+    tagged_id: u64,
+}
+
+impl KnnHeapEntry {
+    #[inline(always)]
+    fn node(node_pos: usize, dist: f64) -> Self {
+        Self {
+            dist,
+            tagged_id: ((node_pos as u64) << 2) | KNN_KIND_NODE,
+        }
+    }
+
+    #[inline(always)]
+    fn leaf_bbox(slot: usize, dist: f64) -> Self {
+        Self {
+            dist,
+            tagged_id: ((slot as u64) << 2) | KNN_KIND_LEAF_BBOX,
+        }
+    }
+
+    #[inline(always)]
+    fn exact_item(item_index: u32, dist: f64) -> Self {
+        Self {
+            dist,
+            tagged_id: ((item_index as u64) << 2) | KNN_KIND_EXACT_ITEM,
+        }
+    }
+
+    #[inline(always)]
+    fn kind(self) -> u64 {
+        self.tagged_id & 3
+    }
+
+    #[inline(always)]
+    fn payload(self) -> usize {
+        (self.tagged_id >> 2) as usize
+    }
+}
+
+impl PartialEq for KnnHeapEntry {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.dist.to_bits() == other.dist.to_bits() && self.tagged_id == other.tagged_id
+    }
+}
+
+impl Eq for KnnHeapEntry {}
+
+impl PartialOrd for KnnHeapEntry {
+    #[inline(always)]
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for KnnHeapEntry {
+    #[inline(always)]
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        // Min-heap by distance; on equal distance pop exact items before leaf boxes before nodes.
+        other
+            .dist
+            .total_cmp(&self.dist)
+            .then_with(|| self.kind().cmp(&other.kind()))
+            .then_with(|| other.payload().cmp(&self.payload()))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MaxF64(f64);
+
+impl PartialEq for MaxF64 {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for MaxF64 {}
+
+impl PartialOrd for MaxF64 {
+    #[inline(always)]
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MaxF64 {
+    #[inline(always)]
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+struct KnnScratch {
+    queue: BinaryHeap<KnnHeapEntry>,
+    top_k: BinaryHeap<MaxF64>,
+}
+
+impl KnnScratch {
+    fn new() -> Self {
+        Self {
+            queue: BinaryHeap::with_capacity(64),
+            top_k: BinaryHeap::with_capacity(16),
+        }
+    }
+}
+
+thread_local! {
+    static KNN_SCRATCH: RefCell<KnnScratch> = RefCell::new(KnnScratch::new());
+}
+
+/// Nudge a positive finite lower-bound distance down by `ulps` so floating-point
+/// rounding (such as `sqrt` vs `hypot` or Haversine trigonometry) cannot push a
+/// bounding-box lower bound strictly above an item's true distance.
+#[inline(always)]
+fn safe_lower_bound(d: f64, ulps: u64) -> f64 {
+    if d > 0.0 && d.is_finite() {
+        let bits = d.to_bits();
+        if bits <= ulps {
+            0.0
+        } else {
+            f64::from_bits(bits - ulps)
+        }
+    } else if d.is_nan() {
+        0.0
+    } else {
+        d
+    }
+}
+
+#[inline(always)]
+fn upper_bound(value: usize, arr: &[usize]) -> usize {
+    let mut i = 0;
+    let mut j = arr.len() - 1;
+    while i < j {
+        let m = (i + j) >> 1;
+        if arr[m] > value {
+            j = m;
+        } else {
+            i = m + 1;
+        }
+    }
+    arr[i]
+}
+
+/// Best-first KNN search over `rtree` with lazy leaf-item refinement and running
+/// k-th exact-distance pruning.
+///
+/// Requires `bbox_distance(bbox)` to be a valid lower bound on `item_distance(item, bbox)`
+/// for every item enclosed by `bbox`, and each leaf slot in `rtree` to refer to a distinct
+/// item (which holds when `wraparound` is `None`).
+fn knn_search_rtree<B, I>(
+    rtree: &RTree<f32>,
+    k: usize,
+    mut bbox_distance: B,
+    mut item_distance: I,
+) -> Vec<(u32, f64)>
+where
+    B: FnMut([f32; 4]) -> f64,
+    I: FnMut(u32, [f32; 4]) -> Option<f64>,
+{
+    let boxes = rtree.boxes();
+    let level_bounds = rtree.level_bounds();
+    if boxes.is_empty() || level_bounds.is_empty() || k == 0 {
+        return Vec::new();
+    }
+    let Some(root_index) = boxes.len().checked_sub(4) else {
+        return Vec::new();
+    };
+
+    let indices = rtree.indices();
+    let node_size_boxes = rtree.node_size() as usize * 4;
+    let num_items_boxes = rtree.num_items() as usize * 4;
+
+    KNN_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let KnnScratch { queue, top_k } = &mut *scratch;
+        queue.clear();
+        top_k.clear();
+
+        let mut results: Vec<(u32, f64)> = Vec::with_capacity(k);
+        let mut cutoff = f64::INFINITY;
+
+        queue.push(KnnHeapEntry::node(root_index, 0.0));
+
+        while let Some(entry) = queue.pop() {
+            if entry.dist > cutoff {
+                break;
+            }
+
+            match entry.kind() {
+                KNN_KIND_EXACT_ITEM => {
+                    results.push((entry.payload() as u32, entry.dist));
+                    if results.len() == k {
+                        break;
+                    }
+                }
+                KNN_KIND_LEAF_BBOX => {
+                    let slot = entry.payload();
+                    let pos = slot << 2;
+                    let item_index = indices.get(slot) as u32;
+                    let bbox = [boxes[pos], boxes[pos + 1], boxes[pos + 2], boxes[pos + 3]];
+                    let Some(exact_dist) = item_distance(item_index, bbox) else {
+                        continue;
+                    };
+                    if exact_dist.is_nan() || exact_dist > cutoff {
+                        continue;
+                    }
+                    queue.push(KnnHeapEntry::exact_item(item_index, exact_dist));
+                    if top_k.len() < k {
+                        top_k.push(MaxF64(exact_dist));
+                        if top_k.len() == k
+                            && let Some(top) = top_k.peek()
+                        {
+                            cutoff = top.0;
+                        }
+                    } else if exact_dist < cutoff {
+                        top_k.pop();
+                        top_k.push(MaxF64(exact_dist));
+                        if let Some(top) = top_k.peek() {
+                            cutoff = top.0;
+                        }
+                    }
+                }
+                _ => {
+                    let node_index = entry.payload();
+                    let end =
+                        (node_index + node_size_boxes).min(upper_bound(node_index, level_bounds));
+                    if node_index >= num_items_boxes {
+                        for pos in (node_index..end).step_by(4) {
+                            let bbox = [boxes[pos], boxes[pos + 1], boxes[pos + 2], boxes[pos + 3]];
+                            let dist = bbox_distance(bbox);
+                            if dist <= cutoff {
+                                queue.push(KnnHeapEntry::node(indices.get(pos >> 2), dist));
+                            }
+                        }
+                    } else {
+                        for pos in (node_index..end).step_by(4) {
+                            let bbox = [boxes[pos], boxes[pos + 1], boxes[pos + 2], boxes[pos + 3]];
+                            let dist = bbox_distance(bbox);
+                            if dist <= cutoff {
+                                queue.push(KnnHeapEntry::leaf_bbox(pos >> 2, dist));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Prevent a single unusually large query from pinning large buffers in TLS.
+        if queue.capacity() > 4096 {
+            queue.clear();
+            queue.shrink_to(256);
+        }
+        if top_k.capacity() > 1024 {
+            top_k.clear();
+            top_k.shrink_to(64);
+        }
+
+        results
+    })
 }
 
 #[cfg(test)]
@@ -1361,6 +1662,159 @@ mod tests {
         }
     }
 
+    fn make_star_polygon(
+        rng: &mut fastrand::Rng,
+        cx: f64,
+        cy: f64,
+        n: usize,
+        r: f64,
+    ) -> Geometry<f64> {
+        let mut coords: Vec<geo::Coord<f64>> = (0..n)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * (i as f64 + rng.f64() * 0.4) / n as f64;
+                let rad = r * (0.5 + 0.5 * rng.f64());
+                coord! { x: cx + rad * angle.cos(), y: cy + rad * angle.sin() }
+            })
+            .collect();
+        coords.push(coords[0]);
+        Geometry::Polygon(geo::Polygon::new(geo::LineString::new(coords), vec![]))
+    }
+
+    #[test]
+    fn test_knn_search_rtree_lazy_refinement_and_parity() {
+        use crate::index::knn_adapter::{euclidean_distance_outside_bbox, is_outside_box};
+
+        let mut rng = fastrand::Rng::with_seed(42);
+        let n_items = 1_000usize;
+        let geoms: Vec<Geometry<f64>> = (0..n_items)
+            .map(|_| {
+                let cx = rng.f64() * 1000.0;
+                let cy = rng.f64() * 1000.0;
+                let n = rng.usize(6..25);
+                let r = 1.0 + rng.f64() * 4.0;
+                make_star_polygon(&mut rng, cx, cy, n, r)
+            })
+            .collect();
+
+        let mut builder = RTreeBuilder::<f32>::new(n_items as u32);
+        for g in &geoms {
+            let rect = g.bounding_rect().unwrap();
+            let (min_x, min_y, max_x, max_y) =
+                f64_box_to_f32(rect.min().x, rect.min().y, rect.max().x, rect.max().y);
+            builder.add(min_x, min_y, max_x, max_y);
+        }
+        let rtree = builder.finish::<HilbertSort>();
+
+        let mut eager_item_evals = 0usize;
+        let mut lazy_item_evals = 0usize;
+
+        for k in [1usize, 5, 12] {
+            for _ in 0..100 {
+                let p = geo::Point::new(rng.f64() * 1000.0, rng.f64() * 1000.0);
+                let p_geom = Geometry::Point(p);
+
+                let expected = rtree.neighbors_with_callbacks(
+                    NeighborsOptions {
+                        k: Some(k),
+                        max_distance: None,
+                        include_tie_breakers: false,
+                    },
+                    |bbox| euclidean_point_to_box_distance(p, bbox.map(f64::from)),
+                    |idx, _bbox| {
+                        eager_item_evals += 1;
+                        Some(Euclidean.distance(&p_geom, &geoms[idx as usize]))
+                    },
+                );
+
+                let actual = knn_search_rtree(
+                    &rtree,
+                    k,
+                    |bbox| {
+                        safe_lower_bound(euclidean_point_to_box_distance(p, bbox.map(f64::from)), 1)
+                    },
+                    |idx, bbox| {
+                        lazy_item_evals += 1;
+                        let item = &geoms[idx as usize];
+                        if is_outside_box(p, bbox) {
+                            Some(euclidean_distance_outside_bbox(p, item))
+                        } else {
+                            Some(Euclidean.distance(&p_geom, item))
+                        }
+                    },
+                );
+
+                assert_eq!(actual, expected, "mismatch for probe {p:?}, k={k}");
+            }
+        }
+
+        // Lazy leaf refinement + running cutoff must evaluate far fewer exact items than eager leaf scans.
+        assert!(
+            lazy_item_evals * 2 < eager_item_evals,
+            "expected >2x fewer exact item evaluations (lazy={lazy_item_evals}, eager={eager_item_evals})"
+        );
+    }
+
+    #[test]
+    fn test_knn_search_rtree_spheroid_and_edge_cases() {
+        // 1. Empty R-tree
+        let empty = RTreeBuilder::<f32>::new(0).finish::<HilbertSort>();
+        assert!(knn_search_rtree(&empty, 5, |_| 0.0, |_, _| Some(0.0)).is_empty());
+
+        // 2. Single-item R-tree, k=0, k > num_items, and None/NaN item distances
+        let mut single_builder = RTreeBuilder::<f32>::new(1);
+        single_builder.add(0.0, 0.0, 1.0, 1.0);
+        let single = single_builder.finish::<HilbertSort>();
+        assert!(knn_search_rtree(&single, 0, |_| 0.0, |_, _| Some(1.0)).is_empty());
+        assert_eq!(
+            knn_search_rtree(&single, 5, |_| 0.0, |idx, _| Some(idx as f64 + 1.5)),
+            vec![(0, 1.5)]
+        );
+        assert!(knn_search_rtree(&single, 1, |_| 0.0, |_, _| None).is_empty());
+        assert!(knn_search_rtree(&single, 1, |_| 0.0, |_, _| Some(f64::NAN)).is_empty());
+
+        // 3. Haversine parity including exact f32 coordinates on box boundaries
+        let mut rng = fastrand::Rng::with_seed(99);
+        let n_items = 200usize;
+        let points: Vec<geo::Point<f64>> = (0..n_items)
+            .map(|_| {
+                let lon = (rng.f64() * 340.0 - 170.0) as f32 as f64;
+                let lat = (rng.f64() * 160.0 - 80.0) as f32 as f64;
+                geo::Point::new(lon, lat)
+            })
+            .collect();
+        let mut builder = RTreeBuilder::<f32>::new(n_items as u32);
+        for pt in &points {
+            let (min_x, min_y, max_x, max_y) = f64_box_to_f32(pt.x(), pt.y(), pt.x(), pt.y());
+            builder.add(min_x, min_y, max_x, max_y);
+        }
+        let rtree = builder.finish::<HilbertSort>();
+
+        for _ in 0..50 {
+            let probe = geo::Point::new(rng.f64() * 340.0 - 170.0, rng.f64() * 160.0 - 80.0);
+            let expected = rtree.neighbors_with_callbacks(
+                NeighborsOptions {
+                    k: Some(5),
+                    max_distance: None,
+                    include_tie_breakers: false,
+                },
+                |bbox| haversine_point_to_box_lower_bound(probe, bbox.map(f64::from)),
+                |idx, _| Some(Haversine.distance(probe, points[idx as usize])),
+            );
+            let actual = knn_search_rtree(
+                &rtree,
+                5,
+                |bbox| {
+                    safe_lower_bound(
+                        haversine_point_to_box_lower_bound(probe, bbox.map(f64::from)),
+                        64,
+                    )
+                },
+                |idx, _| Some(Haversine.distance(probe, points[idx as usize])),
+            );
+            assert_eq!(actual, expected, "spheroid mismatch for probe {probe:?}");
+        }
+    }
+
     #[rstest::rstest]
     #[tokio::test]
     async fn test_knn_query_matches_brute_force(#[values(false, true)] use_spheroid: bool) {
@@ -1759,6 +2213,65 @@ mod tests {
         assert_eq!(build_positions_with_ties.len(), 4);
         assert_eq!(tie_distances.len(), build_positions_with_ties.len());
         assert!(tie_distances.iter().all(|dist| dist.is_finite()));
+    }
+
+    #[tokio::test]
+    async fn test_knn_tie_breakers_large_equidistant_linestring() {
+        let options = SpatialJoinOptions {
+            execution_mode: ExecutionMode::PrepareBuild,
+            ..Default::default()
+        };
+        let spatial_predicate = SpatialPredicate::KNearestNeighbors(KNNPredicate::new(
+            Arc::new(Column::new("geom", 0)),
+            Arc::new(Column::new("geom", 1)),
+            1,
+            false,
+            JoinSide::Left,
+        ));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "geom",
+            DataType::Binary,
+            true,
+        )]));
+        let builder = DefaultSpatialIndexBuilder::new(
+            schema.clone(),
+            spatial_predicate,
+            options,
+            JoinType::Inner,
+            1,
+            SpatialJoinBuildMetrics::default(),
+        )
+        .unwrap();
+
+        let line = "LINESTRING (9999900 10000100,20000000 0,10000000 -10000000)";
+        let geom_batch = create_array(&[Some(line), Some(line)], &WKB_GEOMETRY);
+        let indexed_batch = EvaluatedBatch {
+            batch: RecordBatch::new_empty(schema.clone()),
+            geom_array: EvaluatedGeometryArray::try_new(geom_batch, &WKB_GEOMETRY).unwrap(),
+        };
+        let index = build_index(builder, indexed_batch, schema).await;
+
+        let query_geom = create_array(&[Some("POINT (0 0)")], &WKB_GEOMETRY);
+        let query_array = EvaluatedGeometryArray::try_new(query_geom, &WKB_GEOMETRY).unwrap();
+        let query_wkb = query_array.wkbs()[0].as_ref().unwrap();
+
+        let mut positions = Vec::new();
+        let mut distances = Vec::new();
+        let result = index
+            .query_knn(
+                query_wkb,
+                1,
+                false,
+                true,
+                &mut positions,
+                Some(&mut distances),
+            )
+            .unwrap();
+
+        assert_eq!(result.count, 2);
+        assert_eq!(positions.len(), 2);
+        assert_eq!(distances.len(), 2);
+        assert_eq!(distances[0], distances[1]);
     }
 
     #[tokio::test]
