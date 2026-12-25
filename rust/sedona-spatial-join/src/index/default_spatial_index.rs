@@ -969,6 +969,230 @@ mod tests {
         assert_eq!(index.num_indexed_batches(), 1);
     }
 
+    fn geos_relation(relation_type: SpatialRelationType) -> (SpatialPredicate, SpatialJoinOptions) {
+        let predicate = SpatialPredicate::Relation(RelationPredicate::new(
+            Arc::new(Column::new("geom", 0)),
+            Arc::new(Column::new("geom", 1)),
+            relation_type,
+        ));
+        let options = SpatialJoinOptions {
+            spatial_library: SpatialLibrary::Geos,
+            ..Default::default()
+        };
+        (predicate, options)
+    }
+
+    /// The memory that the builder reports for an index of two polygons built with GEOS for
+    /// `relation_type`, from batches with the statistics `stats`.
+    async fn build_mem_used(relation_type: SpatialRelationType, stats: &GeoStatistics) -> usize {
+        let (spatial_predicate, options) = geos_relation(relation_type);
+        let metrics = SpatialJoinBuildMetrics::default();
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let mut builder = DefaultSpatialIndexBuilder::new(
+            schema.clone(),
+            spatial_predicate,
+            options,
+            JoinType::Inner,
+            4,
+            metrics.clone(),
+        )
+        .unwrap();
+
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow_array::Int32Array::from(vec![0, 1]))],
+        )
+        .unwrap();
+        let geom_batch = create_array(
+            &[
+                Some("POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))"),
+                Some("POLYGON ((2 2, 3 2, 3 3, 2 3, 2 2))"),
+            ],
+            &WKB_GEOMETRY,
+        );
+        let indexed_batch = EvaluatedBatch {
+            batch,
+            geom_array: EvaluatedGeometryArray::try_new(geom_batch, &WKB_GEOMETRY).unwrap(),
+        };
+        let stream: SendableEvaluatedBatchStream =
+            Box::pin(SingleBatchStream::new(indexed_batch, schema));
+        builder.add_stream(stream, stats.clone()).await.unwrap();
+        builder.finish().unwrap();
+        metrics.build_mem_used.value()
+    }
+
+    // The builder reports the memory of the build geometries that the refiner prepares only
+    // when the refiner may prepare them: GEOS prepares polygons of 80 points on average for
+    // `Intersects`, but not of 6.
+    #[rstest]
+    #[case(6, false)]
+    #[case(80, true)]
+    #[tokio::test]
+    async fn test_build_mem_used_counts_prepared_build_geometries_when_prepared(
+        #[case] mean_points: i64,
+        #[case] counted: bool,
+    ) {
+        let stats = GeoStatistics::empty()
+            .with_total_geometries(2)
+            .with_total_points(2 * mean_points);
+        let (intersects, options) = geos_relation(SpatialRelationType::Intersects);
+        let refiner = DefaultIndexQueryResultRefinerFactory
+            .create_refiner(&intersects, options, 2, stats.clone())
+            .unwrap();
+        let prepared = refiner.estimate_max_memory_usage(&stats);
+        assert!(prepared > 0);
+
+        let expected = build_mem_used(SpatialRelationType::Touches, &stats).await
+            + if counted { prepared } else { 0 };
+        assert_eq!(
+            build_mem_used(SpatialRelationType::Intersects, &stats).await,
+            expected
+        );
+    }
+
+    // The index finds the nearest neighbors without its refiner, so GEOS prepares no build
+    // geometries for them even when told to, and their memory is not estimated.
+    #[tokio::test]
+    async fn test_knn_does_not_prepare_build_geometries() {
+        let options = SpatialJoinOptions {
+            spatial_library: SpatialLibrary::Geos,
+            execution_mode: ExecutionMode::PrepareBuild,
+            ..Default::default()
+        };
+        let spatial_predicate = SpatialPredicate::KNearestNeighbors(KNNPredicate::new(
+            Arc::new(Column::new("geom", 0)),
+            Arc::new(Column::new("geom", 1)),
+            2,
+            false,
+            JoinSide::Left,
+        ));
+        let wkts = [
+            Some("POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))"),
+            Some("POLYGON ((3 0, 4 0, 4 1, 3 1, 3 0))"),
+            Some("POLYGON ((6 0, 7 0, 7 1, 6 1, 6 0))"),
+        ];
+        let build_stats = GeoStatistics::unspecified()
+            .with_total_geometries(3)
+            .with_polygonal_count(3)
+            .with_total_size_bytes(3 * 93);
+        let refiner_factory = Arc::new(DefaultIndexQueryResultRefinerFactory);
+        let (_, prepared) =
+            DefaultSpatialIndexBuilder::estimate_index_and_prepared_build_memory_usage(
+                &build_stats,
+                &spatial_predicate,
+                &options,
+                refiner_factory.clone(),
+            );
+        assert_eq!(prepared, 0);
+        assert!(!DefaultSpatialIndexBuilder::may_prepare_build_geometries(
+            &build_stats,
+            &spatial_predicate,
+            &options,
+            refiner_factory,
+        ));
+
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "geom",
+            DataType::Binary,
+            true,
+        )]));
+        // The index and the memory that its builder reports, in an execution mode
+        let build = |execution_mode: ExecutionMode| {
+            let metrics = SpatialJoinBuildMetrics::default();
+            let builder = DefaultSpatialIndexBuilder::new(
+                schema.clone(),
+                spatial_predicate.clone(),
+                SpatialJoinOptions {
+                    execution_mode,
+                    ..options.clone()
+                },
+                JoinType::Inner,
+                4,
+                metrics.clone(),
+            )
+            .unwrap();
+            let geoms = create_array(&wkts, &WKB_GEOMETRY);
+            let indexed_batch = EvaluatedBatch {
+                batch: RecordBatch::try_new(schema.clone(), vec![geoms.clone()]).unwrap(),
+                geom_array: EvaluatedGeometryArray::try_new(geoms, &WKB_GEOMETRY).unwrap(),
+            };
+            let stream: SendableEvaluatedBatchStream =
+                Box::pin(SingleBatchStream::new(indexed_batch, schema.clone()));
+            let build_stats = build_stats.clone();
+            async move {
+                let mut builder = builder;
+                builder.add_stream(stream, build_stats).await.unwrap();
+                (builder.finish().unwrap(), metrics.build_mem_used.value())
+            }
+        };
+        let (index, build_mem_used) = build(ExecutionMode::PrepareBuild).await;
+        let (_, build_mem_used_unprepared) = build(ExecutionMode::PrepareNone).await;
+        assert_eq!(build_mem_used, build_mem_used_unprepared);
+        let mem_usage = index.get_refiner_mem_usage();
+
+        let query_geom = create_array(&[Some("POINT (2 0.5)")], &WKB_GEOMETRY);
+        let query_array = EvaluatedGeometryArray::try_new(query_geom, &WKB_GEOMETRY).unwrap();
+        let query_wkb = &query_array.wkbs()[0].as_ref().unwrap();
+        let mut build_positions = Vec::new();
+        let result = index
+            .query_knn(query_wkb, 2, false, false, &mut build_positions, None)
+            .unwrap();
+        assert_eq!(result.count, 2);
+        assert_eq!(index.get_refiner_mem_usage(), mem_usage);
+    }
+
+    // The memory that the builder reports saturates when the estimate of the prepared build
+    // geometries does, instead of overflowing when the batches and the R-tree are added to it.
+    #[tokio::test]
+    async fn test_build_mem_used_saturates_with_the_prepared_build_estimate() {
+        let options = SpatialJoinOptions {
+            spatial_library: SpatialLibrary::Geos,
+            execution_mode: ExecutionMode::PrepareBuild,
+            ..Default::default()
+        };
+        let spatial_predicate = SpatialPredicate::Relation(RelationPredicate::new(
+            Arc::new(Column::new("geom", 0)),
+            Arc::new(Column::new("geom", 1)),
+            SpatialRelationType::Intersects,
+        ));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "geom",
+            DataType::Binary,
+            true,
+        )]));
+        let metrics = SpatialJoinBuildMetrics::default();
+        let mut builder = DefaultSpatialIndexBuilder::new(
+            schema.clone(),
+            spatial_predicate,
+            options,
+            JoinType::Inner,
+            4,
+            metrics.clone(),
+        )
+        .unwrap();
+        let geoms = create_array(
+            &[Some("POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))")],
+            &WKB_GEOMETRY,
+        );
+        let indexed_batch = EvaluatedBatch {
+            batch: RecordBatch::try_new(schema.clone(), vec![geoms.clone()]).unwrap(),
+            geom_array: EvaluatedGeometryArray::try_new(geoms, &WKB_GEOMETRY).unwrap(),
+        };
+        let stream: SendableEvaluatedBatchStream =
+            Box::pin(SingleBatchStream::new(indexed_batch, schema));
+        let build_stats = GeoStatistics::unspecified()
+            .with_total_geometries(1)
+            .with_polygonal_count(1)
+            .with_total_size_bytes(1 << 62);
+        builder.add_stream(stream, build_stats).await.unwrap();
+        builder.finish().unwrap();
+        assert_eq!(metrics.build_mem_used.value(), usize::MAX);
+    }
+
     #[tokio::test]
     async fn test_knn_query_execution_with_sample_data() {
         // Create a spatial index with sample geometry data

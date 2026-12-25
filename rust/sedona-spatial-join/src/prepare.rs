@@ -36,6 +36,7 @@ use crate::join_provider::SpatialJoinProvider;
 use crate::{
     index::{
         BuildPartition, BuildSideBatchesCollector, CollectBuildSideMetrics,
+        build_side_collector::counts_prepared_build_memory,
         memory_plan::{MemoryPlan, PartitionMemorySummary, compute_memory_plan},
         partitioned_index_provider::PartitionedIndexProvider,
     },
@@ -172,6 +173,16 @@ impl SpatialJoinComponentsBuilder {
                 reservations.push(partition.reservation.take());
             }
 
+            // The refiner of each spatial partition chooses from the statistics of its own build
+            // geometries whether to prepare them. If the memory plan did not count them, each
+            // spatial partition reserves their memory before its index is built.
+            let plan_counts_prepared_build_memory = counts_prepared_build_memory(
+                self.join_provider.as_ref(),
+                &self.spatial_predicate,
+                &self.sedona_options.spatial_join,
+                &build_partitions,
+            );
+
             // Create the spatial partitioner for partitioning the build side. The actual number of
             // spatial partitions may be different from the requested number of partitions due to the
             // characteristics of the spatial partitioner (e.g., KDB).
@@ -217,6 +228,7 @@ impl SpatialJoinComponentsBuilder {
                 merged_spilled_partitions,
                 probe_partitioner,
                 reservations,
+                plan_counts_prepared_build_memory,
                 &memory_plan,
             )
         }
@@ -482,6 +494,7 @@ impl SpatialJoinComponentsBuilder {
         merged_spilled_partitions: SpilledPartitions,
         probe_partitioner: Box<dyn SpatialPartitioner>,
         reservations: Vec<MemoryReservation>,
+        plan_counts_prepared_build_memory: bool,
         memory_plan: &MemoryPlan,
     ) -> Result<SpatialJoinComponents> {
         let session_config = self.context.session_config();
@@ -500,6 +513,7 @@ impl SpatialJoinComponentsBuilder {
             SpatialJoinBuildMetrics::new(0, &self.metrics),
             self.join_provider.clone(),
             reservations,
+            plan_counts_prepared_build_memory,
         );
 
         let buffer_bytes_threshold = memory_for_intermittent_usage / self.probe_threads_count;
@@ -613,6 +627,134 @@ mod tests {
     use datafusion_execution::runtime_env::RuntimeEnv;
     use datafusion_physical_plan::metrics::SpillMetrics;
     use sedona_geometry::interval::IntervalTrait;
+
+    use crate::join_provider::DefaultSpatialJoinProvider;
+    use crate::spatial_predicate::{RelationPredicate, SpatialRelationType};
+    use arrow_array::{BinaryArray, Int32Array, RecordBatch};
+    use arrow_schema::{DataType, Field};
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion_execution::{config::SessionConfig, runtime_env::RuntimeEnvBuilder};
+    use datafusion_physical_expr::expressions::Column;
+    use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+    use rstest::rstest;
+    use sedona_common::{
+        ExecutionMode, SpatialJoinDebugOptions, SpatialJoinOptions, SpatialLibrary,
+    };
+    use sedona_geometry::wkb_factory::wkb_polygon;
+    use sedona_schema::datatypes::WKB_GEOMETRY;
+
+    /// A stream of `count` polygons whose rings have `points` points, from (`x` 0) on, in a
+    /// `geom` column.
+    fn polygon_stream(x: f64, count: usize, points: usize) -> Result<SendableRecordBatchStream> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            WKB_GEOMETRY.to_storage_field("geom", true)?,
+        ]));
+        let vertices = points - 1;
+        let wkbs: Vec<Vec<u8>> = (0..count)
+            .map(|k| {
+                let ring: Vec<(f64, f64)> = (0..points)
+                    .map(|i| {
+                        let angle = std::f64::consts::TAU * (i % vertices) as f64 / vertices as f64;
+                        (x + 3.0 * k as f64 + angle.cos(), angle.sin())
+                    })
+                    .collect();
+                wkb_polygon(ring.into_iter()).unwrap()
+            })
+            .collect();
+        let ids = Int32Array::from_iter_values(0..count as i32);
+        let geoms = BinaryArray::from_iter_values(wkbs);
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(geoms)])?;
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::iter([Ok(batch)]),
+        )))
+    }
+
+    // The refiner of each spatial partition chooses from the statistics of its own build
+    // geometries whether to prepare them. GEOS prepares them from 50 points per geometry on
+    // average for `Contains`: 20 polygons of 6 points and 20 of 71 (38.5 on average) are not
+    // counted in the memory plan, but the spatial partitions of those of 71 points prepare
+    // them and reserve their memory for their index; 20 of 71 and 20 of 71 are counted in the
+    // plan, and the spatial partitions prepare them without reserving more; for 20 of 6 and
+    // 20 of 6, no spatial partition prepares them.
+    #[rstest]
+    #[case([(20, 6), (20, 71)], false, true)]
+    #[case([(20, 71), (20, 71)], true, true)]
+    #[case([(20, 6), (20, 6)], false, false)]
+    #[tokio::test]
+    async fn spatial_partitions_reserve_prepared_build_memory_not_counted_in_the_memory_plan(
+        #[case] build_side: [(usize, usize); 2],
+        #[case] counted_in_plan: bool,
+        #[case] any_prepares: bool,
+    ) -> Result<()> {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build()?;
+        let sedona_options = SedonaOptions {
+            spatial_join: SpatialJoinOptions {
+                spatial_library: SpatialLibrary::Geos,
+                debug: SpatialJoinDebugOptions {
+                    num_spatial_partitions: NumSpatialPartitionsConfig::Fixed(2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_option_extension(sedona_options))
+                .with_runtime(Arc::new(runtime)),
+        );
+        let geom: Arc<dyn datafusion_physical_expr::PhysicalExpr> =
+            Arc::new(Column::new("geom", 1));
+        let predicate = SpatialPredicate::Relation(RelationPredicate::new(
+            Arc::clone(&geom),
+            geom,
+            SpatialRelationType::Contains,
+        ));
+        // The two build streams lie apart, so that no spatial partition holds polygons of both
+        let mut build_streams = Vec::new();
+        let mut schema = None;
+        for (k, (count, points)) in build_side.into_iter().enumerate() {
+            let stream = polygon_stream(1_000.0 * k as f64, count, points)?;
+            schema = Some(stream.schema());
+            build_streams.push(stream);
+        }
+        let components = SpatialJoinComponentsBuilder::new(
+            context,
+            schema.unwrap(),
+            predicate,
+            JoinType::Inner,
+            1,
+            ExecutionPlanMetricsSet::new(),
+            Arc::new(DefaultSpatialJoinProvider),
+            7,
+        )
+        .build(build_streams)
+        .await?;
+
+        let provider = components.partitioned_index_provider;
+        assert!(provider.num_regular_partitions() > 1);
+        let mut preparing = 0;
+        for k in 0..provider.num_regular_partitions() as u32 {
+            let before = pool.reserved();
+            let index = provider
+                .build_or_wait_for_index(k)
+                .await
+                .expect("partition exists")?;
+            let prepares = index.get_actual_execution_mode() == ExecutionMode::PrepareBuild;
+            assert_eq!(pool.reserved() > before, prepares && !counted_in_plan);
+            preparing += usize::from(prepares);
+            drop(index);
+            provider.dispose_index(k);
+            assert_eq!(pool.reserved(), before);
+        }
+        assert_eq!(preparing > 0, any_prepares);
+        Ok(())
+    }
 
     fn sample_geo_stats(bbox: (f64, f64, f64, f64), total_geometries: i64) -> GeoStatistics {
         GeoStatistics::empty()

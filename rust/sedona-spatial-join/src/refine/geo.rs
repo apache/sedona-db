@@ -236,6 +236,11 @@ impl IndexQueryResultRefiner for GeoRefiner {
         0
     }
 
+    fn may_prepare_build_geometries(&self) -> bool {
+        // PrepareBuild is evaluated as PrepareNone
+        false
+    }
+
     fn mem_usage(&self) -> usize {
         0
     }
@@ -634,6 +639,24 @@ mod tests {
         // Non-speculative mode should immediately select the specified mode
         assert_eq!(refiner.actual_execution_mode(), ExecutionMode::PrepareBuild);
         assert!(!refiner.need_more_probe_stats());
+    }
+
+    // geo evaluates PrepareBuild as PrepareNone, so it never prepares build geometries
+    #[rstest]
+    fn test_geo_refiner_does_not_prepare_build_geometries(
+        #[values(
+            ExecutionMode::PrepareBuild,
+            ExecutionMode::Speculative(DEFAULT_SPECULATIVE_THRESHOLD)
+        )]
+        execution_mode: ExecutionMode,
+    ) {
+        let predicate = create_relation_predicate(SpatialRelationType::Intersects);
+        let options = SpatialJoinOptions {
+            execution_mode,
+            ..Default::default()
+        };
+        let refiner = GeoRefiner::new(&predicate, options, create_geo_stats(100, 8000));
+        assert!(!refiner.may_prepare_build_geometries());
     }
 
     #[test]

@@ -134,6 +134,25 @@ impl DefaultSpatialIndexBuilder {
         options: &SpatialJoinOptions,
         refiner_factory: Arc<dyn IndexQueryResultRefinerFactory>,
     ) -> usize {
+        let (index_mem_usage, prepared_build_mem_usage) =
+            Self::estimate_index_and_prepared_build_memory_usage(
+                geo_stats,
+                spatial_predicate,
+                options,
+                refiner_factory,
+            );
+        index_mem_usage.saturating_add(prepared_build_mem_usage)
+    }
+
+    /// Estimate [`Self::estimate_extra_memory_usage`] in two parts: the memory of the index
+    /// without the build geometries that the refiner prepares, and the memory of those, which
+    /// the refiner estimates.
+    pub fn estimate_index_and_prepared_build_memory_usage(
+        geo_stats: &GeoStatistics,
+        spatial_predicate: &SpatialPredicate,
+        options: &SpatialJoinOptions,
+        refiner_factory: Arc<dyn IndexQueryResultRefinerFactory>,
+    ) -> (usize, usize) {
         // Estimate the amount of memory needed by the refiner
         let num_geoms = geo_stats.total_geometries().unwrap_or(0) as usize;
         let Ok(refiner) = refiner_factory.create_refiner(
@@ -143,23 +162,45 @@ impl DefaultSpatialIndexBuilder {
             geo_stats.clone(),
         ) else {
             // A refiner that fails to construct also consumes no memory
-            return 0;
+            return (0, 0);
         };
 
-        let refiner_mem_usage = refiner.estimate_max_memory_usage(geo_stats);
-
-        let knn_components_mem_usage =
+        // The index finds the nearest neighbors with its KNN components, without the refiner,
+        // which prepares no build geometries for them
+        let (knn_components_mem_usage, refiner_mem_usage) =
             if matches!(spatial_predicate, SpatialPredicate::KNearestNeighbors(_)) {
-                KnnComponents::estimate_max_memory_usage(geo_stats)
+                (KnnComponents::estimate_max_memory_usage(geo_stats), 0)
             } else {
-                0
+                (0, refiner.estimate_max_memory_usage(geo_stats))
             };
 
         // Estimate the amount of memory needed for the R-tree
         let rtree_mem_usage = num_geoms * RTREE_MEMORY_ESTIMATE_PER_RECT;
 
-        // The final estimation is the sum of all above
-        refiner_mem_usage + knn_components_mem_usage + rtree_mem_usage
+        (
+            knn_components_mem_usage + rtree_mem_usage,
+            refiner_mem_usage,
+        )
+    }
+
+    /// Whether the refiner may prepare build geometries for a build side with the statistics
+    /// `build_stats`.
+    pub fn may_prepare_build_geometries(
+        build_stats: &GeoStatistics,
+        spatial_predicate: &SpatialPredicate,
+        options: &SpatialJoinOptions,
+        refiner_factory: Arc<dyn IndexQueryResultRefinerFactory>,
+    ) -> bool {
+        // The index finds the nearest neighbors without the refiner
+        if matches!(spatial_predicate, SpatialPredicate::KNearestNeighbors(_)) {
+            return false;
+        }
+        // The answer depends only on the statistics, so the refiner is created for no build
+        // geometries and allocates nothing for them. A refiner that fails to construct does
+        // not answer, so the build geometries may be prepared.
+        refiner_factory
+            .create_refiner(spatial_predicate, options.clone(), 0, build_stats.clone())
+            .map_or(true, |refiner| refiner.may_prepare_build_geometries())
     }
 
     /// Build the spatial R-tree index from collected geometry batches.
@@ -289,7 +330,7 @@ impl DefaultSpatialIndexBuilder {
     }
 
     fn record_memory_usage(&mut self, bytes: usize) {
-        self.memory_used += bytes;
+        self.memory_used = self.memory_used.saturating_add(bytes);
         self.metrics.build_mem_used.set_max(self.memory_used);
     }
 
@@ -352,7 +393,15 @@ impl SpatialIndexBuilder for DefaultSpatialIndexBuilder {
             self.stats.clone(),
         )?;
 
-        self.record_memory_usage(refiner.estimate_max_memory_usage(&self.stats));
+        // The build geometries that the refiner prepares need memory only if it may prepare them,
+        // which it does not for the nearest neighbors, found without the refiner
+        if !matches!(
+            self.spatial_predicate,
+            SpatialPredicate::KNearestNeighbors(_)
+        ) && refiner.may_prepare_build_geometries()
+        {
+            self.record_memory_usage(refiner.estimate_max_memory_usage(&self.stats));
+        }
 
         let cache_size = batch_pos_vec.len();
         let knn_components_opt = {
@@ -400,5 +449,78 @@ impl SpatialIndexBuilder for DefaultSpatialIndexBuilder {
         }
         self.merge_stats(geo_statistics);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion_physical_expr::expressions::Column;
+
+    use super::*;
+    use crate::refine::IndexQueryResultRefiner;
+    use crate::spatial_predicate::{RelationPredicate, SpatialRelationType};
+    use sedona_common::{ExecutionMode, SpatialLibrary};
+
+    /// A refiner factory that fails to create refiners.
+    #[derive(Debug)]
+    struct FailingRefinerFactory;
+
+    impl IndexQueryResultRefinerFactory for FailingRefinerFactory {
+        fn create_refiner(
+            &self,
+            _predicate: &SpatialPredicate,
+            _options: SpatialJoinOptions,
+            _num_build_geoms: usize,
+            _build_stats: GeoStatistics,
+        ) -> Result<Arc<dyn IndexQueryResultRefiner>> {
+            sedona_internal_err!("no refiner")
+        }
+    }
+
+    // A refiner that cannot be created does not tell whether build geometries are prepared
+    #[test]
+    fn may_prepare_build_geometries_when_the_refiner_cannot_be_created() {
+        let predicate = SpatialPredicate::Relation(RelationPredicate::new(
+            Arc::new(Column::new("build_geom", 0)),
+            Arc::new(Column::new("probe_geom", 0)),
+            SpatialRelationType::Intersects,
+        ));
+        let build_stats = GeoStatistics::empty()
+            .with_total_geometries(100)
+            .with_total_points(600);
+        assert!(DefaultSpatialIndexBuilder::may_prepare_build_geometries(
+            &build_stats,
+            &predicate,
+            &SpatialJoinOptions::default(),
+            Arc::new(FailingRefinerFactory),
+        ));
+    }
+
+    // An estimate that does not fit saturates
+    #[test]
+    fn estimate_extra_memory_usage_saturates() {
+        let predicate = SpatialPredicate::Relation(RelationPredicate::new(
+            Arc::new(Column::new("build_geom", 0)),
+            Arc::new(Column::new("probe_geom", 0)),
+            SpatialRelationType::Intersects,
+        ));
+        let options = SpatialJoinOptions {
+            spatial_library: SpatialLibrary::Geos,
+            execution_mode: ExecutionMode::PrepareBuild,
+            ..Default::default()
+        };
+        let build_stats = GeoStatistics::unspecified()
+            .with_total_geometries(1)
+            .with_puntal_count(1)
+            .with_total_size_bytes(1 << 62);
+        assert_eq!(
+            DefaultSpatialIndexBuilder::estimate_extra_memory_usage(
+                &build_stats,
+                &predicate,
+                &options,
+                Arc::new(DefaultIndexQueryResultRefinerFactory),
+            ),
+            usize::MAX
+        );
     }
 }
