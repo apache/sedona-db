@@ -59,6 +59,8 @@ pub fn default_function_set() -> FunctionSet {
         crate::st_geometryn::st_geometryn_udf,
         crate::st_geometrytype::st_geometry_type_udf,
         crate::st_geomfromewkb::st_geomfromewkb_udf,
+        crate::st_geomfromgeohash::st_geomfromgeohash_udf,
+        crate::st_geomfromgeohash::st_pointfromgeohash_udf,
         crate::st_geomfromwkb::st_geogfromwkb_udf,
         crate::st_geomfromwkb::st_geomfromwkb_udf,
         crate::st_geomfromwkb::st_geomfromwkbunchecked_udf,
