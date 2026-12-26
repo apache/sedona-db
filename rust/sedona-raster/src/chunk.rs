@@ -27,9 +27,11 @@
 //! [`decode_chunk`] decodes the standard Zarr v3 codecs. It does no I/O:
 //! the caller fetches the chunk's bytes first.
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use arrow_buffer::Buffer;
+use lru::LruCache;
 use sedona_schema::raster::BandDataType;
 use serde_json::{Map, Value};
 
@@ -303,10 +305,7 @@ pub fn decode_chunk(
     fill_value: Option<&[u8]>,
 ) -> Result<Buffer, RasterError> {
     let invalid = |msg: String| RasterError::Invalid(msg);
-    let metadata: Vec<MetadataV3> = serde_json::from_str(codecs)
-        .map_err(|e| invalid(format!("invalid codecs JSON '{codecs}': {e}")))?;
-    let chain = CodecChain::from_metadata(&metadata)
-        .map_err(|e| invalid(format!("cannot decode codecs '{codecs}': {e}")))?;
+    let chain = get_or_parse_codec_chain(codecs)?;
     let shape = shape
         .iter()
         .map(|&d| {
@@ -369,6 +368,41 @@ pub fn decode_chunk(
         ))
     })?;
     Ok(Buffer::from_vec(decoded.into_owned()))
+}
+
+const CODEC_CHAIN_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+const MAX_CACHED_CODECS_LEN: usize = 4096;
+
+static CODEC_CHAIN_CACHE: LazyLock<Mutex<LruCache<String, Arc<CodecChain>>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(CODEC_CHAIN_CACHE_CAPACITY)));
+
+fn get_or_parse_codec_chain(codecs: &str) -> Result<Arc<CodecChain>, RasterError> {
+    if codecs.len() <= MAX_CACHED_CODECS_LEN
+        && let Some(chain) = CODEC_CHAIN_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(codecs)
+            .cloned()
+    {
+        return Ok(chain);
+    }
+
+    let chain = Arc::new(parse_codec_chain(codecs)?);
+    if codecs.len() <= MAX_CACHED_CODECS_LEN {
+        let mut cache = CODEC_CHAIN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cache.get(codecs).cloned() {
+            return Ok(existing);
+        }
+        cache.put(codecs.to_string(), Arc::clone(&chain));
+    }
+    Ok(chain)
+}
+
+fn parse_codec_chain(codecs: &str) -> Result<CodecChain, RasterError> {
+    let metadata: Vec<MetadataV3> = serde_json::from_str(codecs)
+        .map_err(|e| RasterError::Invalid(format!("invalid codecs JSON '{codecs}': {e}")))?;
+    CodecChain::from_metadata(&metadata)
+        .map_err(|e| RasterError::Invalid(format!("cannot decode codecs '{codecs}': {e}")))
 }
 
 fn zarr_data_type(data_type: BandDataType) -> DataType {
@@ -633,5 +667,35 @@ mod tests {
         let mut encoded = encode(checked, &values, &[2, 2], BandDataType::UInt16);
         encoded[0] ^= 1;
         assert!(ok(checked, &encoded, &[2, 2], None).is_err());
+    }
+
+    #[test]
+    fn codec_chain_cache_reuses_arc_across_threads_and_skips_errors_and_oversized_keys() {
+        let key = r#"[{"name":"bytes","configuration":{"endian":"little"}},"crc32c"]"#;
+        let first = get_or_parse_codec_chain(key).unwrap();
+        let second = get_or_parse_codec_chain(key).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Concurrent lookups on a fresh key share one Arc<CodecChain>.
+        let concurrent_key = r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"gzip","configuration":{"level":5}}]"#;
+        let handles: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(move || get_or_parse_codec_chain(concurrent_key).unwrap()))
+            .collect();
+        let chains: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for chain in &chains[1..] {
+            assert!(Arc::ptr_eq(&chains[0], chain));
+        }
+
+        // Errors are not cached.
+        assert!(get_or_parse_codec_chain("not json").is_err());
+
+        // Oversized valid codec JSON still parses and decodes, bypassing cache.
+        let padded = format!(
+            "{}[{{\"name\":\"bytes\",\"configuration\":{{\"endian\":\"little\"}}}}]",
+            " ".repeat(MAX_CACHED_CODECS_LEN + 1)
+        );
+        let a = get_or_parse_codec_chain(&padded).unwrap();
+        let b = get_or_parse_codec_chain(&padded).unwrap();
+        assert!(!Arc::ptr_eq(&a, &b));
     }
 }
