@@ -43,7 +43,7 @@ use crate::context::InternalContext;
 use crate::error::PySedonaError;
 use crate::expr::{PyExpr, PySortExpr};
 use crate::import_from::{import_arrow_scalar, import_arrow_schema};
-use crate::reader::new_py_streaming_reader;
+use crate::reader::{new_py_streaming_reader, GilReleasingReader};
 use crate::runtime::wait_for_future;
 use crate::schema::PySedonaSchema;
 
@@ -744,7 +744,7 @@ impl StreamingResult {
 
         if let Some(reader) = reader_opt.take() {
             check_py_requested_schema(requested_schema, &reader.schema())?;
-            let ffi_stream = FFI_ArrowArrayStream::new(reader);
+            let ffi_stream = FFI_ArrowArrayStream::new(Box::new(GilReleasingReader::new(reader)));
             Ok(PyCapsule::new_with_value(
                 py,
                 ffi_stream,
