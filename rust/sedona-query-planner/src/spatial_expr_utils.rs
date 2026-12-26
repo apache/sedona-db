@@ -21,6 +21,7 @@ use std::sync::Arc;
 use crate::spatial_predicate::{
     DistancePredicate, KNNPredicate, RelationPredicate, SpatialPredicate, SpatialRelationType,
 };
+use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion_common::ScalarValue;
 use datafusion_common::{
     Column as LogicalColumn, JoinSide,
@@ -144,6 +145,11 @@ fn extract_spatial_predicate(
         let is_strict = expr
             .downcast_ref::<BinaryExpr>()
             .is_some_and(|e| matches!(e.op(), Operator::Lt | Operator::Gt));
+        // The remainder evaluates the comparison again, so a volatile one could give
+        // another result there. Leave it to the ordinary join.
+        if is_strict && is_volatile(expr) {
+            return None;
+        }
         return Some((
             SpatialPredicate::Distance(distance_predicate),
             is_strict.then(|| Arc::clone(expr)),

@@ -16,7 +16,10 @@
 // under the License.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use arrow_array::{Array, Float64Array, Int32Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -30,7 +33,7 @@ use datafusion::{
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{JoinSide, Result, Statistics, cast::as_int64_array, stats::Precision};
 use datafusion_execution::TaskContext;
-use datafusion_expr::{ColumnarValue, Expr, JoinType};
+use datafusion_expr::{ColumnarValue, Expr, JoinType, Volatility, create_udf};
 use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::joins::NestedLoopJoinExec;
 use datafusion_physical_plan::{
@@ -662,6 +665,49 @@ async fn test_distance_join_at_the_distance(
     }
     pairs.sort();
     assert_eq!(pairs.join(" "), expected);
+    Ok(())
+}
+
+/// A volatile distance is evaluated only once, even if the comparison is strict
+#[rstest]
+#[tokio::test]
+async fn test_distance_join_with_volatile_distance(
+    #[values(("<", 0), ("<=", 1))] (op, num_spatial_joins): (&str, usize),
+) -> Result<()> {
+    let ctx = setup_context(Some(SpatialJoinOptions::default()), 8192)?;
+
+    // Returns 2 on the first call and 0.5 after that
+    let num_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&num_calls);
+    ctx.register_udf(create_udf(
+        "volatile_distance",
+        vec![DataType::Float64],
+        DataType::Float64,
+        Volatility::Volatile,
+        Arc::new(move |args| {
+            let distance = match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => 2.0,
+                _ => 0.5,
+            };
+            let num_rows = ColumnarValue::values_to_arrays(args)?[0].len();
+            Ok(ColumnarValue::Array(Arc::new(Float64Array::from(vec![
+                distance;
+                num_rows
+            ]))))
+        }),
+    ));
+
+    let sql = format!(
+        "WITH l AS (SELECT * FROM (VALUES (1.0, ST_Point(0.0, 0.0))) AS t(d, geom)), \
+         r AS (SELECT * FROM (VALUES (ST_Point(1.0, 0.0))) AS t(geom)) \
+         SELECT l.d FROM l JOIN r ON ST_Distance(l.geom, r.geom) {op} volatile_distance(l.d)"
+    );
+    let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+    let batches = datafusion_physical_plan::collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+    let num_rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(num_rows, 1);
+    assert_eq!(num_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(collect_spatial_join_exec(&plan)?.len(), num_spatial_joins);
     Ok(())
 }
 
