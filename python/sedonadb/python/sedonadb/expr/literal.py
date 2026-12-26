@@ -422,7 +422,12 @@ def _resolve_raster_array(values, target_pyarrow_type):
         if value is None:
             arrays.append(pa.nulls(1, storage_type))
         elif isinstance(value, Raster):
-            arrays.append(pa.array(value).storage)
+            # Reuse the existing storage slice instead of exporting and
+            # re-importing the raster through the Arrow C data interface.
+            storage = value._array
+            if storage.type != storage_type:
+                storage = pa.array(value).storage
+            arrays.append(storage)
         else:
             raise TypeError("Expected a list of Raster or None objects")
 
