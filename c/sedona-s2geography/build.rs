@@ -46,6 +46,16 @@ fn main() {
         }
     }
 
+    // cmake-rs does not pass the C compiler to CMake when a toolchain file is
+    // set. The R build on Windows sets CC only for the Rust target, which CMake
+    // does not read, so specify R's compiler explicitly.
+    println!("cargo:rerun-if-env-changed=SEDONADB_R_CC");
+    if let Ok(cc) = std::env::var("SEDONADB_R_CC")
+        && !cc.is_empty()
+    {
+        cmake_config.define("CMAKE_C_COMPILER", cc);
+    }
+
     // Use RelWithDebInfo if building release with debug symbols
     if std::env::var("PROFILE").unwrap_or_default() == "release"
         && std::env::var("CARGO_PROFILE_RELEASE_DEBUG").is_ok()
