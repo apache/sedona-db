@@ -271,6 +271,17 @@ e.g Run all of the tests
 pytest python/sedonadb/tests
 ```
 
+The GeoParquet S3 round trip uses a local RustFS service with test credentials.
+It is skipped locally unless you supply the port published by Docker Compose.
+From the repository root, run:
+
+```shell
+docker compose up --wait --detach rustfs
+SEDONADB_TEST_RUSTFS_PORT=$(docker compose port rustfs 9000 | cut -d: -f2) \
+    pytest python/sedonadb/tests/test_dataframe.py::test_dataframe_to_parquet_s3
+docker compose down --volumes rustfs
+```
+
 Remember that you need to run `maturin develop` to update your python installation after changes in Rust code.
 
 ## Linting
