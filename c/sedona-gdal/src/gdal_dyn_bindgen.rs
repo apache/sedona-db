@@ -256,6 +256,13 @@ pub const OAMS_CUSTOM: OSRAxisMappingStrategy = 2;
 pub const wkbXDR: OGRwkbByteOrder = 0; // Big endian
 pub const wkbNDR: OGRwkbByteOrder = 1; // Little endian
 
+/// Only the first field of GDALWarpOptions. GDAL allocates and frees the full
+/// struct. Never construct this prefix or use its size to allocate options.
+#[repr(C)]
+pub(crate) struct WarpOptionsPrefix {
+    pub papszWarpOptions: *mut *mut c_char,
+}
+
 // --- The main API struct mirroring C SedonaGdalApi ---
 
 #[repr(C)]
@@ -507,9 +514,11 @@ pub(crate) struct SedonaGdalApi {
     >,
 
     // --- Warp / Reproject ---
-    // `psOptions` is a `GDALWarpOptions*`; we only ever pass NULL (the datasets
-    // carry their own SRS/nodata), so it is typed as an opaque pointer rather
-    // than binding the large `GDALWarpOptions` struct.
+    pub GDALCreateWarpOptions: Option<unsafe extern "C" fn() -> *mut WarpOptionsPrefix>,
+    pub GDALDestroyWarpOptions: Option<unsafe extern "C" fn(*mut WarpOptionsPrefix)>,
+    pub CSLSetNameValue: Option<
+        unsafe extern "C" fn(*mut *mut c_char, *const c_char, *const c_char) -> *mut *mut c_char,
+    >,
     pub GDALReprojectImage: Option<
         unsafe extern "C" fn(
             hSrcDS: GDALDatasetH,
@@ -521,7 +530,7 @@ pub(crate) struct SedonaGdalApi {
             dfMaxError: c_double,
             pfnProgress: GDALProgressFunc,
             pProgressArg: *mut c_void,
-            psWarpOptions: *mut c_void,
+            psWarpOptions: *mut WarpOptionsPrefix,
         ) -> CPLErr,
     >,
     pub GDALCreateGenImgProjTransformer: Option<
