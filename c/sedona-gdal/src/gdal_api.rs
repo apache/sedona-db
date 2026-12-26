@@ -223,6 +223,9 @@ impl GdalApi {
         set_fn!(VSIMalloc);
         inner.VRTCreate = Some(gdal_sys_vrt_create);
         inner.VRTAddSimpleSource = Some(gdal_sys_vrt_add_simple_source);
+        set_fn!(GDALCreateWarpOptions);
+        set_fn!(GDALDestroyWarpOptions);
+        set_fn!(CSLSetNameValue);
         set_fn!(GDALReprojectImage);
         set_fn!(GDALCreateGenImgProjTransformer);
         set_fn!(GDALDestroyGenImgProjTransformer);

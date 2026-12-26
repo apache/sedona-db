@@ -167,6 +167,9 @@ fn load_all_symbols(lib: &Library, api: &mut SedonaGdalApi) -> Result<(), GdalIn
     load_fn!(lib, api, VRTAddSimpleSource);
 
     // --- Warp / Reproject ---
+    load_fn!(lib, api, GDALCreateWarpOptions);
+    load_fn!(lib, api, GDALDestroyWarpOptions);
+    load_fn!(lib, api, CSLSetNameValue);
     load_fn!(lib, api, GDALReprojectImage);
     load_fn!(lib, api, GDALCreateGenImgProjTransformer);
     load_fn!(lib, api, GDALDestroyGenImgProjTransformer);
