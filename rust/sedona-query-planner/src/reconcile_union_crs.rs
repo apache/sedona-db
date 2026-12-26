@@ -26,15 +26,21 @@
 //! This analyzer restores a reconciled CRS when every Union input agrees via
 //! [`crs_equals`] (keeping the first representation, consistent with argument
 //! CRS matching in sedona-schema). See <https://github.com/apache/sedona-db/issues/1480>.
+//!
+//! When the inputs have different CRSs, the Union has no CRS. Type coercion and the physical Union,
+//! however, take the metadata of the last input, which would label the rows of the other inputs
+//! with its CRS. The analyzer therefore removes the CRS from the inputs, too, and has to run
+//! before type coercion.
 
 use std::sync::Arc;
 
 use arrow_schema::Field;
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{DFSchema, Result};
-use datafusion_expr::{LogicalPlan, Union};
+use datafusion_common::tree_node::{Transformed, TransformedResult};
+use datafusion_common::{Column, DFSchema, Result};
+use datafusion_expr::{ColumnarValue, Expr, LogicalPlan, Projection, ScalarUDF, Union, Volatility};
 use datafusion_optimizer::AnalyzerRule;
+use sedona_expr::scalar_udf::{SedonaScalarKernel, SedonaScalarUDF};
 use sedona_schema::crs::{Crs, first_if_all_equal};
 use sedona_schema::datatypes::SedonaType;
 
@@ -44,7 +50,8 @@ pub struct ReconcileUnionCrs;
 
 impl AnalyzerRule for ReconcileUnionCrs {
     fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
-        plan.transform_up(reconcile_union_node).data()
+        plan.transform_up_with_subqueries(reconcile_union_node)
+            .data()
     }
 
     fn name(&self) -> &str {
@@ -57,14 +64,105 @@ fn reconcile_union_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         return Ok(Transformed::no(plan));
     };
 
-    let Some(new_schema) = reconcile_union_schema(union)? else {
+    let new_schema = reconcile_union_schema(union)?;
+    let new_inputs = remove_differing_crs(union)?;
+    if new_schema.is_none() && new_inputs.is_none() {
         return Ok(Transformed::no(plan));
-    };
+    }
 
     Ok(Transformed::yes(LogicalPlan::Union(Union {
-        inputs: union.inputs.clone(),
-        schema: Arc::new(new_schema),
+        inputs: new_inputs.unwrap_or_else(|| union.inputs.clone()),
+        schema: new_schema.map_or_else(|| Arc::clone(&union.schema), Arc::new),
     })))
+}
+
+/// Returns new inputs without the CRS of the geometry fields whose CRSs differ between the inputs;
+/// `None` when there are no such fields.
+fn remove_differing_crs(union: &Union) -> Result<Option<Vec<Arc<LogicalPlan>>>> {
+    let mut differing = Vec::new();
+    for i in 0..union.schema.fields().len() {
+        let input_types = typed_input_fields(union, i)
+            .map(SedonaType::from_storage_field)
+            .collect::<Result<Vec<_>>>()?;
+        if !input_types.is_empty()
+            && input_types.iter().all(is_wkb)
+            && first_if_all_equal(input_types.iter().map(|ty| ty.crs())).is_none()
+        {
+            differing.push(i);
+        }
+    }
+
+    if differing.is_empty() {
+        return Ok(None);
+    }
+
+    let remove_crs = ScalarUDF::from(SedonaScalarUDF::new(
+        "sd_removecrs",
+        vec![Arc::new(RemoveCrs)],
+        Volatility::Immutable,
+    ));
+    let inputs = union.inputs.iter().map(|input| {
+        let exprs = input
+            .schema()
+            .iter()
+            .enumerate()
+            .map(|(i, (qualifier, field))| {
+                let column = Expr::Column(Column::from((qualifier, field)));
+                if differing.contains(&i) && !field.data_type().is_null() {
+                    remove_crs
+                        .call(vec![column])
+                        .alias_qualified(qualifier.cloned(), field.name())
+                } else {
+                    column
+                }
+            })
+            .collect();
+        Projection::try_new(exprs, Arc::clone(input))
+            .map(|projection| Arc::new(LogicalPlan::Projection(projection)))
+    });
+    inputs.collect::<Result<Vec<_>>>().map(Some)
+}
+
+/// The input fields of a Union field, except untyped nulls, which have no CRS and get the type of
+/// the other inputs in type coercion.
+fn typed_input_fields(union: &Union, index: usize) -> impl Iterator<Item = &Field> {
+    union
+        .inputs
+        .iter()
+        .map(move |input| input.schema().field(index).as_ref())
+        .filter(|field| !field.data_type().is_null())
+}
+
+/// Returns its argument, without the CRS if it is a geometry.
+///
+/// Optimizer rules can push this into an input where type coercion has turned an untyped null into
+/// plain binary, so it accepts every type.
+#[derive(Debug)]
+struct RemoveCrs;
+
+impl SedonaScalarKernel for RemoveCrs {
+    fn return_type(&self, args: &[SedonaType]) -> Result<Option<SedonaType>> {
+        match args {
+            [ty] if is_wkb(ty) => ty.with_crs(Crs::None).map(Some),
+            [ty] => Ok(Some(ty.clone())),
+            _ => Ok(None),
+        }
+    }
+
+    fn invoke_batch(
+        &self,
+        _arg_types: &[SedonaType],
+        args: &[ColumnarValue],
+    ) -> Result<ColumnarValue> {
+        Ok(args[0].clone())
+    }
+}
+
+fn is_wkb(ty: &SedonaType) -> bool {
+    matches!(
+        ty,
+        SedonaType::Wkb(_, _) | SedonaType::WkbLarge(_, _) | SedonaType::WkbView(_, _)
+    )
 }
 
 /// Returns a new schema when at least one geometry field's CRS metadata was
@@ -76,11 +174,7 @@ fn reconcile_union_schema(union: &Union) -> Result<Option<DFSchema>> {
 
     for i in 0..field_count {
         let (qualifier, field) = union.schema.qualified_field(i);
-        let input_fields: Vec<_> = union
-            .inputs
-            .iter()
-            .map(|input| input.schema().field(i).as_ref().clone())
-            .collect();
+        let input_fields: Vec<_> = typed_input_fields(union, i).cloned().collect();
 
         let reconciled = match reconcile_geometry_field(field.as_ref(), &input_fields)? {
             Some(f) => {
@@ -243,6 +337,12 @@ mod tests {
         };
         let after = SedonaType::from_storage_field(out_union.schema.field(0)).unwrap();
         assert_eq!(after.crs(), &Crs::None);
+
+        // Type coercion and the physical Union take the metadata of the last input
+        for input in &out_union.inputs {
+            let input_type = SedonaType::from_storage_field(input.schema().field(0)).unwrap();
+            assert_eq!(input_type.crs(), &Crs::None);
+        }
     }
 
     #[test]
