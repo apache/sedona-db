@@ -65,7 +65,7 @@ S2_WINDOWS_ABSL_LIBS = -L$(CMAKE_PREFIX_PATH)/lib \
 S2_LINK_GROUP_START = -Wl,--start-group
 S2_LINK_GROUP_END = -Wl,--end-group
 S2_LINK_LIBS = $(if $(findstring s2geography,$(FEATURE_FLAGS)),$(S2_LINK_GROUP_START) $(S2_NATIVE_LIBS) $(S2_WINDOWS_ABSL_LIBS) $(S2_LINK_GROUP_END))
-PKG_LIBS = -L$(LIBDIR) -lsedonadbr $(S2_LINK_LIBS) -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdll -lole32 @PKG_LIBS@
+PKG_LIBS = -L$(LIBDIR) -lsedonadbr $(S2_LINK_LIBS) -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdll -lsynchronization -lole32 @PKG_LIBS@
 
 # Rtools doesn't have the linker in the location that cargo expects, so we need
 # to overwrite it via configuration.
@@ -84,6 +84,16 @@ PKG_CONFIG_SYSROOT_DIR = /x86_64-w64-mingw32.static.posix/
 # "-Wno-pedantic" overrides the "-pedantic" flag passed by pkgbuild, which is
 # also incompatible with aws-lc-sys.
 CFLAGS_TWEAKED = $(filter-out -O%,$(CFLAGS)) -Wno-pedantic
+
+# Scope CC and CFLAGS to the Rust target (e.g., CC_x86_64_pc_windows_gnu). Some
+# build dependencies compile C code for the host, which can be an MSVC toolchain
+# that R's compiler cannot build for. R also sets the unscoped variables in the
+# environment, so they are unset before running cargo.
+TARGET_ENV = $(subst -,_,$(TARGET))
+
+# On arm64, bindgen passes the Rust target to clang as is, but clang does not
+# accept "gnullvm". BINDGEN_EXTRA_CLANG_ARGS_<target> below specifies the
+# equivalent clang target.
 
 OBJCOPY = objcopy
 BLOSC_PTHREAD_SYMBOLS = pthread_create pthread_cond_init pthread_cond_destroy \
@@ -133,8 +143,10 @@ $(STATLIB):
 	    export SEDONADB_R_LDFLAGS="$(SEDONADB_R_LDFLAGS)"; \
 	    export SEDONADB_R_LINK_FLAGS_FILE="$(S2_R_LINK_FLAGS)"; \
 	  fi && \
-	  export CC="$(CC)" && \
-	  export CFLAGS="$(CFLAGS_TWEAKED)" && \
+	  unset CC CFLAGS && \
+	  export CC_$(TARGET_ENV)="$(CC)" && \
+	  export CFLAGS_$(TARGET_ENV)="$(CFLAGS_TWEAKED)" && \
+	  export BINDGEN_EXTRA_CLANG_ARGS_aarch64_pc_windows_gnullvm="--target=aarch64-pc-windows-gnu" && \
 	  export RUSTFLAGS="$(RUSTFLAGS)" && \
 	  cargo build --target $(TARGET) --lib --profile $(PROFILE) $(FEATURE_FLAGS) --manifest-path ./rust/Cargo.toml --target-dir $(TARGET_DIR)
 
