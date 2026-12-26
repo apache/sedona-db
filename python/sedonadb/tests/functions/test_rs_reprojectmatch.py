@@ -101,6 +101,12 @@ def _rasterio_reproject_match(path, reference_path, *, algorithm="NearestNeighbo
     if resampling is None:
         raise ValueError(f"unsupported resampling algorithm {algorithm!r}")
 
+    # Match SedonaDB's point sampling. Depending on the GDAL version, the
+    # default warp can widen interpolation kernels when downsampling.
+    warp_options = {}
+    if resampling in (Resampling.bilinear, Resampling.cubic):
+        warp_options = {"XSCALE": 1, "YSCALE": 1}
+
     with rasterio.open(str(path)) as src, rasterio.open(str(reference_path)) as ref:
         src_data = src.read()
         dst = np.zeros((src.count, ref.height, ref.width), dtype=src_data.dtype)
@@ -113,6 +119,7 @@ def _rasterio_reproject_match(path, reference_path, *, algorithm="NearestNeighbo
             dst_crs=ref.crs,
             dst_nodata=src.nodata,
             resampling=resampling,
+            **warp_options,
         )
         return DecodedRaster(
             dst, tuple(ref.transform.to_gdal()), [src.nodata] * src.count
