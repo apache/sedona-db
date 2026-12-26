@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import ctypes
 import io
 import multiprocessing
 import tempfile
@@ -725,6 +726,82 @@ def _write_pyogrio_pair(directory, extension, expected_values):
         ).to_file(path)
         paths.append(str(path))
     return paths
+
+
+class _ArrowArrayStream(ctypes.Structure):
+    _fields_ = [
+        ("get_schema", ctypes.c_void_p),
+        ("get_next", ctypes.c_void_p),
+        ("get_last_error", ctypes.c_void_p),
+        ("release", ctypes.c_void_p),
+        ("private_data", ctypes.c_void_p),
+    ]
+
+
+class _ArrowArray(ctypes.Structure):
+    _fields_ = [
+        ("length", ctypes.c_int64),
+        ("null_count", ctypes.c_int64),
+        ("offset", ctypes.c_int64),
+        ("n_buffers", ctypes.c_int64),
+        ("n_children", ctypes.c_int64),
+        ("buffers", ctypes.c_void_p),
+        ("children", ctypes.c_void_p),
+        ("dictionary", ctypes.c_void_p),
+        ("release", ctypes.c_void_p),
+        ("private_data", ctypes.c_void_p),
+    ]
+
+
+def _consume_arrow_stream_while_holding_gil(stream_capsule):
+    get_capsule_pointer = ctypes.pythonapi.PyCapsule_GetPointer
+    get_capsule_pointer.restype = ctypes.c_void_p
+    get_capsule_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+    stream_ptr = get_capsule_pointer(stream_capsule, b"arrow_array_stream")
+    assert stream_ptr
+    stream = _ArrowArrayStream.from_address(stream_ptr)
+
+    # PYFUNCTYPE does not release the GIL, matching consumers that invoke
+    # Arrow C stream callbacks without detaching from Python first.
+    get_next = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(
+        stream.get_next
+    )
+    release_array = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+    arrays = []
+    while True:
+        array = _ArrowArray()
+        error = get_next(stream_ptr, ctypes.addressof(array))
+        assert error == 0
+        if not array.release:
+            break
+        arrays.append(array)
+
+    lengths = [array.length for array in arrays]
+    for array in arrays:
+        release_array(array.release)(ctypes.addressof(array))
+    return lengths
+
+
+@pytest.mark.parametrize("extension", ["fgb", "gpkg"])
+def test_pyogrio_arrow_c_stream_consumption_does_not_stall_while_holding_gil(
+    extension,
+):
+    pytest.importorskip("pyogrio")
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / f"data.{extension}"
+        geopandas.GeoDataFrame(
+            {"idx": [1]},
+            geometry=geopandas.GeoSeries.from_xy([1], [1], crs="EPSG:4326"),
+        ).to_file(path)
+        df = sedonadb.connect().read_pyogrio(str(path))
+
+        stream_capsule = df.__arrow_c_stream__()
+        started = time.monotonic()
+        lengths = _consume_arrow_stream_while_holding_gil(stream_capsule)
+        elapsed = time.monotonic() - started
+
+    assert lengths == [1]
+    assert elapsed < 2.0
 
 
 def test_independent_scans_child_timeout_is_bounded():
