@@ -140,10 +140,11 @@ impl PreparedLine {
     /// interpolated between the two vertices on either side of it. A fraction at
     /// or below 0 gives the first vertex of the line, and a fraction at or above 1
     /// gives the last one. A line with a single vertex gives that vertex for any
-    /// fraction. Otherwise, a NaN fraction gives an empty point.
+    /// fraction. Otherwise, a NaN fraction gives an empty point, as does an empty line.
     fn write_point(&self, fraction: f64, dim: Dimensions, writer: &mut impl Write) -> Result<()> {
         let (Some(&first), Some(&last)) = (self.coords.first(), self.coords.last()) else {
-            return Err(exec_datafusion_err!("Failed to interpolate point"));
+            return write_wkb_empty_point(writer, dim)
+                .map_err(|e| DataFusionError::External(Box::new(e)));
         };
 
         let point = if self.coords.len() == 1 {
@@ -249,6 +250,9 @@ mod tests {
             ("LINESTRING (1 1)", f64::NEG_INFINITY, "POINT (1 1)"),
             // A NaN fraction has no position on the line
             ("LINESTRING (0 0, 1 0)", f64::NAN, "POINT EMPTY"),
+            // Neither does any fraction of an empty line
+            ("LINESTRING EMPTY", 0.0, "POINT EMPTY"),
+            ("LINESTRING EMPTY", 0.5, "POINT EMPTY"),
         ];
         for (line, fraction, expected) in cases {
             assert_scalar_equal_wkb_geometry(
@@ -298,6 +302,9 @@ mod tests {
             ("LINESTRING Z (0 0 10, 0 2 12)", -0.5, "POINT Z (0 0 10)"),
             ("LINESTRING Z (0 0 10, 0 2 12)", 1.5, "POINT Z (0 2 12)"),
             ("LINESTRING Z (0 0 10, 0 2 12)", f64::NAN, "POINT Z EMPTY"),
+            ("LINESTRING Z EMPTY", 0.5, "POINT Z EMPTY"),
+            ("LINESTRING M EMPTY", 0.5, "POINT M EMPTY"),
+            ("LINESTRING ZM EMPTY", 0.5, "POINT ZM EMPTY"),
             // Large Z values stay finite
             (
                 "LINESTRING Z (0 0 0, 1e150 0 1e200)",
@@ -318,6 +325,7 @@ mod tests {
                 Some("LINESTRING M (0 0 10, 0 2 12)"),
                 None,
                 Some("LINESTRING ZM (0 0 10 20, 0 1 11 21, 0 2 12 22)"),
+                Some("LINESTRING EMPTY"),
                 Some("LINESTRING (0 0, 4 0)"),
             ],
             &sedona_type,
@@ -327,6 +335,7 @@ mod tests {
             Some(0.25),
             Some(0.5),
             None,
+            Some(0.5),
             Some(0.75),
         ]));
         let expected = create_array(
@@ -335,6 +344,7 @@ mod tests {
                 Some("POINT M (0 0.5 10.5)"),
                 None,
                 None,
+                Some("POINT EMPTY"),
                 Some("POINT (3 0)"),
             ],
             &WKB_GEOMETRY,
@@ -387,11 +397,6 @@ mod tests {
             st_line_interpolate_point_udf().into(),
             vec![WKB_GEOMETRY, SedonaType::Arrow(DataType::Float64)],
         );
-
-        let err = tester
-            .invoke_scalar_scalar("LINESTRING EMPTY", 0.5)
-            .unwrap_err();
-        assert!(err.to_string().contains("Failed to interpolate point"));
 
         let err = tester.invoke_scalar_scalar("POINT (0 0)", 0.5).unwrap_err();
         assert!(err.to_string().contains("must be linestring"));
