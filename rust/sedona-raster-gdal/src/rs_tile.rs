@@ -728,14 +728,10 @@ fn append_tile_band(
         |plane, out| {
             if let Some(source) = source {
                 let src_plane = &source[plane * in_plane_bytes..(plane + 1) * in_plane_bytes];
-                copy_tile_window(
-                    src_plane,
-                    width,
-                    window,
-                    byte_size,
-                    pad_fill.as_deref(),
-                    out,
-                )
+                copy_tile_window(window, byte_size, pad_fill.as_deref(), out, |y, len| {
+                    let start = (y * width + window.x0) * byte_size;
+                    Ok(&src_plane[start..start + len])
+                })
             } else {
                 copy_strided_tile_window(&nd_buffer, plane, window, pad_fill.as_deref(), out)
             }
@@ -760,43 +756,46 @@ fn copy_strided_tile_window(
         base += (plane % size) as i128 * i128::from(source.strides[axis]);
         plane /= size;
     }
+    let x_stride = source.strides[ndim - 1];
+    let read = |x: usize, y: usize, len: usize| {
+        let offset = base
+            + y as i128 * i128::from(source.strides[ndim - 2])
+            + x as i128 * i128::from(x_stride);
+        usize::try_from(offset)
+            .ok()
+            .and_then(|start| source.buffer.get(start..start.checked_add(len)?))
+            .ok_or_else(|| exec_datafusion_err!("RS_Tile: source pixel is outside the buffer"))
+    };
+
+    // A crop can have gaps between rows even when each row is packed.
+    if x_stride == byte_size as i64 {
+        return copy_tile_window(window, byte_size, pad_fill, out, |y, len| {
+            read(window.x0, y, len)
+        });
+    }
+
     for y in 0..window.out_h {
         for x in 0..window.out_w {
             if y >= window.rect_h || x >= window.rect_w {
                 let fill = pad_fill
                     .ok_or_else(|| exec_datafusion_err!("RS_Tile: missing padding fill"))?;
                 out.extend_from_slice(fill);
-                continue;
+            } else {
+                out.extend_from_slice(read(window.x0 + x, window.y0 + y, byte_size)?);
             }
-            let offset = base
-                + (window.y0 + y) as i128 * i128::from(source.strides[ndim - 2])
-                + (window.x0 + x) as i128 * i128::from(source.strides[ndim - 1]);
-            let bytes = usize::try_from(offset)
-                .ok()
-                .and_then(|start| start.checked_add(byte_size).map(|end| (start, end)))
-                .and_then(|(start, end)| source.buffer.get(start..end))
-                .ok_or_else(|| {
-                    exec_datafusion_err!("RS_Tile: source pixel is outside the buffer")
-                })?;
-            out.extend_from_slice(bytes);
         }
     }
     Ok(())
 }
 
-/// Copy one source plane's tile window into `out`, padding out-of-bounds pixels
-/// with the nodata fill when the tile extends past the source edge. Bytes are
-/// appended so one `out` buffer can serve every plane of a band.
-///
-/// When not padding, `out_w == rect_w` and `out_h == rect_h`, so the padding
-/// branches never run and `pad_fill` is unused.
-fn copy_tile_window(
-    src_plane: &[u8],
-    full_width: usize,
+/// Append one plane, reading each packed row segment by source y and byte count.
+/// Only the available rectangle is read. Edge tiles may need nodata padding.
+fn copy_tile_window<'a>(
     window: &TileWindow,
     byte_size: usize,
     pad_fill: Option<&[u8]>,
     out: &mut Vec<u8>,
+    read_row: impl Fn(usize, usize) -> Result<&'a [u8]>,
 ) -> Result<()> {
     let out_row_bytes = window.out_w * byte_size;
     let base = out.len();
@@ -820,8 +819,7 @@ fn copy_tile_window(
     for row in 0..window.out_h {
         let dst_row = &mut dst[row * out_row_bytes..(row + 1) * out_row_bytes];
         if row < window.rect_h {
-            let src_start = ((window.y0 + row) * full_width + window.x0) * byte_size;
-            dst_row[..copy_bytes].copy_from_slice(&src_plane[src_start..src_start + copy_bytes]);
+            dst_row[..copy_bytes].copy_from_slice(read_row(window.y0 + row, copy_bytes)?);
             if need_col_pad {
                 let Some(nodata_row) = nodata_row.as_ref() else {
                     return sedona_internal_err!("RS_Tile: padded column without a nodata row");
@@ -1096,6 +1094,54 @@ mod tests {
             RASTER,
             "tile field must be a raster"
         );
+    }
+
+    #[test]
+    fn strided_edge_tile_pads_only_outside_the_crop() {
+        use sedona_schema::raster::BandDataType;
+
+        // Two 5x6 planes with the first column cropped off and rows reversed.
+        let pixels: Vec<u8> = (0..60u16).flat_map(u16::to_le_bytes).collect();
+        let mut source = NdBuffer {
+            buffer: &pixels,
+            shape: vec![2, 5, 5],
+            strides: vec![60, -12, 2],
+            offset: 50,
+            data_type: BandDataType::UInt16,
+        };
+        let window = TileWindow::new(1, 1, 3, 3, 5, 5, true);
+        let pad = 999u16.to_le_bytes();
+        let mut out = Vec::new();
+        copy_strided_tile_window(&source, 1, &window, Some(&pad), &mut out).unwrap();
+        assert_eq!(
+            out,
+            [40u16, 41, 999, 34, 35, 999, 999, 999, 999]
+                .map(u16::to_le_bytes)
+                .concat()
+        );
+
+        // The first pixel of the first row fits, but the second does not.
+        source.buffer = &pixels[..82];
+        assert!(copy_strided_tile_window(&source, 1, &window, Some(&pad), &mut out).is_err());
+    }
+
+    #[test]
+    fn strided_tile_preserves_reversed_and_broadcast_columns() {
+        use sedona_schema::raster::BandDataType;
+
+        for (stride, expected) in [(-1, [3, 2, 1]), (0, [3, 3, 3])] {
+            let source = NdBuffer {
+                buffer: &[1, 2, 3],
+                shape: vec![1, 3],
+                strides: vec![3, stride],
+                offset: 2,
+                data_type: BandDataType::UInt8,
+            };
+            let mut out = Vec::new();
+            let window = TileWindow::new(0, 0, 3, 1, 3, 1, false);
+            copy_strided_tile_window(&source, 0, &window, None, &mut out).unwrap();
+            assert_eq!(out, expected);
+        }
     }
 
     #[test]
