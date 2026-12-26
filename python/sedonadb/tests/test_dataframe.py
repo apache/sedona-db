@@ -15,8 +15,10 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import os
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
 import geoarrow.pyarrow as ga
 import geoarrow.types as gat
@@ -26,7 +28,7 @@ import pyarrow as pa
 import pytest
 import sedonadb
 from sedonadb.dataframe import DataFrame
-from sedonadb.testing import skip_if_not_exists
+from sedonadb.testing import _env_no_skip, skip_if_not_exists
 
 
 def test_dataframe_constructor_from_dataframe(con):
@@ -657,15 +659,52 @@ def test_dataframe_to_parquet_object_store_options(con):
         )
 
 
-def test_dataframe_to_parquet_remote_url_reaches_the_store(con):
-    # A bucket that does not exist: the write gets as far as S3, rather than
-    # finding no object store for the URL.
-    with pytest.raises(sedonadb._lib.SedonaError) as err:
-        con.sql("SELECT 1 AS a").to_parquet(
-            "s3://sedona-nonexistent-write-test-bucket/out.parquet",
-            options={"aws.skip_signature": True, "aws.region": "us-west-2"},
+def test_dataframe_to_parquet_s3(monkeypatch):
+    port = os.getenv("SEDONADB_TEST_RUSTFS_PORT")
+    if port is None and not _env_no_skip():
+        pytest.skip(
+            "Start RustFS and set SEDONADB_TEST_RUSTFS_PORT (see contributors guide)"
         )
-    assert "No suitable object store" not in str(err.value)
+    assert port, "SEDONADB_TEST_RUSTFS_PORT must be set in CI"
+
+    from pyarrow.fs import S3FileSystem
+
+    # Keep local AWS settings (including session tokens) out of the test store.
+    for key in list(os.environ):
+        if key.startswith("AWS_"):
+            monkeypatch.delenv(key)
+
+    endpoint = f"127.0.0.1:{int(port)}"
+    options = {
+        "aws.endpoint": f"http://{endpoint}",
+        "aws.allow_http": True,
+        "aws.region": "us-east-1",
+        "aws.access_key_id": "sedonadb",
+        "aws.secret_access_key": "sedonadb-test",
+    }
+    store = S3FileSystem(
+        endpoint_override=endpoint,
+        scheme="http",
+        region=options["aws.region"],
+        access_key=options["aws.access_key_id"],
+        secret_key=options["aws.secret_access_key"],
+        allow_bucket_creation=True,
+        allow_bucket_deletion=True,
+    )
+    bucket = f"sedonadb-{uuid4().hex}"
+    store.create_dir(bucket)
+    try:
+        uri = f"s3://{bucket}/data/points.parquet"
+        df = sedonadb.connect().sql(
+            "SELECT 42 AS id, ST_SetSRID(ST_Point(1, 2), 3857) AS geom"
+        )
+        df.to_parquet(uri, options=options)
+
+        # A fresh session must register the store independently of the writer.
+        result = sedonadb.connect().read_parquet(uri, options=options)
+        geopandas.testing.assert_geodataframe_equal(result.to_pandas(), df.to_pandas())
+    finally:
+        store.delete_dir(bucket)
 
 
 def test_dataframe_to_parquet(con):
