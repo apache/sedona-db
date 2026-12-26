@@ -258,6 +258,25 @@ def test_raster_array(kind):
             np.testing.assert_array_equal(result[i].as_py().to_numpy(), pixels[None])
 
 
+def test_raster_array_reuses_raster_storage(monkeypatch):
+    from sedonadb._lib import raster_type
+    from sedonadb.raster import Raster
+
+    pixels = np.arange(6, dtype=np.uint8).reshape(2, 3)
+    raster = Raster.from_numpy(pixels)
+
+    def fail_arrow_c_array(*args, **kwargs):
+        raise AssertionError("canonical Raster storage should be reused directly")
+
+    monkeypatch.setattr(Raster, "__arrow_c_array__", fail_arrow_c_array)
+    result = _resolve_arrow_array([raster, None, raster], raster_type())
+
+    result.validate(full=True)
+    assert result.is_null().to_pylist() == [False, True, False]
+    np.testing.assert_array_equal(result[0].as_py().to_numpy(), pixels[None])
+    np.testing.assert_array_equal(result[2].as_py().to_numpy(), pixels[None])
+
+
 def test_raster_array_rejects_invalid_element():
     from sedonadb._lib import raster_type
 

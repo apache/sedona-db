@@ -288,6 +288,29 @@ def test_python_udf_raster_round_trip(con):
     assert len(received) == 1
 
 
+def test_python_udf_raster_return_reuses_storage(con, monkeypatch):
+    from sedonadb.raster import Raster
+
+    @udf.python_udf(
+        udf.RASTER,
+        [udf.RASTER],
+        metadata={"needs_pixels": "true", "returns_bytes": "true"},
+    )
+    def raster_identity(value):
+        return value
+
+    def fail_arrow_c_array(*args, **kwargs):
+        raise AssertionError("canonical Raster storage should be reused directly")
+
+    con.register(raster_identity)
+    monkeypatch.setattr(Raster, "__arrow_c_array__", fail_arrow_c_array)
+    assert con.sql(
+        "SELECT RS_Width(raster_identity("
+        "RS_MakeEmptyRaster(1, 'B', 3, 2, 0.0, 0.0, 1.0)"
+        ")) AS col"
+    ).to_arrow_table()["col"].to_pylist() == [3]
+
+
 def test_udf_name():
     udf_impl = udf.arrow_udf(pa.binary(), name="foofy")(some_udf)
     assert udf_impl._name == "foofy"
