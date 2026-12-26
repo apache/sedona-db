@@ -49,6 +49,13 @@ def test_drop_preserves_remaining_column_order(con):
     assert list(out.columns) == ["a", "c", "d"]
 
 
+@pytest.mark.parametrize("name", ["NAME", "a.b", "a b", 'a"b'])
+def test_drop_matches_the_exact_name(con, name):
+    df = con.create_data_frame(pd.DataFrame({name: [1], "a": [2], "name": [3]}))
+    out = df.drop(name).to_pandas()
+    pdt.assert_frame_equal(out, pd.DataFrame({"a": [2], "name": [3]}))
+
+
 def test_drop_returns_lazy_dataframe(con):
     df = con.create_data_frame(pd.DataFrame({"a": [1], "b": [2]}))
     out = df.drop("b")
