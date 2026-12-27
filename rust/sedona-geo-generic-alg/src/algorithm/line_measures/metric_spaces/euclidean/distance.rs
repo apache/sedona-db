@@ -134,7 +134,7 @@ macro_rules! impl_polygonlike_to_geometry_distance {
     (@call_distance $poly:expr, $rhs:expr, MultiLineStringTag) => {
         {
             let mut min_dist: F = Bounded::max_value();
-            for line_string in $rhs.line_strings_ext() {
+            for line_string in $rhs.line_strings_ext().filter(|member| !member.is_empty()) {
                 let dist = distance_linestring_to_polygon_generic(&line_string, &$poly);
                 min_dist = min_dist.min(dist);
             }
@@ -148,7 +148,7 @@ macro_rules! impl_polygonlike_to_geometry_distance {
     (@call_distance $poly:expr, $rhs:expr, MultiPolygonTag) => {
         {
             let mut min_dist: F = Bounded::max_value();
-            for polygon in $rhs.polygons_ext() {
+            for polygon in $rhs.polygons_ext().filter(|member| !member.is_empty()) {
                 let dist = distance_polygon_to_polygon_generic(&$poly, &polygon);
                 min_dist = min_dist.min(dist);
             }
@@ -173,8 +173,8 @@ macro_rules! impl_distance_ext_for_iter_geometry_trait {
         {
             fn generic_distance_trait(&self, rhs: &RHS) -> F {
                 let mut min_dist: F = Float::max_value();
-                for member1 in self.$member_method() {
-                    for member2 in rhs.$member_method() {
+                for member1 in self.$member_method().filter(|member| !member.is_empty()) {
+                    for member2 in rhs.$member_method().filter(|member| !member.is_empty()) {
                         let dist = member1.distance_ext(&member2);
                         min_dist = min_dist.min(dist);
                     }
@@ -232,7 +232,7 @@ macro_rules! impl_single_to_multi_geometry_distance {
         {
             fn generic_distance_trait(&self, rhs: &M) -> F {
                 let mut min_dist: F = Bounded::max_value();
-                for member in rhs.$member_method() {
+                for member in rhs.$member_method().filter(|member| !member.is_empty()) {
                     let dist = self.distance_ext(&member);
                     min_dist = min_dist.min(dist);
                 }
@@ -409,6 +409,29 @@ where
             }
         } else {
             F::zero()
+        }
+    }
+}
+
+// MultiPoint to MultiPoint distance implementation
+impl<F, LHS, RHS> GenericDistanceTrait<F, MultiPointTag, MultiPointTag, RHS> for LHS
+where
+    F: GeoFloat,
+    LHS: MultiPointTraitExt<T = F>,
+    RHS: MultiPointTraitExt<T = F>,
+{
+    fn generic_distance_trait(&self, rhs: &RHS) -> F {
+        let mut min_dist: F = Bounded::max_value();
+        // `coord_iter` skips empty points
+        for coord1 in self.coord_iter() {
+            for coord2 in rhs.coord_iter() {
+                min_dist = min_dist.min(coord1.distance_ext(&coord2));
+            }
+        }
+        if min_dist == Bounded::max_value() {
+            F::zero()
+        } else {
+            min_dist
         }
     }
 }
@@ -674,7 +697,6 @@ symmetric_distance_ext_trait_impl!(GeoFloat, PolygonTraitExt, PolygonTag, RectTr
 
 // Multi-geometry self-implementations
 impl_cross_type_array!(self_multi_geometries: [
-    (MultiPointTraitExt, MultiPointTag, points_ext),
     (MultiLineStringTraitExt, MultiLineStringTag, line_strings_ext),
     (MultiPolygonTraitExt, MultiPolygonTag, polygons_ext)
 ]);
@@ -2328,6 +2350,50 @@ mod tests {
             let distance_result = gc1.distance_ext(&geom_gc2);
             assert_eq!(distance_result, 0.0);
         }
+    }
+
+    #[test]
+    fn test_multi_point_to_multi_point_with_empty_member() {
+        let to_wkb = |wkt_value: &str| {
+            let geometry: wkt::Wkt<f64> = wkt_value.parse().unwrap();
+            let mut buf = Vec::new();
+            wkb::writer::write_geometry(&mut buf, &geometry, &Default::default()).unwrap();
+            buf
+        };
+        let with_empty = to_wkb("MULTIPOINT (EMPTY, (1 2))");
+        let far = to_wkb("MULTIPOINT ((4 6), EMPTY)");
+        let only_empty = to_wkb("MULTIPOINT (EMPTY)");
+        let with_empty = wkb::reader::read_wkb(&with_empty).unwrap();
+        let far = wkb::reader::read_wkb(&far).unwrap();
+        let only_empty = wkb::reader::read_wkb(&only_empty).unwrap();
+
+        assert_relative_eq!(with_empty.distance_ext(&far), 5.0);
+        assert_relative_eq!(far.distance_ext(&with_empty), 5.0);
+        assert_relative_eq!(with_empty.distance_ext(&only_empty), 0.0);
+    }
+
+    #[test]
+    fn test_rect_and_triangle_to_multi_geometry_with_empty_member() {
+        use geo_types::{Rect, Triangle};
+        let rect = Rect::new(coord! { x: 0.0, y: 0.0 }, coord! { x: 1.0, y: 1.0 });
+        let triangle = Triangle::new(
+            coord! { x: 0.0, y: 0.0 },
+            coord! { x: 1.0, y: 0.0 },
+            coord! { x: 1.0, y: 1.0 },
+        );
+        let multi_ls = MultiLineString::new(vec![
+            LineString::new(vec![]),
+            LineString::from(vec![(3.0, 0.0), (3.0, 1.0)]),
+        ]);
+        let multi_poly = MultiPolygon::new(vec![
+            Polygon::new(LineString::new(vec![]), vec![]),
+            polygon![(x: 4.0, y: 0.0), (x: 5.0, y: 0.0), (x: 5.0, y: 1.0), (x: 4.0, y: 1.0)],
+        ]);
+
+        assert_relative_eq!(rect.distance_ext(&multi_ls), 2.0);
+        assert_relative_eq!(rect.distance_ext(&multi_poly), 3.0);
+        assert_relative_eq!(triangle.distance_ext(&multi_ls), 2.0);
+        assert_relative_eq!(triangle.distance_ext(&multi_poly), 3.0);
     }
 
     #[test]

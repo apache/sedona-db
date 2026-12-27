@@ -82,11 +82,17 @@ echo "using Rust compiler: '${RUSTC_VERSION}'"
 # to a very, very short path. If we don't do this, we run out of path length
 # to compile components of the aws-lc-sys crate. This also lets us better
 # cache the compilation.
+#
+# The automatic vcpkg checkout needs a short path for the same reason: vcpkg
+# installs OpenSSL to a staging path that contains the checkout path twice, and
+# ranlib fails when that exceeds 260 characters under R's temporary directory.
+VCPKG_DIR=""
 if [ -n "$SEDONADB_TARGET_DIR" ];then
   TARGET_DIR="$SEDONADB_TARGET_DIR"
 elif [ -n "$GITHUB_ACTIONS" ]; then
   mkdir C:/sedonadb_tmp
   TARGET_DIR="C:/sedonadb_tmp"
+  VCPKG_DIR="C:/sedonadb_tmp/vcpkg"
 else
   TARGET_DIR="$(pwd)/src/rust/target"
 fi
@@ -178,7 +184,7 @@ if [ "${NEEDS_S2}" = true ] || [ "${NEEDS_GDAL}" = true ] || [ "${NEEDS_PROJ}" =
   esac
 
   if [ "${SEDONADB_SETUP_VCPKG}" = true ] && [ -z "${VCPKG_ROOT}" ]; then
-    VCPKG_ROOT="$(sh tools/setup-vcpkg.sh)" || exit 1
+    VCPKG_ROOT="$(sh tools/setup-vcpkg.sh "${VCPKG_DIR}")" || exit 1
   fi
 
   if [ -z "${VCPKG_ROOT}" ] || [ ! -x "${VCPKG_ROOT}/vcpkg.exe" ]; then
@@ -205,6 +211,14 @@ if [ "${NEEDS_S2}" = true ] || [ "${NEEDS_GDAL}" = true ] || [ "${NEEDS_PROJ}" =
   export SEDONADB_R_CFLAGS="${CPPFLAGS} ${CFLAGS}"
   export SEDONADB_R_CXXFLAGS="${CPPFLAGS} ${CXXFLAGS}"
   export SEDONADB_R_LDFLAGS="${LDFLAGS}"
+
+  # vcpkg also builds tools that run during the build (e.g., pkgconf). On arm64,
+  # build them with R's compiler too: the x64 host triplet would mix an x86_64
+  # gcc found elsewhere on PATH with the aarch64 windres from Rtools.
+  case "${TARGET}" in
+    aarch64-*) VCPKG_HOST_TRIPLET="sedonadb-arm64-mingw-static-release" ;;
+    *) VCPKG_HOST_TRIPLET="x64-mingw-static" ;;
+  esac
 fi
 
 if [ "${NEEDS_S2}" = true ]; then
@@ -217,7 +231,7 @@ if [ "${NEEDS_S2}" = true ]; then
   echo "building s2geography dependencies with R's compiler (${CC}, ${CXX})"
   "${VCPKG_ROOT}/vcpkg.exe" \
     --overlay-triplets="${VCPKG_OVERLAY_TRIPLETS}" \
-    --host-triplet=x64-mingw-static \
+    --host-triplet="${VCPKG_HOST_TRIPLET}" \
     --triplet="${S2_VCPKG_TARGET_TRIPLET}" \
     install openssl abseil s2geometry || exit 1
 
@@ -237,14 +251,14 @@ if [ "${NEEDS_GDAL}" = true ] || [ "${NEEDS_PROJ}" = true ]; then
     echo "building GDAL and PROJ with R's compiler (${CC}, ${CXX})"
     "${VCPKG_ROOT}/vcpkg.exe" \
       --overlay-triplets="${VCPKG_OVERLAY_TRIPLETS}" \
-      --host-triplet=x64-mingw-static \
+      --host-triplet="${VCPKG_HOST_TRIPLET}" \
       --triplet="${SPATIAL_VCPKG_TARGET_TRIPLET}" \
       install "gdal[core]" || exit 1
   else
     echo "building PROJ with R's compiler (${CC}, ${CXX})"
     "${VCPKG_ROOT}/vcpkg.exe" \
       --overlay-triplets="${VCPKG_OVERLAY_TRIPLETS}" \
-      --host-triplet=x64-mingw-static \
+      --host-triplet="${VCPKG_HOST_TRIPLET}" \
       --triplet="${SPATIAL_VCPKG_TARGET_TRIPLET}" \
       install proj || exit 1
   fi
