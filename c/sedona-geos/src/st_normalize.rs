@@ -19,18 +19,27 @@ use std::sync::Arc;
 use arrow_array::builder::BinaryBuilder;
 use datafusion_common::{error::Result, DataFusionError};
 use datafusion_expr::ColumnarValue;
+use geo_traits::{
+    GeometryCollectionTrait, GeometryTrait, GeometryType, MultiLineStringTrait, MultiPointTrait,
+    MultiPolygonTrait,
+};
 use sedona_expr::{
     item_crs::ItemCrsKernel,
     scalar_udf::{ScalarKernelRef, SedonaScalarKernel},
 };
-use sedona_geometry::wkb_factory::WKB_MIN_PROBABLE_BYTES;
+use sedona_functions::executor::WkbExecutor;
+use sedona_geometry::wkb_factory::{
+    write_wkb_geometrycollection_header, write_wkb_multilinestring_header,
+    write_wkb_multipoint_header, write_wkb_multipolygon_header, WKB_MIN_PROBABLE_BYTES,
+};
 use sedona_schema::{
     datatypes::{SedonaType, WKB_GEOGRAPHY, WKB_GEOMETRY},
     matchers::ArgMatcher,
 };
+use wkb::reader::Wkb;
 
-use crate::executor::GeosExecutor;
 use crate::geos_to_wkb::write_geos_geometry;
+use crate::wkb_to_geos::GEOSWkbFactory;
 
 /// ST_Normalize() implementation using the geos crate
 pub fn st_normalize_impl() -> Vec<ScalarKernelRef> {
@@ -59,7 +68,8 @@ impl SedonaScalarKernel for STNormalize {
         arg_types: &[SedonaType],
         args: &[ColumnarValue],
     ) -> Result<ColumnarValue> {
-        let executor = GeosExecutor::new(arg_types, args);
+        let executor = WkbExecutor::new(arg_types, args);
+        let factory = GEOSWkbFactory::new();
         let mut builder = BinaryBuilder::with_capacity(
             executor.num_iterations(),
             WKB_MIN_PROBABLE_BYTES * executor.num_iterations(),
@@ -67,7 +77,7 @@ impl SedonaScalarKernel for STNormalize {
         executor.execute_wkb_void(|maybe_wkb| {
             match maybe_wkb {
                 Some(wkb) => {
-                    invoke_scalar(wkb, &mut builder)?;
+                    invoke_scalar(&factory, wkb, &mut builder)?;
                     builder.append_value([]);
                 }
                 _ => builder.append_null(),
@@ -80,14 +90,37 @@ impl SedonaScalarKernel for STNormalize {
     }
 }
 
-fn invoke_scalar(geos_geom: &geos::Geometry, writer: &mut impl std::io::Write) -> Result<()> {
-    let mut geometry = Clone::clone(geos_geom);
-    geometry
-        .normalize()
-        .map_err(|e| DataFusionError::Execution(format!("Failed to normalize geometry: {e}")))?;
-
-    write_geos_geometry(&geometry, writer)?;
-    Ok(())
+fn invoke_scalar(
+    factory: &GEOSWkbFactory,
+    wkb: &Wkb,
+    writer: &mut impl std::io::Write,
+) -> Result<()> {
+    // GEOS loses Z/M on collections with no members. Only the header needs
+    // writing in that case. Collections with empty members still need sorting.
+    match wkb.as_type() {
+        GeometryType::MultiPoint(mp) if mp.num_points() == 0 => {
+            write_wkb_multipoint_header(writer, wkb.dim(), 0)
+        }
+        GeometryType::MultiLineString(ml) if ml.num_line_strings() == 0 => {
+            write_wkb_multilinestring_header(writer, wkb.dim(), 0)
+        }
+        GeometryType::MultiPolygon(mp) if mp.num_polygons() == 0 => {
+            write_wkb_multipolygon_header(writer, wkb.dim(), 0)
+        }
+        GeometryType::GeometryCollection(gc) if gc.num_geometries() == 0 => {
+            write_wkb_geometrycollection_header(writer, wkb.dim(), 0)
+        }
+        _ => {
+            let mut geometry = factory
+                .create(wkb)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            geometry.normalize().map_err(|e| {
+                DataFusionError::Execution(format!("Failed to normalize geometry: {e}"))
+            })?;
+            return write_geos_geometry(&geometry, writer);
+        }
+    }
+    .map_err(|e| DataFusionError::External(Box::new(e)))
 }
 
 #[cfg(test)]
@@ -174,9 +207,18 @@ mod tests {
     }
 
     #[rstest]
-    fn udf_empty_simple_geometry_dimensions(
+    fn udf_empty_geometry_dimensions(
         #[values(WKB_GEOMETRY, WKB_VIEW_GEOMETRY)] sedona_type: SedonaType,
-        #[values("POINT", "LINESTRING", "POLYGON")] geometry_type: &str,
+        #[values(
+            "POINT",
+            "LINESTRING",
+            "POLYGON",
+            "MULTIPOINT",
+            "MULTILINESTRING",
+            "MULTIPOLYGON",
+            "GEOMETRYCOLLECTION"
+        )]
+        geometry_type: &str,
         #[values("", " Z", " M", " ZM")] dimension: &str,
     ) {
         let udf = SedonaScalarUDF::from_impl("st_normalize", st_normalize_impl());
@@ -193,13 +235,32 @@ mod tests {
         sedona_testing::compare::assert_array_equal(&result, &expected, &WKB_GEOMETRY);
     }
 
+    #[rstest]
+    fn normalize_empty_collection_writes_little_endian_wkb(
+        #[values(4u32, 5, 6, 7)] geometry_type: u32,
+        #[values(0u32, 1, 2, 3)] dimension: u32,
+    ) {
+        let wkb_type = geometry_type + dimension * 1000;
+        let mut big_endian = [0; 9];
+        big_endian[1..5].copy_from_slice(&wkb_type.to_be_bytes());
+        let input = wkb::reader::read_wkb(&big_endian).unwrap();
+        let mut output = Vec::new();
+        invoke_scalar(&GEOSWkbFactory::new(), &input, &mut output).unwrap();
+
+        let mut little_endian = [0; 9];
+        little_endian[0] = 1;
+        little_endian[1..5].copy_from_slice(&wkb_type.to_le_bytes());
+        assert_eq!(output, little_endian);
+    }
+
     #[test]
     fn invoke_scalar_normalizes_via_geos_without_mutating_input() {
         let geom = Geometry::new_from_wkt("POLYGON((1 1, 1 0, 0 0, 0 1, 1 1))").unwrap();
-        let original_wkt = geom.to_wkt().unwrap();
+        let original_wkb = geom.to_wkb().unwrap();
+        let input = wkb::reader::read_wkb(&original_wkb).unwrap();
 
         let mut normalized_wkb = Vec::new();
-        invoke_scalar(&geom, &mut normalized_wkb).unwrap();
+        invoke_scalar(&GEOSWkbFactory::new(), &input, &mut normalized_wkb).unwrap();
 
         let normalized = Geometry::new_from_wkb(&normalized_wkb).unwrap();
         assert_eq!(
@@ -207,6 +268,6 @@ mod tests {
             "POLYGON ((0 0, 0 1, 1 1, 1 0, 0 0))"
         );
 
-        assert_eq!(geom.to_wkt().unwrap(), original_wkt);
+        assert_eq!(input.buf(), geom.to_wkb().unwrap());
     }
 }
