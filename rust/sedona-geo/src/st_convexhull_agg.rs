@@ -643,7 +643,11 @@ mod tests {
         let batches = vec![vec![Some("POINT (0 1)"), None, Some("POINT (4 5)")]];
         let expected = create_scalar_item_crs(Some("LINESTRING (0 1, 4 5)"), None, &WKB_GEOMETRY);
 
-        assert_scalar_equal(&tester.aggregate_wkt(batches).unwrap(), &expected);
+        assert_scalar_equal(
+            &tester.aggregate_wkt(batches).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 
     #[rstest]

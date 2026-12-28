@@ -317,7 +317,7 @@ mod tests {
 
     fn assert_union_equals(actual: &ScalarValue, expected_wkt: Option<&str>) {
         let expected = create_scalar(expected_wkt, &WKB_GEOMETRY);
-        assert_scalar_equal(&normalized(actual), &normalized(&expected));
+        assert_scalar_equal(&normalized(actual), &normalized(&expected), &WKB_GEOMETRY);
     }
 
     fn create_udf() -> SedonaAggregateUDF {

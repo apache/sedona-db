@@ -313,6 +313,63 @@ mod tests {
         assert_eq!(result, ScalarValue::Float64(Some(expected)));
     }
 
+    #[rstest]
+    #[case("POINT (1 2)", "MULTILINESTRING (EMPTY, (0 0, 1 1))", 1.0)]
+    #[case("POINT (4 0)", "MULTIPOLYGON (EMPTY, ((0 0, 1 0, 1 1, 0 0)))", 3.0)]
+    #[case("LINESTRING (0 0, 3 0)", "MULTIPOINT (EMPTY, (1 2))", 2.0)]
+    #[case("POLYGON ((0 0, 1 0, 1 1, 0 0))", "MULTIPOINT ((4 0), EMPTY)", 3.0)]
+    #[case("MULTIPOINT (EMPTY, (0 0))", "MULTIPOINT ((3 4), EMPTY)", 5.0)]
+    #[case(
+        "MULTILINESTRING (EMPTY, (0 0, 1 0))",
+        "MULTILINESTRING ((0 2, 1 2), EMPTY)",
+        2.0
+    )]
+    #[case(
+        "MULTIPOINT ((4 0), EMPTY)",
+        "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 0)), EMPTY)",
+        3.0
+    )]
+    #[case(
+        "GEOMETRYCOLLECTION (MULTILINESTRING (EMPTY, (0 0, 1 1)))",
+        "POINT (1 2)",
+        1.0
+    )]
+    fn multi_geometry_with_empty_member(
+        #[case] geom0: &str,
+        #[case] geom1: &str,
+        #[case] expected: f64,
+    ) {
+        let distance = ScalarUdfTester::new(
+            SedonaScalarUDF::from_impl("st_distance", st_distance_impl()).into(),
+            vec![WKB_GEOMETRY, WKB_GEOMETRY],
+        );
+        let dwithin = ScalarUdfTester::new(
+            SedonaScalarUDF::from_impl("st_dwithin", crate::st_dwithin::st_dwithin_impl()).into(),
+            vec![
+                WKB_GEOMETRY,
+                WKB_GEOMETRY,
+                SedonaType::Arrow(DataType::Float64),
+            ],
+        );
+
+        for (lhs, rhs) in [(geom0, geom1), (geom1, geom0)] {
+            let lhs = create_scalar(Some(lhs), &WKB_GEOMETRY);
+            let rhs = create_scalar(Some(rhs), &WKB_GEOMETRY);
+            assert_eq!(
+                distance
+                    .invoke_scalar_scalar(lhs.clone(), rhs.clone())
+                    .unwrap(),
+                ScalarValue::Float64(Some(expected))
+            );
+            assert_eq!(
+                dwithin
+                    .invoke_scalar_scalar_scalar(lhs, rhs, ScalarValue::Float64(Some(0.5)))
+                    .unwrap(),
+                ScalarValue::Boolean(Some(false))
+            );
+        }
+    }
+
     #[test]
     fn collection_member_at_the_largest_distance() {
         // f64::MAX is a real distance, not a marker for a collection without members
