@@ -280,10 +280,7 @@ fn write_interpolated_coords<C: CoordTrait<T = f64>>(
         ));
     }
 
-    if num_segments == 1 {
-        // No subdivision needed, just write end coordinate
-        write_wkb_coord_trait(writer, c2)?;
-    } else {
+    if num_segments > 1 {
         // Branch once on dimension size, then run tight loop
         match dims.size() {
             2 => write_interpolated_2d(writer, c1, c2, num_segments)?,
@@ -296,6 +293,10 @@ fn write_interpolated_coords<C: CoordTrait<T = f64>>(
             }
         }
     }
+
+    // Copy the end coordinate, because interpolating it can be off by a rounding error,
+    // which would also leave a ring unclosed
+    write_wkb_coord_trait(writer, c2)?;
 
     Ok(num_segments)
 }
@@ -311,7 +312,7 @@ fn write_interpolated_2d<C: CoordTrait<T = f64>>(
     let x2 = c2.x();
     let y2 = c2.y();
 
-    for i in 1..=num_segments {
+    for i in 1..num_segments {
         let t = i as f64 / num_segments as f64;
         writer.write_all(&lerp(x1, x2, t).to_le_bytes())?;
         writer.write_all(&lerp(y1, y2, t).to_le_bytes())?;
@@ -333,7 +334,7 @@ fn write_interpolated_3d<C: CoordTrait<T = f64>>(
     let y2 = c2.y();
     let d2 = c2.nth_or_panic(2);
 
-    for i in 1..=num_segments {
+    for i in 1..num_segments {
         let t = i as f64 / num_segments as f64;
         writer.write_all(&lerp(x1, x2, t).to_le_bytes())?;
         writer.write_all(&lerp(y1, y2, t).to_le_bytes())?;
@@ -358,7 +359,7 @@ fn write_interpolated_4d<C: CoordTrait<T = f64>>(
     let z2 = c2.nth_or_panic(2);
     let m2 = c2.nth_or_panic(3);
 
-    for i in 1..=num_segments {
+    for i in 1..num_segments {
         let t = i as f64 / num_segments as f64;
         writer.write_all(&lerp(x1, x2, t).to_le_bytes())?;
         writer.write_all(&lerp(y1, y2, t).to_le_bytes())?;
@@ -708,6 +709,30 @@ mod tests {
             &WKB_GEOMETRY,
         );
         assert_array_equal(&result, &expected, &WKB_GEOMETRY);
+    }
+
+    #[rstest]
+    #[case(
+        "LINESTRING Z (5.7 8 5.7, 0.6 1.2 0.6)",
+        "LINESTRING Z (5.7 8 5.7, 3.15 4.6 3.15, 0.6 1.2 0.6)"
+    )]
+    #[case(
+        "LINESTRING ZM (5.7 8 5.7 8, 0.6 1.2 0.6 1.2)",
+        "LINESTRING ZM (5.7 8 5.7 8, 3.15 4.6 3.15 4.6, 0.6 1.2 0.6 1.2)"
+    )]
+    #[case(
+        "POLYGON ((0.6 1.2, 5.7 1.2, 5.7 8, 0.6 1.2))",
+        "POLYGON ((0.6 1.2, 3.1500000000000004 1.2, 5.7 1.2, 5.7 4.6, 5.7 8, 3.15 4.6, 0.6 1.2))"
+    )]
+    fn test_original_vertices_are_exact(#[case] wkt: &str, #[case] expected: &str) {
+        let tester = ScalarUdfTester::new(
+            st_segmentize_udf().into(),
+            vec![WKB_GEOMETRY, SedonaType::Arrow(DataType::Float64)],
+        );
+
+        // Interpolating the vertex at (0.6 1.2) gives 5.7 + 1.0 * (0.6 - 5.7) = 0.5999999999999996
+        let result = tester.invoke_scalar_scalar(wkt, 5.0).unwrap();
+        tester.assert_scalar_result_equals(result, expected);
     }
 
     #[rstest]

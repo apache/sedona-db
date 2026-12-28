@@ -20,7 +20,8 @@
 
 /// Linearly interpolate between `a` and `b` at parameter `t`.
 ///
-/// `lerp(a, b, 0.0) == a` and `lerp(a, b, 1.0) == b`. This is the single-scalar
+/// `lerp(a, b, 0.0) == a`, but `lerp(a, b, 1.0)` can differ from `b` by a rounding
+/// error, so callers that need the end point must copy it. This is the single-scalar
 /// primitive behind every densification path so the interpolation math is not
 /// re-derived per caller (per-dimension `ST_Segmentize` interpolation, per-axis
 /// footprint densification).
