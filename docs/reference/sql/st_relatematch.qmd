@@ -35,7 +35,13 @@ patterns without recomputing the relationship between the geometries.
 Each pattern character tests the corresponding cell in the matrix.
 `F` requires an empty intersection, `T` requires any non-empty intersection,
 and `0`, `1`, or `2` requires that exact dimension. A wildcard (`*`) accepts
-any value. Letters are case insensitive. A null argument produces null.
+any value. Pattern letters are case-sensitive. An unrecognized pattern character
+never matches.
+
+Matrix letters are case-insensitive. A matrix may also contain `T` (a non-empty
+intersection of unspecified dimension) or `*` (an unspecified cell, matched
+only by a wildcard). Missing trailing cells are treated as `F`. A null argument
+produces null.
 
 ## Examples
 Test whether the first six cells are non-empty and the remaining three are empty.

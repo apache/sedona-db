@@ -761,3 +761,42 @@ def test_st_relate_pattern(eng, geom1, geom2, pattern, expected):
         f"SELECT ST_Relate({geom_or_null(geom1)}, {geom_or_null(geom2)}, {pattern_sql})",
         expected,
     )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+def test_st_relatematch(eng):
+    eng = eng.create_or_skip()
+    eng.assert_query_result(
+        """
+        SELECT matrix, pattern, expected
+        FROM (VALUES
+            ('101202FFF', 'TTTTTTFFF', true),
+            ('0FFFFF212', '1********', false),
+            ('0fffff212', '0FFFFF212', true),
+            ('0FFFFF212', 't*f**f***', false),
+            ('tFFFFFFFF', 'T********', true),
+            ('*FFFFFFFF', 'T********', false),
+            ('*FFFFFFFF', '*********', true),
+            ('0',         '0FFFFFFFF', true),
+            ('0FFFFF212', 'T*******X', false),
+            (NULL,        '*********', NULL),
+            ('0FFFFF212', NULL,        NULL)
+        ) AS t(matrix, pattern, expected)
+        WHERE ST_RelateMatch(matrix, pattern) IS DISTINCT FROM expected
+        """,
+        [],
+    )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+@pytest.mark.parametrize(
+    ("matrix", "pattern", "message"),
+    [
+        ("0FFFFF21X", "F********", "matrix must contain only|Unknown dimension symbol"),
+        ("0FFFFF212", "********", "9-cell pattern|Should be length 9"),
+    ],
+)
+def test_st_relatematch_invalid_input(eng, matrix, pattern, message):
+    eng = eng.create_or_skip()
+    with pytest.raises(Exception, match=message):
+        eng.execute_and_collect(f"SELECT ST_RelateMatch('{matrix}', '{pattern}')")
