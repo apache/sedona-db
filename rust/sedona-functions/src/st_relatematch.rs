@@ -72,23 +72,26 @@ impl SedonaScalarKernel for STRelateMatch {
 }
 
 fn matches_pattern(matrix: &str, pattern: &str) -> Result<bool> {
-    if matrix.len() != 9 || pattern.len() != 9 {
-        return exec_err!("ST_RelateMatch requires a 9-character matrix and pattern");
+    if matrix.len() > 9 || pattern.len() != 9 {
+        return exec_err!(
+            "ST_RelateMatch requires a matrix of at most 9 cells and a 9-cell pattern"
+        );
     }
 
-    // Validate all nine cells even when an earlier cell did not match.
+    // GEOS initializes unspecified matrix cells to F.
+    let dimensions = matrix.bytes().chain(std::iter::repeat(b'F'));
     let mut matched = true;
-    for (dimension, mask) in zip(matrix.bytes(), pattern.bytes()) {
+    for (dimension, mask) in zip(dimensions, pattern.bytes()) {
         let dimension = dimension.to_ascii_uppercase();
-        if !matches!(dimension, b'F' | b'0'..=b'2') {
-            return exec_err!("ST_RelateMatch matrix must contain only F, 0, 1 or 2");
+        if !matches!(dimension, b'F' | b'T' | b'*' | b'0'..=b'2') {
+            return exec_err!("ST_RelateMatch matrix must contain only F, T, *, 0, 1 or 2");
         }
 
-        matched &= match mask.to_ascii_uppercase() {
+        matched &= match mask {
             b'*' => true,
-            b'T' => dimension != b'F',
+            b'T' => matches!(dimension, b'T' | b'0'..=b'2'),
             exact @ (b'F' | b'0'..=b'2') => dimension == exact,
-            _ => return exec_err!("ST_RelateMatch pattern must contain only *, T, F, 0, 1 or 2"),
+            _ => false,
         };
     }
     Ok(matched)
@@ -119,7 +122,7 @@ mod tests {
             ("101202FFF", "TTTTTTFFF", true),
             ("0FFFFF212", "0FFFFF212", true),
             ("0FFFFF212", "1********", false),
-            ("0FFFFF212", "t*f**f***", true),
+            ("0FFFFF212", "t*f**f***", false),
             ("FF0FFF0F2", "T********", false),
             ("FF0FFF0F2", "*********", true),
         ] {
@@ -145,10 +148,9 @@ mod tests {
     fn reject_invalid_matrices_and_patterns() {
         let tester = tester();
         for (matrix, pattern) in [
-            ("FF0FFF0F", "*********"),
+            ("FF0FFF0F22", "*********"),
             ("FF0FFF0F2", "**********"),
             ("FF0FFF0F3", "*********"),
-            ("FF0FFF0F2", "T*******X"),
         ] {
             assert!(tester.invoke_scalar_scalar(matrix, pattern).is_err());
         }

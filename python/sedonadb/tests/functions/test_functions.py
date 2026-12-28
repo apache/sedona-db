@@ -1409,6 +1409,58 @@ def test_st_dimension(eng, geom, expected):
     eng.assert_query_result(f"SELECT ST_Dimension({geom_or_null(geom)})", expected)
 
 
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+@pytest.mark.parametrize(
+    ("geom", "expected"),
+    [
+        (None, None),
+        ("POINT ZM (1 2 3 4)", "GEOMETRYCOLLECTION ZM (POINT ZM (1 2 3 4))"),
+        ("POINT EMPTY", "GEOMETRYCOLLECTION (POINT EMPTY)"),
+        ("LINESTRING EMPTY", "GEOMETRYCOLLECTION (LINESTRING EMPTY)"),
+        ("POLYGON EMPTY", "GEOMETRYCOLLECTION (POLYGON EMPTY)"),
+        ("MULTIPOINT Z EMPTY", "GEOMETRYCOLLECTION Z EMPTY"),
+        (
+            "MULTIPOINT M ((3 4 5), (1 2 3))",
+            "GEOMETRYCOLLECTION M (POINT M (3 4 5), POINT M (1 2 3))",
+        ),
+        (
+            "MULTILINESTRING (EMPTY, (1 2, 3 4))",
+            "GEOMETRYCOLLECTION (LINESTRING EMPTY, LINESTRING (1 2, 3 4))",
+        ),
+        (
+            "MULTIPOLYGON (((0 0, 1 0, 0 1, 0 0)))",
+            "GEOMETRYCOLLECTION (POLYGON ((0 0, 1 0, 0 1, 0 0)))",
+        ),
+        (
+            "GEOMETRYCOLLECTION (MULTIPOINT ((1 2), (3 4)), GEOMETRYCOLLECTION EMPTY)",
+            "GEOMETRYCOLLECTION (MULTIPOINT ((1 2), (3 4)), GEOMETRYCOLLECTION EMPTY)",
+        ),
+    ],
+)
+def test_st_forcecollection(eng, geom, expected):
+    eng = eng.create_or_skip()
+    # PostGIS WKB serialization collapses collections containing only empty members.
+    # Compare WKT inside each engine so the number and types of members are visible.
+    eng.assert_query_result(
+        f"SELECT ST_AsText(ST_ForceCollection({geom_or_null(geom)})) "
+        f"IS NOT DISTINCT FROM ST_AsText({geom_or_null(expected)}::geometry)",
+        True,
+    )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+@pytest.mark.parametrize("function", ["ST_ForceCollection", "ST_ShiftLongitude"])
+def test_collection_and_longitude_preserve_srid(eng, function):
+    eng = eng.create_or_skip()
+    eng.assert_query_result(
+        f"""
+        SELECT ST_SRID({function}(ST_SetSRID(ST_Point(-10, 5), srid)))
+        FROM (VALUES (4269), (4326)) AS t(srid) ORDER BY srid
+        """,
+        [("4269",), ("4326",)],
+    )
+
+
 @pytest.mark.parametrize(
     "wkt",
     [
@@ -3883,6 +3935,19 @@ def test_st_pointn(eng, geometry, n, expected):
     eng.assert_query_result(
         f"SELECT ST_PointN({geom_or_null(geometry)}, {val_or_null(n)})",
         expected,
+    )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+def test_st_pointn_index_column(eng):
+    eng = eng.create_or_skip()
+    eng.assert_query_result(
+        """
+        SELECT ST_PointN(ST_GeomFromText('LINESTRING (1 2, 3 4, 5 6)'), n)
+        FROM (VALUES (1, 2), (2, NULL), (3, -1), (4, 0), (5, 4)) AS t(id, n)
+        ORDER BY id
+        """,
+        [("POINT (3 4)",), (None,), ("POINT (5 6)",), (None,), (None,)],
     )
 
 
