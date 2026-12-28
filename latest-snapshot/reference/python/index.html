@@ -9566,7 +9566,8 @@ row.</p>
           –
           <div class="doc-md-description">
             <p>One or more list/array column names to expand. At least
-one is required.</p>
+one is required. Names are literal, so <code>"t.vals"</code> is a column
+called <code>t.vals</code>, not the column <code>vals</code> of <code>t</code>.</p>
           </div>
         </li>
     </ul>
@@ -12315,8 +12316,7 @@ then every side carries the same CRS.</p>
         <p>One raster decoded to plain values.</p>
 <p><code>pixels</code> is <code>(band, rows, cols)</code> and <code>nodata</code> holds one sentinel per band
 (unpacked in the band's dtype). The grid is stated as exactly one of
-<code>gdal_transform</code> — GDAL-order <code>(origin_x, scale_x, skew_x, origin_y,
-skew_y, scale_y)</code> — or, for a north-up grid, the readable <code>bbox</code> spelling
+<code>gdal_transform</code> — GDAL-order <code>(origin_x, scale_x, skew_x, origin_y, skew_y, scale_y)</code> — or, for a north-up grid, the readable <code>bbox</code> spelling
 <code>(minx, miny, maxx, maxy)</code> (pixel size derived from the data's shape),
 mirroring <code>write_geotiff</code>. Either way the instance carries a
 <code>gdal_transform</code>: decoders produce transforms and <code>assert_decoded_equal</code>

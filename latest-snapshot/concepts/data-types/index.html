@@ -2325,8 +2325,7 @@ extension metadata and a fixed five-field Arrow <code>Struct</code> layout:</p>
 <li><code>bands: List&lt;Struct&lt;...&gt;&gt;</code> (nullable) — N-dimensional bands, each carrying
   <code>name</code>, <code>dim_names</code>, <code>source_shape</code>, <code>data_type</code> (<code>UInt32</code> discriminant of
   <code>BandDataType</code>: 8/16/32/64-bit signed/unsigned integers and 32/64-bit
-  floats), <code>nodata</code>, nullable <code>view</code> (a list of <code>(source_axis, start, step,
-  steps)</code> descriptors where <code>NULL</code> means the identity view), <code>outdb_uri</code>,
+  floats), <code>nodata</code>, nullable <code>view</code> (a list of <code>(source_axis, start, step, steps)</code> descriptors where <code>NULL</code> means the identity view), <code>outdb_uri</code>,
   <code>outdb_format</code>, and <code>data</code> (<code>BinaryView</code>).</li>
 </ul>
 <h2 id="logical-argument-types-argmatcher">Logical argument types: <code>ArgMatcher</code><a class="headerlink" href="#logical-argument-types-argmatcher" title="Permanent link">¶</a></h2>
@@ -2454,8 +2453,7 @@ cross-cutting rules consistently across kernels:</p>
 <li><strong>Column-level CRS compatibility is checked automatically.</strong> All arguments
    matching <code>is_geometry_or_geography()</code> must have equal CRSes under
    <a href="../crs/#equality-how-sedonadb-compares-two-crses">SedonaDB's CRS equality rule</a>;
-   otherwise <code>match_args()</code> returns a planning error (<code>Mismatched CRS
-   arguments</code>).</li>
+   otherwise <code>match_args()</code> returns a planning error (<code>Mismatched CRS arguments</code>).</li>
 <li><strong>Output CRS is propagated automatically.</strong> If the matcher's <code>out_type</code> is a
    WKB variant (<code>Wkb</code>, <code>WkbLarge</code>, or <code>WkbView</code>), <code>match_args()</code> attaches the
    matched input CRS to it via <code>with_crs()</code>.</li>

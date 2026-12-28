@@ -541,6 +541,10 @@
          <lastmod>2026-12-28</lastmod>
     </url>
     <url>
+         <loc>https://sedona.apache.org/sedonadb/latest/reference/sql/st_forcecollection/</loc>
+         <lastmod>2026-12-28</lastmod>
+    </url>
+    <url>
          <loc>https://sedona.apache.org/sedonadb/latest/reference/sql/st_geogfromwkb/</loc>
          <lastmod>2026-12-28</lastmod>
     </url>
@@ -578,6 +582,10 @@
     </url>
     <url>
          <loc>https://sedona.apache.org/sedonadb/latest/reference/sql/st_geomfromewkt/</loc>
+         <lastmod>2026-12-28</lastmod>
+    </url>
+    <url>
+         <loc>https://sedona.apache.org/sedonadb/latest/reference/sql/st_geomfromgeohash/</loc>
          <lastmod>2026-12-28</lastmod>
     </url>
     <url>
@@ -773,6 +781,10 @@
          <lastmod>2026-12-28</lastmod>
     </url>
     <url>
+         <loc>https://sedona.apache.org/sedonadb/latest/reference/sql/st_pointfromgeohash/</loc>
+         <lastmod>2026-12-28</lastmod>
+    </url>
+    <url>
          <loc>https://sedona.apache.org/sedonadb/latest/reference/sql/st_pointfromtext/</loc>
          <lastmod>2026-12-28</lastmod>
     </url>
@@ -825,6 +837,10 @@
          <lastmod>2026-12-28</lastmod>
     </url>
     <url>
+         <loc>https://sedona.apache.org/sedonadb/latest/reference/sql/st_relatematch/</loc>
+         <lastmod>2026-12-28</lastmod>
+    </url>
+    <url>
          <loc>https://sedona.apache.org/sedonadb/latest/reference/sql/st_reverse/</loc>
          <lastmod>2026-12-28</lastmod>
     </url>
@@ -854,6 +870,10 @@
     </url>
     <url>
          <loc>https://sedona.apache.org/sedonadb/latest/reference/sql/st_setsrid/</loc>
+         <lastmod>2026-12-28</lastmod>
+    </url>
+    <url>
+         <loc>https://sedona.apache.org/sedonadb/latest/reference/sql/st_shiftlongitude/</loc>
          <lastmod>2026-12-28</lastmod>
     </url>
     <url>
