@@ -152,6 +152,14 @@ fn create_knn_test_data(
 }
 
 fn setup_context(options: Option<SpatialJoinOptions>, batch_size: usize) -> Result<SessionContext> {
+    setup_context_with_features(options, batch_size, false)
+}
+
+fn setup_context_with_features(
+    options: Option<SpatialJoinOptions>,
+    batch_size: usize,
+    default_features: bool,
+) -> Result<SessionContext> {
     let mut session_config = SessionConfig::from_env()?
         .with_information_schema(true)
         .with_batch_size(batch_size);
@@ -162,7 +170,11 @@ fn setup_context(options: Option<SpatialJoinOptions>, batch_size: usize) -> Resu
         .optimizer
         .enable_physical_uncorrelated_scalar_subquery = false;
     session_config = session_config.with_option_extension(SedonaOptions::default());
-    let mut state_builder = SessionStateBuilder::new();
+    let mut state_builder = if default_features {
+        SessionStateBuilder::new_with_default_features()
+    } else {
+        SessionStateBuilder::new()
+    };
     if let Some(options) = options {
         state_builder = register_spatial_join_logical_optimizer(state_builder)?;
         state_builder = state_builder.with_query_planner(Arc::new(
@@ -1097,6 +1109,64 @@ async fn test_spatial_partitioned_outer_join(
     };
 
     test_with_join_types(join_type, options, batch_size).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_count_star_with_spatial_exists_semi_anti_joins() -> Result<()> {
+    let ctx = setup_context_with_features(Some(SpatialJoinOptions::default()), 10, true)?;
+
+    let sql = |predicate: &str| {
+        format!(
+            r#"
+            WITH a AS (
+                SELECT * FROM (VALUES
+                    (0, ST_Point(0.0, 0.0)),
+                    (1, ST_Point(1.0, 0.0)),
+                    (2, ST_Point(2.0, 0.0)),
+                    (3, ST_Point(3.0, 0.0)),
+                    (4, ST_Point(4.0, 0.0)),
+                    (5, ST_Point(5.0, 0.0)),
+                    (6, ST_Point(6.0, 0.0)),
+                    (7, ST_Point(7.0, 0.0)),
+                    (8, ST_Point(8.0, 0.0)),
+                    (9, ST_Point(9.0, 0.0))
+                ) AS t(id, geom)
+            ),
+            b AS (
+                SELECT * FROM (VALUES
+                    (0, ST_Point(0.0, 0.0)),
+                    (1, ST_Point(0.1, 0.0)),
+                    (2, ST_Point(0.2, 0.0)),
+                    (3, ST_Point(0.3, 0.0)),
+                    (4, ST_Point(0.4, 0.0))
+                ) AS t(id, geom)
+            )
+            SELECT count(*) AS n
+            FROM a
+            WHERE {predicate}EXISTS (
+                SELECT 1 FROM b WHERE ST_DWithin(a.geom, b.geom, 0.5)
+            )
+            "#
+        )
+    };
+
+    for (predicate, expected) in [("", 1_i64), ("NOT ", 9_i64)] {
+        let df = ctx.sql(&sql(predicate)).await?;
+        let plan = df.clone().create_physical_plan().await?;
+        assert_eq!(collect_spatial_join_exec(&plan)?.len(), 1);
+
+        let batches = df.collect().await?;
+        let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+        let count = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .expect("count(*) should be Int64")
+            .value(0);
+        assert_eq!(count, expected);
+    }
+
     Ok(())
 }
 
