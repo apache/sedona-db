@@ -385,6 +385,14 @@ def test_st_intersects(eng, geom1, geom2, expected):
             "GEOMETRYCOLLECTION (POINT (1 1), LINESTRING (0 0, 1 0))",
             True,
         ),
+        # Every segment of both polygons touches the other polygon
+        ("POLYGON ((0 0, 2 0, 2 2, 0 0))", "POLYGON ((0 0, 2 2, 0 2, 0 0))", True),
+        # A hole that touches a polygon inside it away from the polygon's vertices
+        (
+            "POLYGON ((0 0, 8 0, 8 8, 0 8, 0 0), (2 2, 4 3, 6 2, 6 6, 2 6, 2 2))",
+            "POLYGON ((3 3, 5 3, 4 5, 3 3))",
+            True,
+        ),
         # Identical geometries are not considered touching
         ("POINT (0 0)", "POINT (0 0)", False),
         (

@@ -4475,18 +4475,11 @@ bool tg_poly_touches_poly(const struct tg_poly *a, const struct tg_poly *b) {
         for (int i = 0; i < nholes; i++) {
             const struct tg_ring *hole = tg_poly_hole_at(poly, i);
             if (tg_ring_contains_ring(hole, ring, true)) {
-                // Yes, now check if any exterior points are on the other
-                // hole boundary.
-                int npoints = tg_ring_num_points(ring);
-                for (int j = 0; j < npoints; j++) {
-                    struct tg_point point = tg_ring_point_at(ring, j);
-                    if (tg_line_covers_point((struct tg_line*)hole, point)) {
-                        // Touching
-                        return true;
-                    }
-                }
-                // Not touching and full enclosed in a hole.
-                return false;
+                // Yes, now check if the exterior touches the hole boundary.
+                // A hole point may also fall in the interior of an exterior
+                // segment, so checking the exterior points is not enough.
+                return ring_line_boundary_intersects(hole,
+                    (const struct tg_line*)ring);
             }
         }
     }
@@ -4518,10 +4511,15 @@ bool tg_poly_touches_poly(const struct tg_poly *a, const struct tg_poly *b) {
             atouches = touches;
         }
     }
-    if (atouches > 0 || btouches > 0) {
-        return !(atouches == ansegs && btouches == bnsegs);
+    if (atouches == 0 && btouches == 0) {
+        return false;
     }
-    return false;
+    if (atouches == ansegs && btouches == bnsegs) {
+        // Every segment touches the other ring. The rings are either equal, or
+        // lie next to each other like two triangles that share an edge.
+        return !tg_ring_contains_ring(aext, bext, true);
+    }
+    return true;
 }
 
 struct tg_poly *tg_poly_move(const struct tg_poly *poly, double delta_x,

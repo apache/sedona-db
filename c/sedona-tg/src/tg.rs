@@ -1331,6 +1331,42 @@ mod test {
     }
 
     #[test]
+    fn polygons_touch_along_every_segment() {
+        let triangle = "POLYGON ((0 0, 2 0, 2 2, 0 0))";
+        let donut = "POLYGON ((0 0, 8 0, 8 8, 0 8, 0 0), (2 2, 4 3, 6 2, 6 6, 2 6, 2 2))";
+        for (lhs, rhs, touches) in [
+            // Every segment of both polygons touches the other polygon
+            (triangle, "POLYGON ((0 0, 2 2, 0 2, 0 0))", true),
+            (triangle, "POLYGON ((0 0, 2 2, 0 3, 0 0))", true),
+            (triangle, "POLYGON ((2 0, 4 0, 2 2, 2 0))", true),
+            (
+                "POLYGON ((0 0, 4 0, 4 4, 2 1, 0 0))",
+                "POLYGON ((0 0, 2 1, 4 4, 0 0))",
+                true,
+            ),
+            // ...but these are the same polygon
+            (triangle, triangle, false),
+            (triangle, "POLYGON ((2 2, 0 0, 2 0, 2 2))", false),
+            (triangle, "POLYGON ((0 0, 1 1, 2 2, 2 0, 0 0))", false),
+            // Inside a hole: only a point of the hole touches a segment of the polygon
+            (donut, "POLYGON ((3 3, 5 3, 4 5, 3 3))", true),
+            (donut, "POLYGON ((3 4, 5 4, 4 5, 3 4))", false),
+            (donut, "POLYGON ((2 2, 4 3, 6 2, 6 6, 2 6, 2 2))", true),
+        ] {
+            for index_type in [
+                IndexType::Unindexed,
+                IndexType::Natural,
+                IndexType::YStripes,
+            ] {
+                let a = Geom::parse_wkt(lhs, index_type).unwrap();
+                let b = Geom::parse_wkt(rhs, index_type).unwrap();
+                assert_eq!(Touches::evaluate(&a, &b).unwrap(), touches, "{lhs} {rhs}");
+                assert_eq!(Touches::evaluate(&b, &a).unwrap(), touches, "{rhs} {lhs}");
+            }
+        }
+    }
+
+    #[test]
     fn robust_orientation_underflow_and_overflow() {
         // Underflow in determinant products: different slopes meeting only at (0, 0)
         let l1 = wkb_line(2, &[(0.0, 0.0), (2e-200, 2e-200)]);
