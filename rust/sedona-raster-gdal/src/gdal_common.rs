@@ -566,7 +566,7 @@ pub(crate) fn gdal_path_from_object_store_location(
     base_url: &str,
     location: &ObjectStorePath,
 ) -> Result<String> {
-    let mut url = Url::parse(base_url).map_err(|error| {
+    let url = Url::parse(base_url).map_err(|error| {
         exec_datafusion_err!("Invalid object store URL '{base_url}' for GDAL raster: {error}")
     })?;
 
@@ -583,10 +583,16 @@ pub(crate) fn gdal_path_from_object_store_location(
         return Ok(format!("{base_url}/{}", location.as_ref()));
     }
 
+    object_url(base_url, location)
+}
+
+/// The URL of an object: `location` in the object store at `base_url`, each
+/// segment percent-encoded, so that it parses back to `location`.
+pub(crate) fn object_url(base_url: &str, location: &ObjectStorePath) -> Result<String> {
+    let mut url = Url::parse(base_url)
+        .map_err(|error| exec_datafusion_err!("Invalid object store URL '{base_url}': {error}"))?;
     let mut segments = url.path_segments_mut().map_err(|_| {
-        exec_datafusion_err!(
-            "Object store URL '{base_url}' cannot be used as a hierarchical GDAL URL"
-        )
+        exec_datafusion_err!("Object store URL '{base_url}' is not a hierarchical URL")
     })?;
     segments.pop_if_empty();
     for part in location.parts() {
@@ -626,9 +632,12 @@ pub(crate) fn gdal_codec_band(codec: &Codec) -> std::result::Result<u32, RasterE
 pub(crate) fn gdal_band_source(
     band: &dyn BandRef,
 ) -> std::result::Result<(&str, u32), RasterError> {
-    let chunk = band
-        .chunk()
-        .ok_or_else(|| RasterError::Invalid("out-db band has no chunk to read".to_string()))?;
+    let chunk = band.chunk().ok_or_else(|| {
+        RasterError::Invalid(
+            "out-db band has no chunk to read; load the raster with RS_EnsureLoaded first"
+                .to_string(),
+        )
+    })?;
     let uri = match chunk {
         sedona_raster::chunk::BandChunk {
             uri: Some(uri),
@@ -639,7 +648,8 @@ pub(crate) fn gdal_band_source(
         } => uri,
         _ => {
             return Err(RasterError::Invalid(
-                "GDAL reads whole files only; this band's chunk is a byte range or inline"
+                "GDAL reads whole files only; this band's chunk is a byte range or inline, \
+                 so load the raster with RS_EnsureLoaded first"
                     .to_string(),
             ));
         }

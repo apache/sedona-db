@@ -32,7 +32,7 @@ use sedona_raster::traits::RasterRef;
 use sedona_schema::crs::deserialize_crs;
 use sedona_schema::{datatypes::SedonaType, matchers::ArgMatcher};
 
-use crate::gdal_common::with_gdal;
+use crate::gdal_common::{gdal_band_source, with_gdal};
 use crate::gdal_dataset_provider::{configure_thread_local_options, thread_local_provider};
 
 pub fn rs_metadata_udf() -> SedonaScalarUDF {
@@ -160,6 +160,10 @@ impl SedonaScalarKernel for RsMetaData {
                         if num_bands == 0 {
                             tile_width_builder.append_value(0);
                             tile_height_builder.append_value(0);
+                        } else if has_band_gdal_cannot_open(raster)? {
+                            // Such a band is one stored tile or chunk.
+                            tile_width_builder.append_value(raster.width()? as u64);
+                            tile_height_builder.append_value(raster.height()? as u64);
                         } else {
                             let dataset = provider
                                 .raster_ref_to_gdal(raster)
@@ -199,6 +203,18 @@ impl SedonaScalarKernel for RsMetaData {
 
         executor.finish(Arc::new(struct_array))
     }
+}
+
+/// Whether an out-db band of `raster` is decoded by codecs from its chunk,
+/// rather than read by GDAL from a file.
+fn has_band_gdal_cannot_open(raster: &dyn RasterRef) -> Result<bool> {
+    for band_idx in 0..raster.num_bands() {
+        let band = raster.band(band_idx)?;
+        if !band.is_indb() && gdal_band_source(band.as_ref()).is_err() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]

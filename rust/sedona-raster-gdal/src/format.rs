@@ -52,12 +52,17 @@ use futures::StreamExt;
 use object_store::{ObjectMeta, ObjectStore};
 use sedona_common::sedona_internal_datafusion_err;
 use sedona_raster::builder::RasterBuilder;
-use sedona_raster::{io_budget::RasterIoBudget, raster_loader::io_budget_from_config};
+use sedona_raster::{
+    fetch_limits::FetchLimits,
+    io_budget::RasterIoBudget,
+    raster_loader::{RasterLoaderConfig, io_budget_from_config},
+};
 use sedona_schema::datatypes::SedonaType;
 
 use crate::{
-    gdal_common::{gdal_path_from_object_store_location, with_gdal},
+    gdal_common::{gdal_path_from_object_store_location, object_url, with_gdal},
     raster_loader::CancelOnDrop,
+    tiff_tiles::TiffTiles,
     utils::read_outdb_header,
 };
 
@@ -204,13 +209,18 @@ impl FileFormat for GdalRasterFileFormat {
         // through a shared catalog), so replace the source's creation-session
         // budget with the planning session's handle. This also makes a later
         // `SET sedona.raster.gdal_open_concurrency` effective for existing tables.
-        let conf = if let Some(budget) = io_budget_from_config(state.config_options()) {
+        let conf = if let Some(config) = state
+            .config_options()
+            .extensions
+            .get::<RasterLoaderConfig>()
+        {
             let source = conf
                 .file_source()
                 .downcast_ref::<GdalRasterFileSource>()
                 .cloned()
                 .ok_or_else(|| sedona_internal_datafusion_err!("Expected GdalRasterFileSource"))?
-                .with_budget(budget);
+                .with_budget(config.io_budget())
+                .with_fetch_limits(config.fetch_limits());
             FileScanConfigBuilder::from(conf)
                 .with_source(Arc::new(source))
                 .build()
@@ -235,6 +245,8 @@ struct GdalRasterFileSource {
     extension: String,
     tile: bool,
     budget: RasterIoBudget,
+    /// The session's limits on reads through its object stores.
+    fetch_limits: FetchLimits,
     table_schema: TableSchema,
     batch_size: Option<usize>,
     projection: ProjectionExprs,
@@ -253,6 +265,7 @@ impl GdalRasterFileSource {
             extension,
             tile,
             budget,
+            fetch_limits: FetchLimits::default(),
             table_schema,
             batch_size: None,
             projection,
@@ -262,6 +275,11 @@ impl GdalRasterFileSource {
 
     fn with_budget(mut self, budget: RasterIoBudget) -> Self {
         self.budget = budget;
+        self
+    }
+
+    fn with_fetch_limits(mut self, fetch_limits: FetchLimits) -> Self {
+        self.fetch_limits = fetch_limits;
         self
     }
 }
@@ -281,13 +299,14 @@ impl FileSource for GdalRasterFileSource {
 
     fn create_file_opener(
         &self,
-        _store: Arc<dyn ObjectStore>,
+        store: Arc<dyn ObjectStore>,
         base_config: &FileScanConfig,
         _partition: usize,
     ) -> Result<Arc<dyn FileOpener>> {
         let split_projection =
             SplitProjection::new(self.table_schema.file_schema(), &self.projection);
         let opener: Arc<dyn FileOpener> = Arc::new(GdalRasterFileOpener {
+            store: self.fetch_limits.limit_store(store),
             base_url: base_config.object_store_url.to_string(),
             tile: self.tile,
             budget: self.budget.clone(),
@@ -354,6 +373,7 @@ impl FileSource for GdalRasterFileSource {
 
 #[derive(Debug, Clone)]
 struct GdalRasterFileOpener {
+    store: Arc<dyn ObjectStore>,
     base_url: String,
     tile: bool,
     budget: RasterIoBudget,
@@ -365,6 +385,8 @@ impl FileOpener for GdalRasterFileOpener {
     fn open(&self, file: PartitionedFile) -> Result<FileOpenFuture> {
         let path =
             gdal_path_from_object_store_location(&self.base_url, &file.object_meta.location)?;
+        let uri = object_url(&self.base_url, &file.object_meta.location)?;
+        let store = Arc::clone(&self.store);
         let tile = self.tile;
         let budget = self.budget.clone();
         let batch_size = self.batch_size;
@@ -373,50 +395,55 @@ impl FileOpener for GdalRasterFileOpener {
         Ok(Box::pin(async move {
             let cancel = Arc::new(AtomicBool::new(false));
             let _guard = CancelOnDrop(Arc::clone(&cancel));
+            let tiles = if tile {
+                Some(TiffTiles::read(store.as_ref(), &file.object_meta, uri).await?)
+            } else {
+                None
+            };
             // Opening and reading the header is mandatory even though the schema is
             // fixed: this populates the raster's grid, CRS, bands, and nodata. GDAL
             // is synchronous, so keep the open off DataFusion's async worker. The
             // budget is session-wide, rather than per opener or partition, so its
             // limit remains the configured total when DataFusion scans file groups
             // concurrently.
-            let batches = tokio::task::spawn_blocking(move || {
-                let header = {
-                    let _permit = budget.acquire_blocking();
-                    // Dropping the future cannot stop a running blocking task.
-                    // Check after waiting so cancelled opens never start I/O.
-                    if cancel.load(Ordering::Acquire) {
-                        return Err(exec_datafusion_err!("GDAL raster header open cancelled"));
-                    }
-                    with_gdal(|gdal| read_outdb_header(gdal, &path))?
-                };
-                let capacity = if tile { header.tile_count()? } else { 1 };
-                let mut builder = RasterBuilder::new(capacity);
-                if tile {
-                    header.append_tiles_to(&path, &mut builder)?;
-                } else {
-                    header.append_to(&path, &mut builder)?;
+            let (header, path) = tokio::task::spawn_blocking(move || {
+                let _permit = budget.acquire_blocking();
+                // Dropping the future cannot stop a running blocking task.
+                // Check after waiting so cancelled opens never start I/O.
+                if cancel.load(Ordering::Acquire) {
+                    return Err(exec_datafusion_err!("GDAL raster header open cancelled"));
                 }
-
-                let raster: ArrayRef = Arc::new(builder.finish()?);
-                let mut batch = RecordBatch::try_new(gdal_raster_schema(), vec![raster])?;
-                batch = batch.project(&file_projection)?;
-
-                let batches = if batch_size == 0 || batch.num_rows() <= batch_size {
-                    vec![batch]
-                } else {
-                    (0..batch.num_rows())
-                        .step_by(batch_size)
-                        .map(|offset| {
-                            batch.slice(offset, batch_size.min(batch.num_rows() - offset))
-                        })
-                        .collect()
-                };
-                Ok::<_, DataFusionError>(batches)
+                let header = with_gdal(|gdal| read_outdb_header(gdal, &path))?;
+                Ok::<_, DataFusionError>((header, path))
             })
             .await
             .map_err(|error| exec_datafusion_err!("GDAL raster reader task failed: {error}"))??;
 
-            Ok(futures::stream::iter(batches.into_iter().map(Ok)).boxed())
+            if let Some(tiles) = &tiles {
+                header.check_tiles(tiles)?;
+            }
+            let rows = tiles.as_ref().map_or(1, TiffTiles::count);
+            let batch_size = if batch_size == 0 {
+                rows.max(1)
+            } else {
+                batch_size
+            };
+            // Every row has its own copy of the CRS, so a file of many tiles is
+            // built as it is read rather than all at once.
+            let batches = (0..rows).step_by(batch_size).map(move |start| {
+                let range = start..rows.min(start.saturating_add(batch_size));
+                let mut builder = RasterBuilder::new(range.len());
+                if let Some(tiles) = &tiles {
+                    header.append_tiles_to(tiles, range, &mut builder)?;
+                } else {
+                    header.append_to(&path, &mut builder)?;
+                }
+                let raster: ArrayRef = Arc::new(builder.finish()?);
+                let batch = RecordBatch::try_new(gdal_raster_schema(), vec![raster])?;
+                Ok(batch.project(&file_projection)?)
+            });
+
+            Ok(futures::stream::iter(batches).boxed())
         }))
     }
 }
@@ -462,6 +489,7 @@ mod tests {
         let mut file = PartitionedFile::new("", std::fs::metadata(&raster_path).unwrap().len());
         file.object_meta.location = ObjectStorePath::from_filesystem_path(&raster_path).unwrap();
         let opener = GdalRasterFileOpener {
+            store: Arc::new(object_store::memory::InMemory::new()),
             base_url: "file://".to_string(),
             tile: false,
             budget: RasterIoBudget::new(1),
@@ -490,6 +518,7 @@ mod tests {
         let mut file = PartitionedFile::new("", std::fs::metadata(&raster_path).unwrap().len());
         file.object_meta.location = ObjectStorePath::parse(object_path).unwrap();
         let opener = GdalRasterFileOpener {
+            store: Arc::new(object_store::memory::InMemory::new()),
             base_url,
             tile: false,
             budget: RasterIoBudget::new(1),
@@ -543,6 +572,7 @@ mod tests {
         let budget = RasterIoBudget::new(1);
         let held = budget.try_acquire().unwrap();
         let opener = GdalRasterFileOpener {
+            store: Arc::new(object_store::memory::InMemory::new()),
             base_url,
             tile: false,
             budget: budget.clone(),
@@ -698,6 +728,19 @@ mod tests {
             gdal_path_from_object_store_location("https://host", &location).unwrap(),
             "https://host/a%2520b.tif"
         );
+    }
+
+    #[test]
+    fn object_urls_parse_back_to_the_object() {
+        let location = ObjectStorePath::parse("folder with spaces/a%20b#c?\\d.tif").unwrap();
+        for base_url in ["file:///", "s3://bucket", "https://host/"] {
+            let url = url::Url::parse(&object_url(base_url, &location).unwrap()).unwrap();
+            assert_eq!((url.query(), url.fragment()), (None, None));
+            assert_eq!(
+                ObjectStorePath::from_url_path(url.path()).unwrap(),
+                location
+            );
+        }
     }
 
     #[test]

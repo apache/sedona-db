@@ -45,6 +45,7 @@ mod rs_reproject_match;
 mod rs_resample;
 mod rs_tile;
 mod rs_zonal_stats;
+mod tiff_tiles;
 mod utils;
 
 // Re-export main dataset conversion functions

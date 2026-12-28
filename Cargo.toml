@@ -89,6 +89,7 @@ arrow-json = { version = "59.3.0" }
 arrow-schema = { version = "59.3.0" }
 async-trait = { version = "0.1.87" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 bytemuck = "1.25"
 byteorder = "1"
 bytes = "1.11"

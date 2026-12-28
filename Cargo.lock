@@ -6248,6 +6248,8 @@ dependencies = [
  "arrow-schema",
  "async-trait",
  "axum",
+ "base64 0.22.1",
+ "bytes",
  "criterion",
  "datafusion",
  "datafusion-catalog",
