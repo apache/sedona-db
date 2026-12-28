@@ -2461,6 +2461,27 @@ def test_st_fromgeohash(eng, args, cell, center):
     )
 
 
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+@pytest.mark.parametrize(
+    ("geohash", "expected"),
+    [
+        ("zzzzzzzzzzzzzzzzzzzzzz", "POINT (180 90)"),
+        ("xbpbpbpbpbpbpbpbpbpbpb", "LINESTRING (180 0, 180 4.9960036108132044e-15)"),
+        ("upbpbpbpbpbpbpbpbpbpbp", "LINESTRING (0 90, 9.992007221626409e-15 90)"),
+    ],
+)
+def test_st_geomfromgeohash_collapsed_cell(eng, geohash, expected):
+    eng = eng.create_or_skip()
+    # WKB preserves the tiny difference between the endpoints of each line.
+    eng.assert_query_result(
+        f"""
+        SELECT ST_IsValid(cell) AND ST_AsBinary(cell) = ST_AsBinary({geom_or_null(expected)})
+        FROM (SELECT ST_GeomFromGeoHash('{geohash}') AS cell) AS t
+        """,
+        True,
+    )
+
+
 @pytest.mark.parametrize("args", ["'s', -1", "'sa', 2", "'sa', NULL"])
 def test_st_fromgeohash_invalid_input(args):
     eng = SedonaDB.create_or_skip()
