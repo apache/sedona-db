@@ -219,8 +219,9 @@ pub(super) async fn exec_and_print(
     let dfs = ctx.multi_sql(&sql).await?;
 
     for df in dfs {
-        let adjusted = AdjustedPrintOptions::new(print_options.clone());
-        let adjusted = adjusted.with_plan(df.logical_plan());
+        let adjusted = AdjustedPrintOptions::new(print_options.clone())
+            .with_plan(df.logical_plan())
+            .into_inner();
         let physical_plan = df.create_physical_plan().await?;
 
         // Track memory usage for the query result if it's bounded
@@ -239,30 +240,29 @@ pub(super) async fn exec_and_print(
             let stream = execute_stream(physical_plan, task_ctx.clone())?;
             print_options.print_stream(stream, now, ctx).await?;
         } else {
-            // Bounded stream; collected results size is limited by the maxrows option
+            // Bounded stream; collected results size is limited by the maxrows option,
+            // which only applies to tables: the other formats write every row
             let schema = physical_plan.schema();
             let mut stream = execute_stream(physical_plan, task_ctx.clone())?;
             let mut results = vec![];
             let mut row_count = 0_usize;
-            let max_rows = match print_options.maxrows {
-                MaxRows::Unlimited => usize::MAX,
-                MaxRows::Limited(n) => n,
+            let max_rows = match (&adjusted.format, adjusted.maxrows) {
+                (PrintFormat::Table, MaxRows::Limited(n)) => n,
+                _ => usize::MAX,
             };
             while let Some(batch) = stream.next().await {
                 let batch = batch?;
                 let curr_num_rows = batch.num_rows();
                 // Stop collecting results if the number of rows exceeds the limit
                 // results batch should include the last batch that exceeds the limit
-                if row_count < max_rows + curr_num_rows {
+                if row_count < max_rows.saturating_add(curr_num_rows) {
                     // Try to grow the reservation to accommodate the batch in memory
                     reservation.try_grow(get_record_batch_memory_size(&batch))?;
                     results.push(batch);
                 }
                 row_count += curr_num_rows;
             }
-            adjusted
-                .into_inner()
-                .print_batches(schema, &results, now, row_count, ctx)?;
+            adjusted.print_batches(schema, &results, now, row_count, ctx)?;
             reservation.free();
         }
     }
