@@ -54,7 +54,6 @@ pub fn scalar_kernels() -> Vec<(&'static str, Vec<ScalarKernelRef>)> {
 pub fn aggregate_kernels() -> Vec<(&'static str, Vec<SedonaAccumulatorRef>)> {
     define_aggregate_kernels!(
         "st_convexhull_agg" => crate::st_convexhull_agg::st_convexhull_agg_impl,
-        "st_intersection_agg" => crate::st_intersection_agg::st_intersection_agg_impl,
     )
 }
 
