@@ -84,6 +84,13 @@ case "$(uname -s)" in
     VCPKG_BOOTSTRAP="$(cygpath -w "${VCPKG_DIR}/bootstrap-vcpkg.bat")"
     cmd.exe //c "${VCPKG_BOOTSTRAP}" -disableMetrics >&2
     ;;
+  Darwin)
+    # The bootstrap downloads vcpkg-macos and can fail on a connection reset.
+    sh "${VCPKG_DIR}/bootstrap-vcpkg.sh" -disableMetrics >&2 || {
+      echo "** Retrying vcpkg bootstrap" >&2
+      sh "${VCPKG_DIR}/bootstrap-vcpkg.sh" -disableMetrics >&2
+    }
+    ;;
   *)
     sh "${VCPKG_DIR}/bootstrap-vcpkg.sh" -disableMetrics >&2
     ;;
