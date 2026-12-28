@@ -93,6 +93,9 @@ from sedonadb.testing import geom_or_null, PostGIS, SedonaDB, val_or_null
             "POINT (1 0)",
             True,
         ),
+        # Points on the boundary are fine if another one is in the interior
+        ("LINESTRING (0 0, 2 0)", "MULTIPOINT ((0 0), (1 0))", True),
+        ("LINESTRING (0 0, 2 0)", "MULTIPOINT ((0 0), (2 0))", False),
     ],
 )
 def test_st_contains(eng, geom1, geom2, expected):

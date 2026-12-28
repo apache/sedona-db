@@ -6487,12 +6487,18 @@ static bool line_contains_base_geom(struct tg_line *line,
         case TG_GEOMETRYCOLLECTION: {
             bool contains = false;
             if (geom->multi && geom->multi->ngeoms > 0) {
-                contains = true;
                 for (int i = 0; i < geom->multi->ngeoms; i++) {
-                    if (!line_contains_geom(line, geom->multi->geoms[i])) {
+                    if ((geom->multi->geoms[i]->head.flags&IS_EMPTY) == IS_EMPTY) {
+                        continue;
+                    }
+
+                    if (!line_covers_geom(line, geom->multi->geoms[i])) {
                         contains = false;
                         break;
                     }
+
+                    // Require at least one interior intersection
+                    contains = contains || line_contains_geom(line, geom->multi->geoms[i]);
                 }
             }
             return contains;

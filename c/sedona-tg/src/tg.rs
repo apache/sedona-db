@@ -1522,6 +1522,26 @@ mod test {
     }
 
     #[test]
+    fn line_contains_collection_with_boundary_point() {
+        let line = "LINESTRING (0 0, 2 0)";
+        for (other, expected) in [
+            // One point in the interior is enough, the others may be on the boundary
+            ("MULTIPOINT ((0 0), (1 0))", true),
+            ("MULTIPOINT ((1 0), (0 0), (2 0))", true),
+            (
+                "GEOMETRYCOLLECTION (POINT (0 0), LINESTRING (0 0, 1 0))",
+                true,
+            ),
+            ("MULTIPOINT ((0 0), (2 0))", false),
+            ("MULTIPOINT ((0 0), (1 0), (3 0))", false),
+            ("MULTIPOINT ((3 0), (1 0))", false),
+        ] {
+            test_predicate::<Contains>(line, other, expected);
+            test_predicate::<Within>(other, line, expected);
+        }
+    }
+
+    #[test]
     fn closed_linestring_has_no_boundary() {
         let closed_square = "LINESTRING (0 0, 1 0, 1 1, 0 1, 0 0)";
 
