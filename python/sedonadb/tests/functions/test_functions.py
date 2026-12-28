@@ -2427,6 +2427,74 @@ def test_st_geohash_antimeridian_bbox_diverges_from_postgis(eng):
 
 @pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
 @pytest.mark.parametrize(
+    ("args", "cell", "center"),
+    [
+        ("NULL", None, None),
+        ("NULL, 1", None, None),
+        ("NULL, NULL", None, None),
+        ("NULL, -1", None, None),
+        (
+            "''",
+            "POLYGON ((-180 -90, -180 90, 180 90, 180 -90, -180 -90))",
+            "POINT (0 0)",
+        ),
+        ("'s'", "POLYGON ((0 0, 0 45, 45 45, 45 0, 0 0))", "POINT (22.5 22.5)"),
+        ("'S00t', 1", "POLYGON ((0 0, 0 45, 45 45, 45 0, 0 0))", "POINT (22.5 22.5)"),
+        (
+            "'9q', NULL",
+            "POLYGON ((-123.75 33.75, -123.75 39.375, -112.5 39.375, -112.5 33.75, -123.75 33.75))",
+            "POINT (-118.125 36.5625)",
+        ),
+        (
+            "'s00t', 0",
+            "POLYGON ((-180 -90, -180 90, 180 90, 180 -90, -180 -90))",
+            "POINT (0 0)",
+        ),
+        ("'s', 9", "POLYGON ((0 0, 0 45, 45 45, 45 0, 0 0))", "POINT (22.5 22.5)"),
+        ("'s', -1", "POLYGON ((0 0, 0 45, 45 45, 45 0, 0 0))", "POINT (22.5 22.5)"),
+        ("'sa', 1", "POLYGON ((0 0, 0 45, 45 45, 45 0, 0 0))", "POINT (22.5 22.5)"),
+    ],
+)
+def test_st_fromgeohash(eng, args, cell, center):
+    eng = eng.create_or_skip()
+    eng.assert_query_result(
+        f"SELECT ST_GeomFromGeoHash({args}), ST_PointFromGeoHash({args})",
+        (cell, center),
+    )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+@pytest.mark.parametrize(
+    ("geohash", "expected"),
+    [
+        ("zzzzzzzzzzzzzzzzzzzzzz", "POINT (180 90)"),
+        ("xbpbpbpbpbpbpbpbpbpbpb", "LINESTRING (180 0, 180 4.9960036108132044e-15)"),
+        ("upbpbpbpbpbpbpbpbpbpbp", "LINESTRING (0 90, 9.992007221626409e-15 90)"),
+    ],
+)
+def test_st_geomfromgeohash_collapsed_cell(eng, geohash, expected):
+    eng = eng.create_or_skip()
+    # WKB preserves the tiny difference between the endpoints of each line.
+    eng.assert_query_result(
+        f"""
+        SELECT ST_IsValid(cell) AND ST_AsBinary(cell) = ST_AsBinary({geom_or_null(expected)})
+        FROM (SELECT ST_GeomFromGeoHash('{geohash}') AS cell) AS t
+        """,
+        True,
+    )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+@pytest.mark.parametrize("function", ["ST_GeomFromGeoHash", "ST_PointFromGeoHash"])
+@pytest.mark.parametrize("args", ["'sa'", "'sa', 2", "'sa', NULL", "'sa', -1"])
+def test_st_fromgeohash_invalid_input(eng, function, args):
+    eng = eng.create_or_skip()
+    with pytest.raises(Exception, match="(?i)invalid.*character"):
+        eng.execute_and_collect(f"SELECT {function}({args})")
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+@pytest.mark.parametrize(
     ("wkt", "expected"),
     [
         (None, None),
