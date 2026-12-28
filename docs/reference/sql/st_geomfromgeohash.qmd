@@ -17,7 +17,7 @@
 # under the License.
 
 title: ST_GeomFromGeoHash
-description: Returns the bounding polygon of a GeoHash cell.
+description: Returns the envelope of a GeoHash cell.
 kernels:
   - returns: geometry
     args:
@@ -34,8 +34,12 @@ kernels:
 
 ## Description
 
-Decodes a case-insensitive GeoHash into a bounding polygon with longitude and
-latitude in degrees. Omitting `precision`, passing `NULL`, or specifying a
+Decodes a case-insensitive GeoHash into a cell envelope with longitude and
+latitude in degrees. The envelope is a polygon for cells with positive width
+and height. If floating-point rounding collapses one dimension, the function
+returns a line. If both dimensions collapse, it returns a point.
+
+Omitting `precision`, passing `NULL`, or specifying a
 precision greater than the string length decodes the full GeoHash. A shorter
 precision selects a larger cell using just that many leading characters.
 An empty string or zero precision selects the whole world.

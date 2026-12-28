@@ -25,7 +25,10 @@ use datafusion_common::{
 };
 use datafusion_expr::{ColumnarValue, Volatility};
 use sedona_expr::scalar_udf::{SedonaScalarKernel, SedonaScalarUDF};
-use sedona_geometry::wkb_factory::{write_wkb_point, write_wkb_polygon};
+use sedona_geometry::{
+    interval::{Interval, IntervalTrait, WraparoundInterval},
+    wkb_factory::{write_wkb_point, write_wkb_polygon},
+};
 use sedona_schema::{
     datatypes::{SedonaType, WKB_GEOMETRY},
     matchers::ArgMatcher,
@@ -33,10 +36,11 @@ use sedona_schema::{
 
 use crate::{
     executor::WkbExecutor,
+    st_envelope::write_envelope,
     st_geohash::{BASE32, precision_as_int64},
 };
 
-/// Construct the bounding polygon of a GeoHash cell.
+/// Construct the envelope of a GeoHash cell.
 pub fn st_geomfromgeohash_udf() -> SedonaScalarUDF {
     SedonaScalarUDF::new(
         "st_geomfromgeohash",
@@ -111,6 +115,14 @@ impl SedonaScalarKernel for GeoHashDecoder {
                 Self::Center => {
                     write_wkb_point(&mut builder, (west.midpoint(east), south.midpoint(north)))
                 }
+                Self::Cell if west == east || south == north => {
+                    write_envelope(
+                        &WraparoundInterval::new(west, east),
+                        &Interval::new(south, north),
+                        &mut builder,
+                    )?;
+                    Ok(())
+                }
                 Self::Cell => write_wkb_polygon(
                     &mut builder,
                     [
@@ -181,6 +193,27 @@ mod tests {
         );
         tester.assert_scalar_result_equals(tester.invoke_scalar("").unwrap(), "POINT (0 0)");
         tester.assert_scalar_result_equals(tester.invoke_scalar("a").unwrap(), ScalarValue::Null);
+    }
+
+    #[test]
+    fn decode_collapsed_cell() {
+        let tester = ScalarUdfTester::new(
+            st_geomfromgeohash_udf().into(),
+            vec![SedonaType::Arrow(DataType::Utf8)],
+        );
+        for (hash, expected) in [
+            ("zzzzzzzzzzzzzzzzzzzzzz", "POINT (180 90)"),
+            (
+                "xbpbpbpbpbpbpbpbpbpbpb",
+                "LINESTRING (180 0, 180 4.9960036108132044e-15)",
+            ),
+            (
+                "upbpbpbpbpbpbpbpbpbpbp",
+                "LINESTRING (0 90, 9.992007221626409e-15 90)",
+            ),
+        ] {
+            tester.assert_scalar_result_equals(tester.invoke_scalar(hash).unwrap(), expected);
+        }
     }
 
     #[test]
