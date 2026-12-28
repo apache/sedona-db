@@ -6550,6 +6550,7 @@ dependencies = [
  "datafusion-common",
  "datafusion-expr",
  "geo",
+ "geo-traits",
  "rstest",
  "sedona",
  "sedona-expr",

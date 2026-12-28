@@ -38,6 +38,7 @@ sedona = { workspace = true }
 sedona-testing = { workspace = true, features = ["criterion"] }
 wkb = { workspace = true }
 geo = { workspace = true }
+geo-traits = { workspace = true }
 
 [dependencies]
 arrow-schema = { workspace = true }
