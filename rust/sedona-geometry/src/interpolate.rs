@@ -20,11 +20,9 @@
 
 /// Linearly interpolate between `a` and `b` at parameter `t`.
 ///
-/// `lerp(a, b, 0.0) == a`, but `lerp(a, b, 1.0)` can differ from `b` by a rounding
-/// error, so callers that need the end point must copy it. This is the single-scalar
-/// primitive behind every densification path so the interpolation math is not
-/// re-derived per caller (per-dimension `ST_Segmentize` interpolation, per-axis
-/// footprint densification).
+/// Copy either endpoint directly when its exact value is required. If `b - a`
+/// overflows, the result at `t = 0.0` is NaN. Rounding can also change the
+/// result at `t = 1.0` even when the difference is finite.
 #[inline]
 pub fn lerp(a: f64, b: f64, t: f64) -> f64 {
     a + t * (b - a)

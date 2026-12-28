@@ -252,10 +252,11 @@ fn calc_num_segments<C: CoordTrait<T = f64>>(c1: &C, c2: &C, max_segment_length:
     let dy = c2.y() - c1.y();
     let distance = (dx * dx + dy * dy).sqrt();
 
-    if distance <= max_segment_length {
-        1
-    } else {
+    if distance > max_segment_length {
         (distance / max_segment_length).ceil() as usize
+    } else {
+        // A NaN distance also takes this path: copy and count the endpoint once.
+        1
     }
 }
 
@@ -372,7 +373,9 @@ fn write_interpolated_4d<C: CoordTrait<T = f64>>(
 #[cfg(test)]
 mod tests {
     use arrow_schema::DataType;
+    use datafusion_common::ScalarValue;
     use rstest::rstest;
+    use sedona_geometry::wkb_factory::wkb_linestring;
     use sedona_schema::datatypes::{WKB_GEOMETRY_ITEM_CRS, WKB_VIEW_GEOMETRY};
     use sedona_testing::compare::assert_array_equal;
     use sedona_testing::create::create_array;
@@ -733,6 +736,18 @@ mod tests {
         // Interpolating the vertex at (0.6 1.2) gives 5.7 + 1.0 * (0.6 - 5.7) = 0.5999999999999996
         let result = tester.invoke_scalar_scalar(wkt, 5.0).unwrap();
         tester.assert_scalar_result_equals(result, expected);
+    }
+
+    #[test]
+    fn test_nan_edge_preserves_linestring_wkb() {
+        let tester = ScalarUdfTester::new(
+            st_segmentize_udf().into(),
+            vec![WKB_GEOMETRY, SedonaType::Arrow(DataType::Float64)],
+        );
+        let coords = [(0.0, 0.0), (f64::NAN, 1.0), (2.0, 2.0)];
+        let input = ScalarValue::Binary(Some(wkb_linestring(coords.into_iter()).unwrap()));
+        let result = tester.invoke_scalar_scalar(input.clone(), 5.0).unwrap();
+        assert_eq!(result, input);
     }
 
     #[rstest]
