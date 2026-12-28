@@ -117,6 +117,9 @@ pub trait IntervalTrait: std::fmt::Debug + PartialEq + Sized {
     /// Returns a new interval where both endpoints are moved outward by the given distance.
     /// For regular intervals, this expands both lo and hi by the distance.
     /// For wraparound intervals, this may result in the full interval if expansion is large enough.
+    ///
+    /// The result contains every value whose computed distance to this interval is at most
+    /// `distance`. An endpoint is rounded outward where it would otherwise exclude one.
     fn expand_by(&self, distance: f64) -> Self;
 
     /// Compute the interval contained by both self and other
@@ -271,7 +274,7 @@ impl IntervalTrait for Interval {
             return *self;
         }
 
-        Self::new(self.lo - distance, self.hi + distance)
+        Self::new(expand_lo(self.lo, distance), expand_hi(self.hi, distance))
     }
 
     fn intersection(&self, other: &Self) -> Result<Self, SedonaGeometryError> {
@@ -283,6 +286,25 @@ impl IntervalTrait for Interval {
             Ok(Self::new(new_lo, new_hi))
         }
     }
+}
+
+/// Compute `lo - distance` such that no `value` below it satisfies `lo - value <= distance`
+///
+/// The two subtractions round differently: `1.0 - 0.3` is `0.7`, but `1.0 - 0.7` is
+/// `0.30000000000000004`. If the next value outward still satisfies the comparison, subtracting the
+/// next larger distance gives a result that is not above any value that does.
+fn expand_lo(lo: f64, distance: f64) -> f64 {
+    let expanded = lo - distance;
+    if lo - expanded.next_down() <= distance {
+        lo - distance.next_up()
+    } else {
+        expanded
+    }
+}
+
+/// Compute `hi + distance` such that no `value` above it satisfies `value - hi <= distance`
+fn expand_hi(hi: f64, distance: f64) -> f64 {
+    -expand_lo(-hi, distance)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -670,8 +692,8 @@ impl IntervalTrait for WraparoundInterval {
         // Wraparound interval (a, b) where a > b excludes the region (b, a)
         // To expand by distance d, we shrink the excluded region from (b, a) to (b+d, a-d)
         // This means the new wraparound interval becomes (a-d, b+d)
-        let excluded_lo = self.inner.hi + distance; // b + d
-        let excluded_hi = self.inner.lo - distance; // a - d
+        let excluded_lo = expand_hi(self.inner.hi, distance); // b + d
+        let excluded_hi = expand_lo(self.inner.lo, distance); // a - d
 
         // If the excluded region disappears (excluded_lo >= excluded_hi), we get the full interval
         if excluded_lo >= excluded_hi {
@@ -966,6 +988,22 @@ mod test {
         // Expanding by positive distance
         assert_eq!(finite.expand_by(2.0), T::new(8.0, 22.0));
         assert_eq!(finite.expand_by(5.0), T::new(5.0, 25.0));
+
+        // Values whose computed distance is exactly the expansion are included:
+        // 1.0 - 0.3 is 0.7, but 1.0 - 0.7 is 0.30000000000000004
+        assert!(T::new(1.0, 1.0).expand_by(0.7).intersects_value(0.3));
+        assert!(T::new(-1.0, -1.0).expand_by(0.7).intersects_value(-0.3));
+
+        // 1.0 - -tiny is 1.0, but 1.0 - 1.0 is 0.0
+        let tiny = 2f64.powi(-54);
+        assert!(T::new(1.0, 1.0).expand_by(1.0).intersects_value(-tiny));
+        assert!(T::new(-1.0, -1.0).expand_by(1.0).intersects_value(tiny));
+
+        // Only the endpoint that would exclude such a value is rounded outward:
+        // 1.0 - (-1.0).next_down() is 2.0, but 5.0.next_up() - 3.0 is more than 2.0
+        let expanded = T::new(1.0, 3.0).expand_by(2.0);
+        assert!(expanded.intersects_value((-1f64).next_down()));
+        assert_eq!(expanded.hi(), 5.0);
 
         // Expanding by zero does nothing
         assert_eq!(finite.expand_by(0.0), finite);
