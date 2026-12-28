@@ -508,10 +508,16 @@ mod test {
             Some((70, 80).into()),
         );
 
-        // Expand by a positive distance - only x and y should change
+        // Expand by a positive distance - only x and y should change, rounded outward
         let expanded = xyzm.expand_by(5.0);
-        assert_eq!(expanded.x(), &WraparoundInterval::new(5.0, 25.0));
-        assert_eq!(expanded.y(), &Interval::new(25.0, 45.0));
+        assert_eq!(
+            expanded.x(),
+            &WraparoundInterval::new(5f64.next_down().next_down(), 25f64.next_up())
+        );
+        assert_eq!(
+            expanded.y(),
+            &Interval::new(25f64.next_down(), 45f64.next_up())
+        );
         assert_eq!(expanded.z(), &Some(Interval::new(50.0, 60.0))); // unchanged
         assert_eq!(expanded.m(), &Some(Interval::new(70.0, 80.0))); // unchanged
 
@@ -530,15 +536,24 @@ mod test {
         // Test with missing z and m dimensions
         let xy_only = BoundingBox::xy((10, 20), (30, 40));
         let expanded_xy = xy_only.expand_by(3.0);
-        assert_eq!(expanded_xy.x(), &WraparoundInterval::new(7.0, 23.0));
-        assert_eq!(expanded_xy.y(), &Interval::new(27.0, 43.0));
+        assert_eq!(
+            expanded_xy.x(),
+            &WraparoundInterval::new(7f64.next_down(), 23f64.next_up())
+        );
+        assert_eq!(
+            expanded_xy.y(),
+            &Interval::new(27f64.next_down(), 43f64.next_up())
+        );
         assert!(expanded_xy.z().is_none());
         assert!(expanded_xy.m().is_none());
 
         // Test with empty intervals
         let bbox_with_empty = BoundingBox::xy((10, 20), Interval::empty());
         let expanded_empty = bbox_with_empty.expand_by(5.0);
-        assert_eq!(expanded_empty.x(), &WraparoundInterval::new(5.0, 25.0));
+        assert_eq!(
+            expanded_empty.x(),
+            &WraparoundInterval::new(5f64.next_down().next_down(), 25f64.next_up())
+        );
         assert_eq!(expanded_empty.y(), &Interval::empty());
 
         // Test with wraparound x interval
@@ -548,8 +563,11 @@ mod test {
         // So the new interval should be (160, -160)
         assert_eq!(
             expanded_wraparound.x(),
-            &WraparoundInterval::new(160.0, -160.0)
+            &WraparoundInterval::new(160f64.next_down(), (-160f64).next_up())
         );
-        assert_eq!(expanded_wraparound.y(), &Interval::new(20.0, 50.0));
+        assert_eq!(
+            expanded_wraparound.y(),
+            &Interval::new(20f64.next_down(), 50f64.next_up())
+        );
     }
 }
