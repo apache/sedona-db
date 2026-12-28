@@ -21,7 +21,6 @@ use std::sync::Arc;
 use crate::spatial_predicate::{
     DistancePredicate, KNNPredicate, RelationPredicate, SpatialPredicate, SpatialRelationType,
 };
-use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion_common::ScalarValue;
 use datafusion_common::{
     Column as LogicalColumn, JoinSide,
@@ -140,20 +139,7 @@ fn extract_spatial_predicate(
     }
 
     if let Some(distance_predicate) = match_distance_predicate(expr, column_indices) {
-        // The join keeps pairs that are exactly at the distance, so a strict comparison
-        // stays in the remainder to leave them out.
-        let is_strict = expr
-            .downcast_ref::<BinaryExpr>()
-            .is_some_and(|e| matches!(e.op(), Operator::Lt | Operator::Gt));
-        // The remainder evaluates the comparison again, so a volatile one could give
-        // another result there. Leave it to the ordinary join.
-        if is_strict && is_volatile(expr) {
-            return None;
-        }
-        return Some((
-            SpatialPredicate::Distance(distance_predicate),
-            is_strict.then(|| Arc::clone(expr)),
-        ));
+        return Some((SpatialPredicate::Distance(distance_predicate), None));
     }
 
     if let Some(binary_expr) = expr.downcast_ref::<BinaryExpr>() {
@@ -304,6 +290,7 @@ fn match_distance_predicate(
         arg0,
         arg1,
         arg_distance,
+        is_strict,
     } = parse_distance_predicate(expr)?;
 
     // Try to find the expressions that evaluates to the arguments of the spatial function
@@ -319,21 +306,15 @@ fn match_distance_predicate(
     let arg_dist_reprojected =
         reproject_column_references_for_side(&arg_distance, column_indices, arg_dist_side);
 
-    match (arg0_side, arg1_side) {
-        (JoinSide::Left, JoinSide::Right) => Some(DistancePredicate::new(
-            arg0_reprojected,
-            arg1_reprojected,
-            arg_dist_reprojected,
-            arg_dist_side,
-        )),
-        (JoinSide::Right, JoinSide::Left) => Some(DistancePredicate::new(
-            arg1_reprojected,
-            arg0_reprojected,
-            arg_dist_reprojected,
-            arg_dist_side,
-        )),
-        _ => None,
-    }
+    let (left, right) = match (arg0_side, arg1_side) {
+        (JoinSide::Left, JoinSide::Right) => (arg0_reprojected, arg1_reprojected),
+        (JoinSide::Right, JoinSide::Left) => (arg1_reprojected, arg0_reprojected),
+        _ => return None,
+    };
+    Some(
+        DistancePredicate::new(left, right, arg_dist_reprojected, arg_dist_side)
+            .with_strict(is_strict),
+    )
 }
 
 /// Match the scalar function expression to a KNN predicate such as

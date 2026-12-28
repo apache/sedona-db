@@ -653,7 +653,11 @@ async fn test_distance_join_at_the_distance(
 
     let df = ctx.sql(&sql).await?;
     let plan = df.clone().create_physical_plan().await?;
-    assert_eq!(collect_spatial_join_exec(&plan)?.len(), 1);
+    let spatial_joins = collect_spatial_join_exec(&plan)?;
+    assert_eq!(spatial_joins.len(), 1);
+    // The join computes the distance, so its filter must not compute it again
+    let filter = format!("{:?}", spatial_joins[0].filter);
+    assert!(!filter.to_lowercase().contains("st_distance"), "{filter}");
 
     let mut pairs = Vec::new();
     for batch in df.collect().await? {
@@ -671,9 +675,7 @@ async fn test_distance_join_at_the_distance(
 /// A volatile distance is evaluated only once, even if the comparison is strict
 #[rstest]
 #[tokio::test]
-async fn test_distance_join_with_volatile_distance(
-    #[values(("<", 0), ("<=", 1))] (op, num_spatial_joins): (&str, usize),
-) -> Result<()> {
+async fn test_distance_join_with_volatile_distance(#[values("<", "<=")] op: &str) -> Result<()> {
     let ctx = setup_context(Some(SpatialJoinOptions::default()), 8192)?;
 
     // Returns 2 on the first call and 0.5 after that
@@ -707,7 +709,7 @@ async fn test_distance_join_with_volatile_distance(
     let num_rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
     assert_eq!(num_rows, 1);
     assert_eq!(num_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(collect_spatial_join_exec(&plan)?.len(), num_spatial_joins);
+    assert_eq!(collect_spatial_join_exec(&plan)?.len(), 1);
     Ok(())
 }
 
