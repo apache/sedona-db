@@ -2432,6 +2432,7 @@ def test_st_geohash_antimeridian_bbox_diverges_from_postgis(eng):
         ("NULL", None, None),
         ("NULL, 1", None, None),
         ("NULL, NULL", None, None),
+        ("NULL, -1", None, None),
         (
             "''",
             "POLYGON ((-180 -90, -180 90, 180 90, 180 -90, -180 -90))",
@@ -2450,6 +2451,7 @@ def test_st_geohash_antimeridian_bbox_diverges_from_postgis(eng):
             "POINT (0 0)",
         ),
         ("'s', 9", "POLYGON ((0 0, 0 45, 45 45, 45 0, 0 0))", "POINT (22.5 22.5)"),
+        ("'s', -1", "POLYGON ((0 0, 0 45, 45 45, 45 0, 0 0))", "POINT (22.5 22.5)"),
         ("'sa', 1", "POLYGON ((0 0, 0 45, 45 45, 45 0, 0 0))", "POINT (22.5 22.5)"),
     ],
 )
@@ -2482,13 +2484,13 @@ def test_st_geomfromgeohash_collapsed_cell(eng, geohash, expected):
     )
 
 
-@pytest.mark.parametrize("args", ["'s', -1", "'sa', 2", "'sa', NULL"])
-def test_st_fromgeohash_invalid_input(args):
-    eng = SedonaDB.create_or_skip()
-    eng.assert_query_result(
-        f"SELECT ST_GeomFromGeoHash({args}), ST_PointFromGeoHash({args})",
-        (None, None),
-    )
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+@pytest.mark.parametrize("function", ["ST_GeomFromGeoHash", "ST_PointFromGeoHash"])
+@pytest.mark.parametrize("args", ["'sa'", "'sa', 2", "'sa', NULL", "'sa', -1"])
+def test_st_fromgeohash_invalid_input(eng, function, args):
+    eng = eng.create_or_skip()
+    with pytest.raises(Exception, match="(?i)invalid.*character"):
+        eng.execute_and_collect(f"SELECT {function}({args})")
 
 
 @pytest.mark.parametrize("eng", [SedonaDB, PostGIS])

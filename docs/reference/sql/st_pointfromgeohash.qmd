@@ -35,13 +35,12 @@ kernels:
 ## Description
 
 Decodes a case-insensitive GeoHash into a center point with longitude and
-latitude in degrees. Omitting `precision`, passing `NULL`, or specifying a
-precision greater than the string length decodes the full GeoHash. A shorter
-precision selects a larger cell using just that many leading characters.
+latitude in degrees. An omitted, `NULL`, or negative `precision` decodes the
+full GeoHash. A positive precision decodes up to that many leading characters.
 An empty string or zero precision selects the whole world.
 
-A `NULL` GeoHash, a negative precision, or an invalid character in the decoded
-prefix returns `NULL`.
+A `NULL` GeoHash returns `NULL`. An invalid character in the decoded prefix
+raises an error.
 
 ## Examples
 

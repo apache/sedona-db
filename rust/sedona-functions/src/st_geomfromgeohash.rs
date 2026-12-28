@@ -22,6 +22,7 @@ use arrow_schema::DataType;
 use datafusion_common::{
     cast::{as_int64_array, as_string_view_array},
     error::{DataFusionError, Result},
+    exec_datafusion_err,
 };
 use datafusion_expr::{ColumnarValue, Volatility};
 use sedona_expr::scalar_udf::{SedonaScalarKernel, SedonaScalarUDF};
@@ -93,23 +94,18 @@ impl SedonaScalarKernel for GeoHashDecoder {
         let mut builder = BinaryBuilder::with_capacity(len, item_bytes * len);
 
         for (i, hash) in as_string_view_array(&hashes)?.iter().enumerate() {
-            // Like Apache Sedona, return NULL for negative precision or an invalid prefix.
-            // PostGIS instead decodes the full hash for negative precision and errors on bad input.
-            let limit = match precision {
-                Some(values) if !values.is_null(i) => {
-                    let value = values.value(i);
-                    if value < 0 {
-                        builder.append_null();
-                        continue;
-                    }
-                    usize::try_from(value).unwrap_or(usize::MAX)
-                }
-                _ => usize::MAX, // Omitted or NULL precision selects the full hash.
-            };
-            let Some([west, south, east, north]) = hash.and_then(|s| decode_cell(s, limit)) else {
+            let Some(hash) = hash else {
                 builder.append_null();
                 continue;
             };
+            // Negative and oversized precisions both select the full hash.
+            let limit = match precision {
+                Some(values) if !values.is_null(i) => {
+                    usize::try_from(values.value(i)).unwrap_or(hash.len())
+                }
+                _ => hash.len(),
+            };
+            let [west, south, east, north] = decode_cell(hash, limit)?;
 
             match self {
                 Self::Center => {
@@ -145,11 +141,13 @@ impl SedonaScalarKernel for GeoHashDecoder {
 
 /// Each bit halves the current interval, alternating longitude and latitude.
 /// Five bits per character means the starting axis flips on each character.
-fn decode_cell(hash: &str, limit: usize) -> Option<[f64; 4]> {
+fn decode_cell(hash: &str, limit: usize) -> Result<[f64; 4]> {
     let mut bounds = [-180.0_f64, -90.0, 180.0, 90.0];
     let mut axis = 0;
-    for byte in hash.bytes().take(limit) {
-        let value = BASE32.binary_search(&byte.to_ascii_lowercase()).ok()?;
+    for (offset, byte) in hash.bytes().take(limit).enumerate() {
+        let value = BASE32
+            .binary_search(&byte.to_ascii_lowercase())
+            .map_err(|_| exec_datafusion_err!("Invalid GeoHash character at byte {offset}"))?;
         for bit in (0..5).rev() {
             let mid = bounds[axis].midpoint(bounds[axis + 2]);
             if value & (1 << bit) == 0 {
@@ -160,7 +158,7 @@ fn decode_cell(hash: &str, limit: usize) -> Option<[f64; 4]> {
             axis ^= 1;
         }
     }
-    Some(bounds)
+    Ok(bounds)
 }
 
 #[cfg(test)]
@@ -192,7 +190,7 @@ mod tests {
             "POINT (0.87890625 0.966796875)",
         );
         tester.assert_scalar_result_equals(tester.invoke_scalar("").unwrap(), "POINT (0 0)");
-        tester.assert_scalar_result_equals(tester.invoke_scalar("a").unwrap(), ScalarValue::Null);
+        assert!(tester.invoke_scalar("a").is_err());
     }
 
     #[test]
@@ -225,8 +223,7 @@ mod tests {
                 SedonaType::Arrow(DataType::Int32),
             ],
         );
-        let hashes =
-            arrow_array::create_array!(Utf8, [Some("2131s12fd"), None, Some("s"), Some("a")]);
+        let hashes = arrow_array::create_array!(Utf8, [Some("2131s12fd"), None, Some("s")]);
         let result = tester.invoke_array_scalar(hashes, 2_i32).unwrap();
         let expected = create_array(
             &[
@@ -236,7 +233,6 @@ mod tests {
                 ),
                 None,
                 Some("POLYGON ((0 0, 0 45, 45 45, 45 0, 0 0))"),
-                None,
             ],
             &WKB_GEOMETRY,
         );
@@ -259,7 +255,7 @@ mod tests {
                 Some("POINT (0.87890625 0.966796875)"),
                 Some("POINT (0 0)"),
                 Some("POINT (0.9999972581863403 0.9999999403953552)"),
-                None,
+                Some("POINT (0.9999972581863403 0.9999999403953552)"),
             ],
             &WKB_GEOMETRY,
         );
