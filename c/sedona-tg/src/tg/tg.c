@@ -3639,6 +3639,9 @@ static bool line_covers_point_iter(struct tg_segment seg,
 /// Tests whether a line fully contains a point
 /// @see LineFuncs
 bool tg_line_covers_point(const struct tg_line *line, struct tg_point point) {
+    if (!tg_rect_covers_point(tg_line_rect(line), point)) {
+        return false;
+    }
     struct line_covers_point_iter_ctx ctx = {
         .point = point,
     };
