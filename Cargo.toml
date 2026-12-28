@@ -134,6 +134,7 @@ parquet = { version = "59.3.0", default-features = false, features = ["arrow", "
 parquet-geospatial = { version = "59.3.0" }
 pin-project-lite = "0.2"
 prost = "0.14.1"
+quick-xml = { version = "0.39", default-features = false }
 pyo3 = { version = "0.30.1" }
 rand = "0.10"
 regex = "1.12"

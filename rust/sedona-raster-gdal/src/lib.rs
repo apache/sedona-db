@@ -33,6 +33,7 @@ mod gdal_common;
 mod gdal_dataset_provider;
 
 mod mask;
+mod mrf;
 mod raster_loader;
 mod rs_as_geotiff;
 mod rs_as_raster;

@@ -168,7 +168,8 @@ impl RasterBuilder {
     /// Create a new raster builder with the specified capacity.
     pub fn new(capacity: usize) -> Self {
         Self {
-            crs: StringViewBuilder::with_capacity(capacity),
+            // Rows usually repeat one CRS, whose text can be long.
+            crs: StringViewBuilder::with_capacity(capacity).with_deduplicate_strings(),
             transform_values: Float64Builder::with_capacity(capacity * 6),
             transform_offsets: vec![0],
             spatial_dims_values: StringViewBuilder::with_capacity(capacity * 2),

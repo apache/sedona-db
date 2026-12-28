@@ -57,9 +57,13 @@ use sedona_schema::datatypes::SedonaType;
 
 use crate::{
     gdal_common::{gdal_path_from_object_store_location, with_gdal},
+    mrf::MrfTiles,
     raster_loader::CancelOnDrop,
     utils::read_outdb_header,
 };
+
+/// The extension read by [`MrfTileOpener`] rather than by GDAL.
+const MRF_EXTENSION: &str = "mrf";
 
 /// The fixed schema returned by every GDAL raster file format.
 pub fn gdal_raster_schema() -> SchemaRef {
@@ -199,6 +203,12 @@ impl FileFormat for GdalRasterFileFormat {
         state: &dyn Session,
         conf: FileScanConfig,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        if self.extension == MRF_EXTENSION && !self.tile {
+            return plan_err!(
+                "An MRF's pixels are in another file than its header, so it cannot be read \
+                 as one whole-file raster; set the 'tile' option to true to read its tiles"
+            );
+        }
         // A ListingTable keeps its format and file source after creation. The
         // query may instead be planned by a different session (for example,
         // through a shared catalog), so replace the source's creation-session
@@ -281,19 +291,31 @@ impl FileSource for GdalRasterFileSource {
 
     fn create_file_opener(
         &self,
-        _store: Arc<dyn ObjectStore>,
+        store: Arc<dyn ObjectStore>,
         base_config: &FileScanConfig,
         _partition: usize,
     ) -> Result<Arc<dyn FileOpener>> {
         let split_projection =
             SplitProjection::new(self.table_schema.file_schema(), &self.projection);
-        let opener: Arc<dyn FileOpener> = Arc::new(GdalRasterFileOpener {
-            base_url: base_config.object_store_url.to_string(),
-            tile: self.tile,
-            budget: self.budget.clone(),
-            batch_size: self.batch_size.unwrap_or(usize::MAX),
-            file_projection: split_projection.file_indices.clone(),
-        });
+        let base_url = base_config.object_store_url.to_string();
+        let batch_size = self.batch_size.unwrap_or(usize::MAX);
+        let file_projection = split_projection.file_indices.clone();
+        let opener: Arc<dyn FileOpener> = if self.extension == MRF_EXTENSION {
+            Arc::new(MrfTileOpener {
+                store,
+                base_url,
+                batch_size,
+                file_projection,
+            })
+        } else {
+            Arc::new(GdalRasterFileOpener {
+                base_url,
+                tile: self.tile,
+                budget: self.budget.clone(),
+                batch_size,
+                file_projection,
+            })
+        };
 
         ProjectionOpener::try_new(split_projection, opener, self.table_schema.file_schema())
     }
@@ -421,6 +443,34 @@ impl FileOpener for GdalRasterFileOpener {
     }
 }
 
+/// Reads the tiles of MRFs through the session's object store.
+#[derive(Debug, Clone)]
+struct MrfTileOpener {
+    store: Arc<dyn ObjectStore>,
+    base_url: String,
+    batch_size: usize,
+    file_projection: Vec<usize>,
+}
+
+impl FileOpener for MrfTileOpener {
+    fn open(&self, file: PartitionedFile) -> Result<FileOpenFuture> {
+        let opener = self.clone();
+        Ok(Box::pin(async move {
+            let location = &file.object_meta.location;
+            let tiles = MrfTiles::open(opener.store.as_ref(), &opener.base_url, location).await?;
+            // Each batch is built when it is asked for.
+            let count = tiles.len();
+            let batch_size = opener.batch_size.clamp(1, count);
+            let batches = (0..count).step_by(batch_size).map(move |start| {
+                let rasters = tiles.rasters(start..count.min(start + batch_size))?;
+                let batch = RecordBatch::try_new(gdal_raster_schema(), vec![Arc::new(rasters)])?;
+                Ok(batch.project(&opener.file_projection)?)
+            });
+            Ok(futures::stream::iter(batches).boxed())
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,6 +561,57 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn opens_http_raster_with_backslash_in_path_segment() {
         assert_http_raster_opens("folder/a\\b.tiff").await;
+    }
+
+    #[tokio::test]
+    async fn an_mrf_is_read_with_one_header_and_one_index_request() {
+        use axum::{Router, extract::Request, middleware, middleware::Next};
+        use std::sync::Mutex;
+        use tower_http::services::ServeDir;
+
+        // Two by two tiles, returned in four batches.
+        let dir = TempDir::new().unwrap();
+        let header = r#"<MRF_META><Raster><Size x="4" y="4"/><PageSize x="2" y="2"/>
+            <Compression>NONE</Compression></Raster>
+            <GeoTags><BoundingBox minx="0" miny="0" maxx="4" maxy="4"/></GeoTags></MRF_META>"#;
+        std::fs::write(dir.path().join("a.mrf"), header).unwrap();
+        std::fs::write(dir.path().join("a.idx"), [0u8; 64]).unwrap();
+        std::fs::write(dir.path().join("a.til"), [0u8; 16]).unwrap();
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let app = Router::new()
+            .fallback_service(ServeDir::new(dir.path()))
+            .layer(middleware::from_fn(move |req: Request, next: Next| {
+                seen.lock().unwrap().push(req.uri().path().to_string());
+                next.run(req)
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let store = object_store::http::HttpBuilder::new()
+            .with_url(&base_url)
+            .with_client_options(object_store::ClientOptions::new().with_allow_http(true))
+            .build()
+            .unwrap();
+        let opener = MrfTileOpener {
+            store: Arc::new(store),
+            base_url,
+            batch_size: 1,
+            file_projection: vec![0],
+        };
+        let batches: Vec<_> = opener
+            .open(PartitionedFile::new("a.mrf", 0))
+            .unwrap()
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        let rows: Vec<_> = batches.into_iter().map(|b| b.unwrap().num_rows()).collect();
+        assert_eq!(rows, [1, 1, 1, 1]);
+        assert_eq!(*requests.lock().unwrap(), ["/a.mrf", "/a.idx"]);
+        server.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

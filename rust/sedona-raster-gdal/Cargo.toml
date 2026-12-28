@@ -45,6 +45,7 @@ datafusion-physical-plan = { workspace = true }
 futures = { workspace = true }
 lru = { workspace = true }
 object_store = { workspace = true }
+quick-xml = { workspace = true }
 sedona-common = { workspace = true }
 sedona-expr = { workspace = true }
 sedona-functions = { workspace = true }
@@ -52,6 +53,7 @@ sedona-gdal = { workspace = true }
 sedona-raster = { workspace = true }
 sedona-raster-functions = { workspace = true }
 sedona-schema = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 url = { workspace = true }
 

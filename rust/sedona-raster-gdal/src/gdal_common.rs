@@ -566,9 +566,7 @@ pub(crate) fn gdal_path_from_object_store_location(
     base_url: &str,
     location: &ObjectStorePath,
 ) -> Result<String> {
-    let mut url = Url::parse(base_url).map_err(|error| {
-        exec_datafusion_err!("Invalid object store URL '{base_url}' for GDAL raster: {error}")
-    })?;
+    let url = parse_store_url(base_url)?;
 
     if url.scheme().eq_ignore_ascii_case("file") {
         let separator = if base_url.ends_with('/') { "" } else { "/" };
@@ -583,6 +581,19 @@ pub(crate) fn gdal_path_from_object_store_location(
         return Ok(format!("{base_url}/{}", location.as_ref()));
     }
 
+    object_url(base_url, location)
+}
+
+fn parse_store_url(base_url: &str) -> Result<Url> {
+    Url::parse(base_url).map_err(|error| {
+        exec_datafusion_err!("Invalid object store URL '{base_url}' for GDAL raster: {error}")
+    })
+}
+
+/// The URL of the object at `location` in the store at `base_url`, each
+/// segment of its key percent-encoded.
+pub(crate) fn object_url(base_url: &str, location: &ObjectStorePath) -> Result<String> {
+    let mut url = parse_store_url(base_url)?;
     let mut segments = url.path_segments_mut().map_err(|_| {
         exec_datafusion_err!(
             "Object store URL '{base_url}' cannot be used as a hierarchical GDAL URL"
