@@ -67,6 +67,7 @@ object_store = { workspace = true, features = ["http"] }
 sedona-gdal = { workspace = true, features = ["gdal-sys"] }
 sedona-proj = { workspace = true, features = ["proj-sys"] }
 sedona-testing = { workspace = true, features = ["criterion"] }
+datafusion-execution = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }
 tower-http = { workspace = true, features = ["fs"] }
