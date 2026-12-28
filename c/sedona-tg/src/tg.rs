@@ -1542,6 +1542,51 @@ mod test {
     }
 
     #[test]
+    fn line_predicates_with_empty_collection_members() {
+        let line = "LINESTRING (0 0, 2 0)";
+        for (members, contains, covers) in [
+            ("POINT EMPTY, POINT (1 0)", true, true),
+            ("POINT (0 0), POINT EMPTY", false, true),
+            ("POINT (1 0), POINT EMPTY, POINT (3 0)", false, false),
+            ("POINT EMPTY, LINESTRING EMPTY", false, false),
+            ("GEOMETRYCOLLECTION (POINT EMPTY), POINT (1 0)", true, true),
+        ] {
+            let flat = format!("GEOMETRYCOLLECTION ({members})");
+            let nested = format!("GEOMETRYCOLLECTION ({flat})");
+            for collection in [&flat, &nested] {
+                test_predicate::<Contains>(line, collection, contains);
+                test_predicate::<Within>(collection, line, contains);
+                test_predicate::<Covers>(line, collection, covers);
+                test_predicate::<CoveredBy>(collection, line, covers);
+            }
+        }
+    }
+
+    #[test]
+    fn line_predicates_with_null_collection_member() {
+        unsafe extern "C" {
+            fn tg_geom_new_geometrycollection(
+                geoms: *const *const tg_geom,
+                ngeoms: std::ffi::c_int,
+            ) -> *mut tg_geom;
+        }
+
+        let line = Geom::parse_wkt("LINESTRING (0 0, 2 0)", Default::default()).unwrap();
+        let point = Geom::parse_wkt("POINT (1 0)", Default::default()).unwrap();
+        let children = [std::ptr::null(), point.inner.cast_const()];
+        // The C constructor accepts null entries and retains the non-null children.
+        let collection = unsafe {
+            Geom::try_new(tg_geom_new_geometrycollection(
+                children.as_ptr(),
+                children.len() as _,
+            ))
+        }
+        .unwrap();
+        assert!(Contains::evaluate(&line, &collection).unwrap());
+        assert!(Covers::evaluate(&line, &collection).unwrap());
+    }
+
+    #[test]
     fn closed_linestring_has_no_boundary() {
         let closed_square = "LINESTRING (0 0, 1 0, 1 1, 0 1, 0 0)";
 

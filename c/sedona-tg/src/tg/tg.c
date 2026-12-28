@@ -6167,6 +6167,35 @@ static bool point_covers_geom(struct tg_point point,
 
 static bool line_covers_geom(struct tg_line *line,
     const struct tg_geom *geom);
+static bool line_contains_geom(struct tg_line *line,
+    const struct tg_geom *geom);
+
+struct line_collection_ctx {
+    struct tg_line *line;
+    bool require_interior;
+    bool matched;
+};
+
+static bool line_collection_iter(const struct tg_geom *child, void *udata) {
+    struct line_collection_ctx *ctx = udata;
+    if (tg_geom_is_empty(child)) return true;
+    if (!line_covers_geom(ctx->line, child)) return false;
+    if (!ctx->matched) {
+        ctx->matched = !ctx->require_interior ||
+            line_contains_geom(ctx->line, child);
+    }
+    return true;
+}
+
+static bool line_covers_collection(struct tg_line *line,
+    const struct tg_geom *geom, bool require_interior)
+{
+    // Visit each non-null leaf once. An all-empty collection never matches.
+    struct line_collection_ctx ctx = {
+        .line = line, .require_interior = require_interior,
+    };
+    return geom_foreach(geom, true, line_collection_iter, &ctx) && ctx.matched;
+}
 
 static bool line_covers_base_geom(struct tg_line *line,
     const struct tg_geom *geom)
@@ -6183,13 +6212,7 @@ static bool line_covers_base_geom(struct tg_line *line,
         case TG_MULTILINESTRING:
         case TG_MULTIPOLYGON:
         case TG_GEOMETRYCOLLECTION:
-            if (!geom->multi || geom->multi->ngeoms == 0) return false;
-            for (int i = 0; i < geom->multi->ngeoms; i++) {
-                if (!line_covers_geom(line, geom->multi->geoms[i])) {
-                    return false;
-                }
-            }
-            return true;
+            return line_covers_collection(line, geom, false);
         }
     }
     return false;
@@ -6467,9 +6490,6 @@ static bool poly_contains_geom(struct tg_poly *poly,
     return false;
 }
 
-static bool line_contains_geom(struct tg_line *line,
-    const struct tg_geom *geom);
-
 static bool line_contains_base_geom(struct tg_line *line,
     const struct tg_geom *geom)
 {
@@ -6484,25 +6504,9 @@ static bool line_contains_base_geom(struct tg_line *line,
         case TG_MULTIPOINT:
         case TG_MULTILINESTRING:
         case TG_MULTIPOLYGON:
-        case TG_GEOMETRYCOLLECTION: {
-            bool contains = false;
-            if (geom->multi && geom->multi->ngeoms > 0) {
-                for (int i = 0; i < geom->multi->ngeoms; i++) {
-                    if ((geom->multi->geoms[i]->head.flags&IS_EMPTY) == IS_EMPTY) {
-                        continue;
-                    }
-
-                    if (!line_covers_geom(line, geom->multi->geoms[i])) {
-                        contains = false;
-                        break;
-                    }
-
-                    // Require at least one interior intersection
-                    contains = contains || line_contains_geom(line, geom->multi->geoms[i]);
-                }
-            }
-            return contains;
-        }}
+        case TG_GEOMETRYCOLLECTION:
+            return line_covers_collection(line, geom, true);
+        }
     }
     return false;
 }
