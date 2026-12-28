@@ -428,9 +428,7 @@ impl SpatialIndex for DefaultSpatialIndex {
         // Create geometry accessor for on-demand WKB decoding and caching
         let geometry_accessor = self.create_knn_accessor()?;
 
-        // Spherical item distances are measured between centroids, and an item's centroid lies
-        // within its bounding box, so the probe centroid's distance to a node box is a valid
-        // lower bound for every item under that node.
+        // Spherical index boxes include the centroid used for scoring.
         let probe_centroid = if use_spheroid {
             probe_geom.centroid()
         } else {
@@ -485,14 +483,39 @@ impl SpatialIndex for DefaultSpatialIndex {
             });
         }
 
+        let kth_distance = initial_results.get(k as usize - 1).map(|&(_, d)| d);
         let mut final_results: Vec<u32> = initial_results
             .into_iter()
             .map(|(index, _)| index)
             .collect();
         let mut candidate_count = final_results.len();
 
-        // Handle tie-breakers if enabled
-        if include_tie_breakers && !final_results.is_empty() && k > 0 {
+        if include_tie_breakers && use_spheroid {
+            // The kth distance is in meters, so it cannot expand a box in degrees.
+            // Search with the same spherical bound, including near ties across ±180°.
+            if let Some(kth) = kth_distance {
+                let neighbors = self.inner.rtree.neighbors_with_callbacks(
+                    NeighborsOptions {
+                        k: None,
+                        max_distance: Some(kth + DISTANCE_TOLERANCE),
+                        include_tie_breakers: false,
+                    },
+                    |bbox| {
+                        probe_centroid
+                            .map(|c| haversine_point_to_box_lower_bound(c, bbox.map(f64::from)))
+                            .unwrap_or(0.0)
+                    },
+                    |item_index, _| {
+                        geometry_accessor.distance(&probe_geom, item_index as usize, true)
+                    },
+                );
+                candidate_count = neighbors.len();
+                final_results.clear();
+                final_results.extend(neighbors.into_iter().filter_map(|(index, distance)| {
+                    (distance - kth <= DISTANCE_TOLERANCE).then_some(index)
+                }));
+            }
+        } else if include_tie_breakers {
             // Calculate distances for the initial k results to find the k-th distance
             let mut distances_with_indices: Vec<(f64, u32)> = Vec::new();
 
@@ -1359,6 +1382,81 @@ mod tests {
             actual.sort_by(|a, b| a.0.total_cmp(&b.0));
             assert_eq!(actual, expected, "probe {probe_wkt}, k {k}");
         }
+    }
+
+    #[rstest]
+    #[case::pruning(false, 1)]
+    #[case::ties(true, 16)]
+    #[tokio::test]
+    async fn test_spherical_knn_centroid_outside_box(#[case] ties: bool, #[case] expected: usize) {
+        // This self-intersecting polygon has centroid (19/3, 110/3). A leaf of
+        // points one degree farther north must not prune the identical polygons.
+        let polygon = "POLYGON ((0 0, 10 10, 0 10, 9 0, 0 0))";
+        let mut items = vec![Some(polygon); 16];
+        items.extend([Some("POINT (6.333333333333333 37.666666666666664)"); 16]);
+        let positions = spherical_neighbors(&items, polygon, ties).await;
+        assert_eq!(positions.len(), expected);
+        assert!(positions.iter().all(|&(_, row)| row < 16));
+    }
+
+    #[tokio::test]
+    async fn test_spherical_knn_ties_across_antimeridian() {
+        let positions = spherical_neighbors(&[Some("POINT (-180 0)")], "POINT (180 0)", true).await;
+        assert_eq!(positions, [(0, 0)]);
+    }
+
+    #[tokio::test]
+    async fn test_spherical_knn_tie_tolerance_in_meters() {
+        let items = [
+            Some("POINT (0 0)"),
+            Some("POINT (0 5e-15)"),
+            Some("POINT (0 2e-14)"),
+        ];
+        let positions = spherical_neighbors(&items, "POINT (0 0)", true).await;
+        assert_eq!(positions, [(0, 0), (0, 1)]);
+    }
+
+    async fn spherical_neighbors(
+        items: &[Option<&str>],
+        probe: &str,
+        ties: bool,
+    ) -> Vec<(i32, i32)> {
+        let predicate = SpatialPredicate::KNearestNeighbors(KNNPredicate::new(
+            Arc::new(Column::new("geom", 0)),
+            Arc::new(Column::new("geom", 1)),
+            1,
+            true,
+            JoinSide::Left,
+        ));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "geom",
+            DataType::Binary,
+            true,
+        )]));
+        let builder = DefaultSpatialIndexBuilder::new(
+            schema.clone(),
+            predicate,
+            SpatialJoinOptions::default(),
+            JoinType::Inner,
+            4,
+            SpatialJoinBuildMetrics::default(),
+        )
+        .unwrap();
+        let geometries = |wkts: &[Option<&str>]| {
+            EvaluatedGeometryArray::try_new(create_array(wkts, &WKB_GEOMETRY), &WKB_GEOMETRY)
+                .unwrap()
+        };
+        let batch = EvaluatedBatch {
+            batch: RecordBatch::new_empty(schema.clone()),
+            geom_array: geometries(items),
+        };
+        let index = build_index(builder, batch, schema).await;
+        let probes = geometries(&[Some(probe)]);
+        let mut positions = Vec::new();
+        index
+            .query_knn(probes.wkb(0).unwrap(), 1, true, ties, &mut positions, None)
+            .unwrap();
+        positions
     }
 
     #[rstest::rstest]
