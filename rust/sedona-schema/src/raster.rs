@@ -222,7 +222,17 @@ impl RasterSchema {
     /// whatever their nullability: the raster's `footprint`, which exists
     /// for file pruning, and a band's in-memory `data` buffer.
     pub fn check_stored_shape(data_type: &DataType) -> Result<(), String> {
-        check_shape(data_type, &Self::stored_type(), "")
+        check_shape(data_type, &Self::stored_type(), "", true)
+    }
+
+    /// Whether a table column of this type is a stored raster.
+    ///
+    /// This is [`Self::check_stored_shape`] without the allowance for extra
+    /// nullable fields: a struct with a field a raster would drop, at any
+    /// level, is some other struct. A `footprint` and a band's `data` are
+    /// still accepted.
+    pub fn is_stored_column(data_type: &DataType) -> bool {
+        check_shape(data_type, &Self::stored_type(), "", false).is_ok()
     }
 
     fn band_type_fields() -> Fields {
@@ -237,7 +247,12 @@ impl RasterSchema {
 /// raster struct. It is not part of the in-memory raster.
 pub const FOOTPRINT: &str = "footprint";
 
-fn check_shape(actual: &DataType, expected: &DataType, path: &str) -> Result<(), String> {
+fn check_shape(
+    actual: &DataType,
+    expected: &DataType,
+    path: &str,
+    allow_extra_nullable: bool,
+) -> Result<(), String> {
     let at = if path.is_empty() {
         "the struct".to_string()
     } else {
@@ -254,7 +269,12 @@ fn check_shape(actual: &DataType, expected: &DataType, path: &str) -> Result<(),
                 let Some((_, actual_field)) = actual_fields.find(name) else {
                     return Err(format!("field '{child}' is missing"));
                 };
-                check_shape(actual_field.data_type(), expected_field.data_type(), &child)?;
+                check_shape(
+                    actual_field.data_type(),
+                    expected_field.data_type(),
+                    &child,
+                    allow_extra_nullable,
+                )?;
             }
             for actual_field in actual_fields {
                 let name = actual_field.name();
@@ -269,7 +289,7 @@ fn check_shape(actual: &DataType, expected: &DataType, path: &str) -> Result<(),
                         actual_field.data_type()
                     ));
                 }
-                let allowed = actual_field.is_nullable()
+                let allowed = (allow_extra_nullable && actual_field.is_nullable())
                     || (path.is_empty() && name == FOOTPRINT)
                     || (path == "bands[]"
                         && name == column::DATA
@@ -287,6 +307,7 @@ fn check_shape(actual: &DataType, expected: &DataType, path: &str) -> Result<(),
                 actual_item.data_type(),
                 expected_item.data_type(),
                 &format!("{path}[]"),
+                allow_extra_nullable,
             ),
             _ => Err(format!("{at} is {actual}, expected a list")),
         },
@@ -893,6 +914,23 @@ mod tests {
             RasterSchema::check_stored_shape(&with_required_extra),
             Err("field 'tile_id' is not part of the raster struct and is not nullable".to_string())
         );
+
+        // A nullable one is fine for a struct someone calls a raster, but does
+        // not make a table column a raster.
+        let with_extra = |name: &str| {
+            let extra = Arc::new(Field::new(name, DataType::Binary, true));
+            DataType::Struct(fields.iter().cloned().chain([extra]).collect())
+        };
+        assert_eq!(
+            RasterSchema::check_stored_shape(&with_extra("cloud_cover")),
+            Ok(())
+        );
+        assert!(!RasterSchema::is_stored_column(&with_extra("cloud_cover")));
+        assert!(RasterSchema::is_stored_column(&with_extra(FOOTPRINT)));
+        assert!(RasterSchema::is_stored_column(&RasterSchema::stored_type()));
+        assert!(RasterSchema::is_stored_column(&DataType::Struct(
+            RasterSchema::fields()
+        )));
 
         assert_eq!(
             RasterSchema::check_stored_shape(&DataType::Utf8),

@@ -320,6 +320,7 @@ mod tests {
         SendableRecordBatchStream,
     };
     use sedona_catalog::{CatalogObject, SedonaCatalogList};
+    use sedona_schema::{datatypes::RASTER, raster::RasterSchema};
     use std::{collections::HashMap, fmt::Debug, sync::Mutex};
     use url::Url;
 
@@ -997,6 +998,79 @@ mod tests {
             ],
             &batches
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stored_raster_structs_of_any_table_are_raster_columns() -> Result<()> {
+        // The struct as another engine declares it: no Arrow view types and an
+        // extra optional field.
+        let mut fields = match RasterSchema::stored_type() {
+            DataType::Struct(fields) => fields.to_vec(),
+            other => panic!("unexpected stored type {other}"),
+        };
+        fields[0] = Arc::new(Field::new("crs", DataType::Utf8, true));
+        fields.push(Arc::new(Field::new("footprint", DataType::Binary, true)));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("rast", DataType::Struct(fields.into()), true),
+        ]));
+
+        let (ctx, catalog) = test_context();
+        let table = || datafusion::datasource::MemTable::try_new(schema.clone(), vec![vec![]]);
+        catalog.tables.lock().unwrap().insert(
+            owned(&["foreign", "public", "existing"]),
+            Arc::new(table()?),
+        );
+        ctx.ctx.register_table("builtin", Arc::new(table()?))?;
+
+        for name in ["foreign.public.existing", "builtin"] {
+            let provider = ctx.table_provider(name).await?;
+            assert_eq!(
+                provider.schema().field(1),
+                &RASTER.to_storage_field("rast", true)?
+            );
+
+            ctx.sql(&format!(
+                "INSERT INTO {name} VALUES (1, RS_Example()), (2, NULL), (3, RS_Example())"
+            ))
+            .await?;
+            ctx.sql(&format!("DELETE FROM {name} WHERE id = 3")).await?;
+            let batches = ctx
+                .sql(&format!(
+                    "SELECT id, RS_Width(rast) AS width FROM {name} \
+                     WHERE RS_NumBands(rast) = 3 OR rast IS NULL ORDER BY id"
+                ))
+                .await?
+                .collect()
+                .await?;
+            #[rustfmt::skip]
+            datafusion::assert_batches_eq!(
+                [
+                    "+----+-------+",
+                    "| id | width |",
+                    "+----+-------+",
+                    "| 1  | 64    |",
+                    "| 2  |       |",
+                    "+----+-------+",
+                ],
+                &batches
+            );
+
+            for (sql, message) in [
+                (
+                    format!("DELETE FROM {name} WHERE RS_Width(rast) = 64"),
+                    "DELETE with a condition on a raster column",
+                ),
+                (
+                    format!("UPDATE {name} SET rast = NULL WHERE id = 1"),
+                    "UPDATE that reads or sets a raster column",
+                ),
+            ] {
+                let error = ctx.sql(&sql).await.unwrap_err().to_string();
+                assert!(error.contains(message), "{error}");
+            }
+        }
         Ok(())
     }
 

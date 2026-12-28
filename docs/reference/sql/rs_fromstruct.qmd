@@ -30,9 +30,21 @@ kernels:
         A struct with the fields RS_AsStruct writes. Fields are matched by name,
         strings and binaries may be any Arrow string or binary type, and extra
         nullable fields (such as a footprint) are ignored.
+  - returns: raster
+    args: [raster]
 ---
 
 ## Description
+
+A table column with this shape is already read as a raster, whichever file or
+catalog the table comes from and whichever engine wrote it. This function is
+needed only for a struct that is not read that way: one nested in another
+struct or a list, or one with extra fields. A column whose struct has a field
+that rasters do not have stays a struct, except that a `footprint` next to the
+raster's own fields is allowed and dropped.
+
+A raster is returned unchanged, so a query may call this function on a column
+that is already a raster.
 
 The struct's shape is checked when the query is planned: a struct missing a
 field, or with a field of the wrong type, is an error that names the field.

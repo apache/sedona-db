@@ -27,16 +27,15 @@ def test_in_memory_raster_round_trips_through_plain_parquet(con, tmp_path):
     # string and binary types, as a reader that knows nothing of SedonaDB
     # decodes it.
     pq.write_table(stored, tmp_path / "rasters.parquet", store_schema=False)
+    read = pq.read_schema(tmp_path / "rasters.parquet")
+    assert read.field("rast").type.field("crs").type == pa.string()
     con.read_parquet(tmp_path / "rasters.parquet").to_view("stored", overwrite=True)
-    read = con.sql("SELECT rast FROM stored").to_arrow_table()
-    assert read.schema.field("rast").type.field("crs").type == pa.string()
 
     expected = con.sql(
         "SELECT RS_Metadata(RS_Example()) AS metadata, RS_EnsureLoaded(RS_Example()) AS rast"
     ).to_arrow_table()
     actual = con.sql(
-        "SELECT RS_Metadata(RS_FromStruct(rast)) AS metadata, "
-        "RS_EnsureLoaded(RS_FromStruct(rast)) AS rast FROM stored"
+        "SELECT RS_Metadata(rast) AS metadata, RS_EnsureLoaded(rast) AS rast FROM stored"
     ).to_arrow_table()
     assert actual["metadata"] == expected["metadata"]
     expected_bands = expected["rast"][0].as_py().bands
@@ -61,7 +60,7 @@ def test_out_db_raster_keeps_its_chunk_through_plain_parquet(con, tmp_path):
 
     pq.write_table(stored, tmp_path / "rasters.parquet", store_schema=False)
     con.read_parquet(tmp_path / "rasters.parquet").to_view("stored", overwrite=True)
-    loaded = con.sql("SELECT RS_EnsureLoaded(RS_FromStruct(rast)) FROM stored").item()
+    loaded = con.sql("SELECT RS_EnsureLoaded(rast) FROM stored").item()
     np.testing.assert_array_equal(loaded.bands[0].to_numpy(), pixels[0])
 
 

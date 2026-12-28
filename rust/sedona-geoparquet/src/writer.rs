@@ -55,10 +55,12 @@ use sedona_geometry::{
     bounds::geo_traits_update_xy_bounds,
     interval::{Interval, IntervalTrait},
 };
+use sedona_raster_functions::rs_as_struct::rs_as_struct_udf;
 use sedona_schema::{
     crs::{Crs, deserialize_crs_from_obj, lnglat},
     datatypes::SedonaType,
     matchers::ArgMatcher,
+    raster::RasterSchema,
     schema::SedonaSchema,
 };
 use serde_json::Value;
@@ -70,7 +72,7 @@ use crate::{
 
 pub fn create_geoparquet_writer_physical_plan(
     input: Arc<dyn ExecutionPlan>,
-    mut conf: FileSinkConfig,
+    conf: FileSinkConfig,
     order_requirements: Option<LexRequirement>,
     options: &TableGeoParquetOptions,
     session_config_options: &Arc<ConfigOptions>,
@@ -79,10 +81,21 @@ pub fn create_geoparquet_writer_physical_plan(
         return not_impl_err!("Overwrites are not implemented yet for Parquet");
     }
 
-    // If there is no geometry, just use the inner implementation
+    // If there is no geometry, just use the inner implementation, on stored structs in
+    // place of any raster columns
     let input_geometry_column_indices = conf.output_schema().geometry_column_indices()?;
     if input_geometry_column_indices.is_empty() {
-        return create_inner_writer(input, conf, order_requirements, options.inner.clone());
+        let projection = project_rasters(&input.schema(), session_config_options)?;
+        if projection.is_empty() {
+            return create_inner_writer(input, conf, order_requirements, options.inner.clone());
+        }
+        return create_projected_writer(
+            input,
+            conf,
+            projection,
+            order_requirements,
+            options.inner.clone(),
+        );
     }
 
     // We have geometry and/or geography!
@@ -125,8 +138,6 @@ pub fn create_geoparquet_writer_physical_plan(
             session_config_options,
         )?;
     }
-
-    let parquet_output_schema = compute_final_schema(&projection, &input.schema())?;
 
     let field_names = conf
         .output_schema()
@@ -193,11 +204,22 @@ pub fn create_geoparquet_writer_physical_plan(
         );
     }
 
-    // Create the sink
+    create_projected_writer(input, conf, projection, order_requirements, parquet_options)
+}
+
+/// Create a Parquet writer that evaluates `projection` on each batch it writes
+fn create_projected_writer(
+    input: Arc<dyn ExecutionPlan>,
+    mut conf: FileSinkConfig,
+    projection: Vec<(Arc<dyn PhysicalExpr>, String)>,
+    order_requirements: Option<LexRequirement>,
+    options: TableParquetOptions,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let parquet_output_schema = compute_final_schema(&projection, &input.schema())?;
     let sink_input_schema = conf.output_schema;
     conf.output_schema = parquet_output_schema.clone();
     let sink = Arc::new(GeoParquetSink {
-        inner: ParquetSink::new(conf, parquet_options),
+        inner: ParquetSink::new(conf, options),
         projection,
         sink_input_schema,
         parquet_output_schema,
@@ -207,9 +229,10 @@ pub fn create_geoparquet_writer_physical_plan(
 }
 
 /// Implementation of [DataSink] that computes GeoParquet 1.1 bbox columns
-/// if needed. This is used instead of a ProjectionExec because DataFusion's
-/// optimizer rules seem to rearrange the projection in ways that cause
-/// the plan to fail <https://github.com/apache/sedona-db/issues/379>.
+/// and stored raster structs if needed. This is used instead of a
+/// ProjectionExec because DataFusion's optimizer rules seem to rearrange the
+/// projection in ways that cause the plan to fail
+/// <https://github.com/apache/sedona-db/issues/379>.
 #[derive(Debug)]
 struct GeoParquetSink {
     inner: ParquetSink,
@@ -361,6 +384,11 @@ Use overwrite_bbox_columns = True if this is what was intended.",
             exprs.push((expr, expr_name));
         }
 
+        if let Some(expr) = raster_as_struct_expr(i, f, session_config_options)? {
+            exprs.push((expr, f.name().clone()));
+            continue;
+        }
+
         // Insert the column. If this is a geometry column, strip the metadata.
         let column = Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>;
         let return_field = normalize_field_for_geoparquet(f, version, sedona_runtime)?;
@@ -399,6 +427,9 @@ fn project_normalize_geo(
         .iter()
         .enumerate()
         .map(|(i, f)| {
+            if let Some(expr) = raster_as_struct_expr(i, f, session_config_options)? {
+                return Ok((expr, f.name().to_string()));
+            }
             let column = Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>;
             let return_field = normalize_field_for_geoparquet(f, version, sedona_runtime)?;
             let expr = if &return_field == f {
@@ -415,6 +446,51 @@ fn project_normalize_geo(
             Ok((expr, f.name().to_string()))
         })
         .collect()
+}
+
+/// Create a projection that stores each raster column as a plain struct, which is
+/// empty if there is no raster column
+fn project_rasters(
+    input_schema: &Schema,
+    session_config_options: &Arc<ConfigOptions>,
+) -> Result<Vec<(Arc<dyn PhysicalExpr>, String)>> {
+    let mut has_raster = false;
+    let mut exprs = Vec::with_capacity(input_schema.fields().len());
+    for (i, f) in input_schema.fields().iter().enumerate() {
+        let raster_expr = raster_as_struct_expr(i, f, session_config_options)?;
+        has_raster |= raster_expr.is_some();
+        let expr = raster_expr.unwrap_or_else(|| Arc::new(Column::new(f.name(), i)));
+        exprs.push((expr, f.name().clone()));
+    }
+    if !has_raster {
+        exprs.clear();
+    }
+    Ok(exprs)
+}
+
+/// The struct column `i` is stored as (see [RasterSchema::stored_type]), or `None`
+/// if it is not a raster
+fn raster_as_struct_expr(
+    i: usize,
+    field: &FieldRef,
+    session_config_options: &Arc<ConfigOptions>,
+) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    if SedonaType::from_storage_field(field)? != SedonaType::Raster {
+        return Ok(None);
+    }
+    let udf: Arc<ScalarUDF> = Arc::new(rs_as_struct_udf().into());
+    let stored_field = Field::new(
+        field.name(),
+        RasterSchema::stored_type(),
+        field.is_nullable(),
+    );
+    Ok(Some(Arc::new(ScalarFunctionExpr::new(
+        udf.name(),
+        udf.clone(),
+        vec![Arc::new(Column::new(field.name(), i))],
+        Arc::new(stored_field),
+        Arc::clone(session_config_options),
+    ))))
 }
 
 fn compute_final_schema(

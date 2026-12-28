@@ -27,6 +27,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use sedona::context::{SedonaContext, SedonaDataFrame};
 use sedona::context_builder::SedonaContextBuilder;
+use sedona::raster_table::with_raster_columns;
 use sedona_common::{FfiOptions, SedonaOptions};
 use sedona_datasource::format::ExternalFormatFactory;
 use sedona_extension::runtime::RuntimeHandle;
@@ -144,6 +145,7 @@ impl InternalContext {
             use_async_execution,
             self.runtime.clone(),
         )?;
+        let provider = with_raster_columns(provider)?;
         let df = if let Some(table_reference) = table_reference {
             let plan =
                 LogicalPlanBuilder::scan(table_reference, provider_as_source(provider), None)?

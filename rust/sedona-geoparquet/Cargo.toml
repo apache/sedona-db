@@ -69,6 +69,7 @@ sedona-common = { workspace = true }
 sedona-expr = { workspace = true }
 sedona-functions = { workspace = true }
 sedona-geometry = { workspace = true }
+sedona-raster-functions = { workspace = true }
 sedona-s2geography = { workspace = true, optional = true }
 sedona-schema = { workspace = true }
 serde = { workspace = true }

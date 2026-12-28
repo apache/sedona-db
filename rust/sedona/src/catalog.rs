@@ -16,7 +16,7 @@
 // under the License.
 use std::sync::{Arc, Weak};
 
-use crate::object_storage::ensure_object_store_registered;
+use crate::{object_storage::ensure_object_store_registered, raster_table::with_raster_columns};
 
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
 
@@ -88,7 +88,9 @@ impl SedonaCatalogRegistry {
         if let Some(catalog) = self.foreign_catalog(&resolved.catalog).await? {
             return catalog
                 .table(&[&resolved.catalog, &resolved.schema, &resolved.table])
-                .await;
+                .await?
+                .map(with_raster_columns)
+                .transpose();
         }
 
         if let Ok(schema) = state.schema_for_ref(resolved.clone()) {
@@ -144,31 +146,26 @@ impl CatalogProviderList for SedonaCatalogRegistry {
 
     fn catalog(&self, name: &str) -> Option<Arc<dyn CatalogProvider>> {
         let catalog = self.fallback.catalog(name)?;
-        if !self.dynamic_object_store {
-            return Some(catalog);
-        }
-
-        let state = self.state.clone();
-        Some(Arc::new(DynamicObjectStoreCatalogProvider::new(
-            catalog, state,
-        )))
+        // The session state is what object stores are registered with.
+        let state = self.dynamic_object_store.then(|| self.state.clone());
+        Some(Arc::new(SedonaCatalogProvider::new(catalog, state)))
     }
 }
 
 /// Wraps another catalog provider
 #[derive(Debug)]
-struct DynamicObjectStoreCatalogProvider {
+struct SedonaCatalogProvider {
     inner: Arc<dyn CatalogProvider>,
-    state: Weak<RwLock<SessionState>>,
+    state: Option<Weak<RwLock<SessionState>>>,
 }
 
-impl DynamicObjectStoreCatalogProvider {
-    pub fn new(inner: Arc<dyn CatalogProvider>, state: Weak<RwLock<SessionState>>) -> Self {
+impl SedonaCatalogProvider {
+    pub fn new(inner: Arc<dyn CatalogProvider>, state: Option<Weak<RwLock<SessionState>>>) -> Self {
         Self { inner, state }
     }
 }
 
-impl CatalogProvider for DynamicObjectStoreCatalogProvider {
+impl CatalogProvider for SedonaCatalogProvider {
     fn schema_names(&self) -> Vec<String> {
         self.inner.schema_names()
     }
@@ -177,7 +174,7 @@ impl CatalogProvider for DynamicObjectStoreCatalogProvider {
         let state = self.state.clone();
         self.inner
             .schema(name)
-            .map(|schema| Arc::new(DynamicObjectStoreSchemaProvider::new(schema, state)) as _)
+            .map(|schema| Arc::new(SedonaSchemaProvider::new(schema, state)) as _)
     }
 
     fn register_schema(
@@ -187,24 +184,33 @@ impl CatalogProvider for DynamicObjectStoreCatalogProvider {
     ) -> Result<Option<Arc<dyn SchemaProvider>>> {
         self.inner.register_schema(name, schema)
     }
+
+    fn deregister_schema(
+        &self,
+        name: &str,
+        cascade: bool,
+    ) -> Result<Option<Arc<dyn SchemaProvider>>> {
+        self.inner.deregister_schema(name, cascade)
+    }
 }
 
-/// Wraps another schema provider. [DynamicObjectStoreSchemaProvider] is responsible for registering the required
-/// object stores for the file locations.
+/// Wraps another schema provider. [SedonaSchemaProvider] is responsible for registering the required
+/// object stores for the file locations, when it has a session state to register them with, and for
+/// turning stored raster structs into raster columns.
 #[derive(Debug)]
-struct DynamicObjectStoreSchemaProvider {
+struct SedonaSchemaProvider {
     inner: Arc<dyn SchemaProvider>,
-    state: Weak<RwLock<SessionState>>,
+    state: Option<Weak<RwLock<SessionState>>>,
 }
 
-impl DynamicObjectStoreSchemaProvider {
-    pub fn new(inner: Arc<dyn SchemaProvider>, state: Weak<RwLock<SessionState>>) -> Self {
+impl SedonaSchemaProvider {
+    pub fn new(inner: Arc<dyn SchemaProvider>, state: Option<Weak<RwLock<SessionState>>>) -> Self {
         Self { inner, state }
     }
 }
 
 #[async_trait]
-impl SchemaProvider for DynamicObjectStoreSchemaProvider {
+impl SchemaProvider for SedonaSchemaProvider {
     fn table_names(&self) -> Vec<String> {
         self.inner.table_names()
     }
@@ -219,23 +225,27 @@ impl SchemaProvider for DynamicObjectStoreSchemaProvider {
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
         let inner_table = self.inner.table(name).await;
-        if inner_table.is_ok() {
-            if let Some(inner_table) = inner_table? {
-                return Ok(Some(inner_table));
-            }
+        let Some(state) = &self.state else {
+            return inner_table?.map(with_raster_columns).transpose();
+        };
+        if let Ok(Some(inner_table)) = inner_table {
+            return with_raster_columns(inner_table).map(Some);
         }
 
         // if the inner schema provider didn't have a table by
         // that name, try to treat it as a listing table
-        let mut state = self
-            .state
+        let mut state = state
             .upgrade()
             .ok_or_else(|| plan_datafusion_err!("locking error"))?
             .read()
             .clone();
 
         ensure_object_store_registered(&mut state, name).await?;
-        self.inner.table(name).await
+        self.inner
+            .table(name)
+            .await?
+            .map(with_raster_columns)
+            .transpose()
     }
 
     fn deregister_table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {

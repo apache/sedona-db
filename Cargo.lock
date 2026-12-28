@@ -6057,6 +6057,7 @@ dependencies = [
  "sedona-expr",
  "sedona-functions",
  "sedona-geometry",
+ "sedona-raster-functions",
  "sedona-s2geography",
  "sedona-schema",
  "sedona-testing",

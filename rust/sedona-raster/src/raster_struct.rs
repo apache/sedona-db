@@ -26,14 +26,14 @@
 use std::sync::Arc;
 
 use crate::chunk::{BandChunk, parse_codecs};
-use arrow_array::builder::{BinaryViewBuilder, Int64Builder, StringViewBuilder};
+use arrow_array::builder::{Int64Builder, StringViewBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type, UInt32Type};
 use arrow_array::{
     Array, ArrayRef, BinaryViewArray, GenericListArray, Int32Array, ListArray, OffsetSizeTrait,
     StructArray, UInt32Array, make_array,
 };
-use arrow_buffer::{OffsetBuffer, ScalarBuffer};
+use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{DataType, Field};
 use datafusion_common::{Result, exec_datafusion_err, exec_err, internal_err};
@@ -79,8 +79,8 @@ pub fn raster_from_struct(array: &StructArray) -> Result<StructArray> {
 ///
 /// Each band drops its `data` buffer. A band whose bytes live only in
 /// `data` (its `chunk` is null) gets an inline chunk holding those bytes,
-/// with the `bytes` codec ([`INLINE_BYTES_CODECS`]); a band with a chunk
-/// keeps it as it is. `data_type` becomes `Int32`.
+/// with the `bytes` codec ([`INLINE_BYTES_CODECS`]), without a copy; a band
+/// with a chunk keeps it as it is. `data_type` becomes `Int32`.
 pub fn raster_to_struct(raster: &StructArray) -> Result<StructArray> {
     let DataType::Struct(stored_fields) = RasterSchema::stored_type() else {
         return internal_err!("the stored raster type is a struct");
@@ -199,7 +199,6 @@ fn inline_in_memory_bands(band: &StructArray) -> Result<(ArrayRef, ArrayRef)> {
     let mut size_out = Int64Builder::with_capacity(len);
     let mut content_type_out = StringViewBuilder::with_capacity(len);
     let mut checksum_out = StringViewBuilder::with_capacity(len);
-    let mut inline_out = BinaryViewBuilder::with_capacity(len);
     for row in 0..len {
         if chunk.is_null(row) {
             // An empty buffer is the band's pixels only when it has none;
@@ -217,7 +216,6 @@ fn inline_in_memory_bands(band: &StructArray) -> Result<(ArrayRef, ArrayRef)> {
             size_out.append_null();
             content_type_out.append_null();
             checksum_out.append_null();
-            inline_out.append_value(data.value(row));
         } else {
             codecs_out.append_option(codecs.is_valid(row).then(|| codecs.value(row)));
             uri_out.append_option(uri.is_valid(row).then(|| uri.value(row)));
@@ -226,9 +224,12 @@ fn inline_in_memory_bands(band: &StructArray) -> Result<(ArrayRef, ArrayRef)> {
             content_type_out
                 .append_option(content_type.is_valid(row).then(|| content_type.value(row)));
             checksum_out.append_option(checksum.is_valid(row).then(|| checksum.value(row)));
-            inline_out.append_option(inline.is_valid(row).then(|| inline.value(row)));
         }
     }
+
+    // The bytes of a null chunk's `inline` are the band's `data`, not a copy.
+    let nulls = NullBuffer::from_iter((0..len).map(|b| chunk.is_null(b) || inline.is_valid(b)));
+    let inline = replace_views(inline, data, |b| chunk.is_null(b), Some(nulls))?;
 
     let DataType::Struct(chunk_fields) = RasterSchema::chunk_type() else {
         return internal_err!("the chunk type is a struct");
@@ -241,7 +242,7 @@ fn inline_in_memory_bands(band: &StructArray) -> Result<(ArrayRef, ArrayRef)> {
             Arc::new(size_out.finish()),
             Arc::new(content_type_out.finish()),
             Arc::new(checksum_out.finish()),
-            Arc::new(inline_out.finish()),
+            Arc::new(inline),
         ],
         None,
     )?;
@@ -356,7 +357,7 @@ fn conform_list<O: OffsetSizeTrait>(
     path: &str,
     masked: &dyn Fn(usize) -> bool,
     row: &dyn Fn(usize) -> usize,
-    nulls: Option<arrow_buffer::NullBuffer>,
+    nulls: Option<NullBuffer>,
 ) -> Result<ArrayRef> {
     let offsets = input.value_offsets();
     // The list slot that holds value `j`, or `input.len()` for a value no
@@ -446,29 +447,7 @@ fn share_inline_bytes(raster: StructArray) -> Result<StructArray> {
         return Ok(raster);
     }
 
-    // A view longer than 12 bytes names its buffer by index: the inline
-    // buffers follow the data buffers, so their indices shift.
-    let shift = data.data_buffers().len() as u128;
-    let views = (0..band.len())
-        .map(|b| {
-            if !shares[b] {
-                return data.views()[b];
-            }
-            let view = inline.views()[b];
-            if (view as u32) > 12 {
-                view + (shift << 64)
-            } else {
-                view
-            }
-        })
-        .collect::<Vec<_>>();
-    let buffers = data
-        .data_buffers()
-        .iter()
-        .chain(inline.data_buffers())
-        .cloned()
-        .collect::<Vec<_>>();
-    let data = BinaryViewArray::try_new(ScalarBuffer::from(views), buffers, None)?;
+    let data = replace_views(data, inline, |b| shares[b], None)?;
 
     let mut band_columns = band.columns().to_vec();
     band_columns[band_indices::DATA] = Arc::new(data);
@@ -485,6 +464,43 @@ fn share_inline_bytes(raster: StructArray) -> Result<StructArray> {
     let (fields, mut columns, nulls) = raster.into_parts();
     columns[raster_indices::BANDS] = Arc::new(bands);
     Ok(StructArray::try_new(fields, columns, nulls)?)
+}
+
+/// `array` with the values of `other` where `replace` says so, sharing the
+/// buffers of both.
+fn replace_views(
+    array: &BinaryViewArray,
+    other: &BinaryViewArray,
+    replace: impl Fn(usize) -> bool,
+    nulls: Option<NullBuffer>,
+) -> Result<BinaryViewArray> {
+    // A view longer than 12 bytes names its buffer by index: `other`'s
+    // buffers follow `array`'s, so their indices shift.
+    let shift = array.data_buffers().len() as u128;
+    let views = (0..array.len())
+        .map(|i| {
+            if !replace(i) {
+                return array.views()[i];
+            }
+            let view = other.views()[i];
+            if (view as u32) > 12 {
+                view + (shift << 64)
+            } else {
+                view
+            }
+        })
+        .collect::<Vec<_>>();
+    let buffers = array
+        .data_buffers()
+        .iter()
+        .chain(other.data_buffers())
+        .cloned()
+        .collect::<Vec<_>>();
+    Ok(BinaryViewArray::try_new(
+        ScalarBuffer::from(views),
+        buffers,
+        nulls,
+    )?)
 }
 
 /// Whether `codecs` is only the `bytes` codec, little-endian: the encoded
@@ -654,6 +670,13 @@ mod tests {
         let inline = chunk.column(band_chunk_indices::INLINE).as_binary_view();
         assert_eq!(inline.value(0), (0u8..16).collect::<Vec<_>>());
         assert!(inline.is_null(1));
+        // The stored bytes are the raster's own buffer.
+        let in_memory = RasterStructArray::try_new(&raster).unwrap();
+        let first = in_memory.get(0).unwrap();
+        assert_eq!(
+            inline.value(0).as_ptr(),
+            first.band(0).unwrap().nd_buffer().unwrap().buffer.as_ptr()
+        );
         let uri = chunk.column(band_chunk_indices::URI).as_string_view();
         assert!(uri.is_null(0));
         assert_eq!(uri.value(1), "s3://bucket/scene.tif");

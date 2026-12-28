@@ -34,7 +34,10 @@ use arrow_array::RecordBatch;
 use arrow_schema::{DataType, FieldRef, Schema};
 use datafusion_common::Result;
 use datafusion_expr::ColumnarValue;
-use datafusion_physical_expr::{PhysicalExpr, expressions::Column};
+use datafusion_physical_expr::{
+    PhysicalExpr,
+    expressions::{Column, Literal},
+};
 use sedona_common::sedona_internal_err;
 
 /// A wrapper around [`Column`] that preserves field metadata in `return_field()`.
@@ -73,6 +76,11 @@ impl MetadataPreservingColumn {
             inner: Arc::new(inner),
             field,
         }
+    }
+
+    /// Like [`new`](Self::new), for an expression that computes the column
+    pub fn from_expr(inner: Arc<dyn PhysicalExpr>, field: FieldRef) -> Self {
+        Self { inner, field }
     }
 
     /// Access the wrapped expression
@@ -121,6 +129,17 @@ impl PhysicalExpr for MetadataPreservingColumn {
         if children.len() != 1 {
             return sedona_internal_err!("MetadataPreservingColumn expects exactly one child");
         }
+
+        // The Parquet reader replaces a column that is constant (or missing) in a file with a
+        // literal. Expression simplification would then fold this wrapper into a literal without
+        // metadata, so return a literal that has it.
+        if let Some(literal) = children[0].downcast_ref::<Literal>() {
+            return Ok(Arc::new(Literal::new_with_metadata(
+                literal.value().clone(),
+                Some(self.field.metadata().into()),
+            )));
+        }
+
         Ok(Arc::new(Self {
             inner: children[0].clone(),
             field: self.field.clone(),

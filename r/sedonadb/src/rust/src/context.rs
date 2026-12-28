@@ -26,7 +26,7 @@ use savvy::{savvy, savvy_err, IntoExtPtrSexp, OwnedStringSexp, Result};
 
 use sedona::{
     context::SedonaContext, context_builder::SedonaContextBuilder,
-    record_batch_reader_provider::RecordBatchReaderProvider,
+    raster_table::with_raster_columns, record_batch_reader_provider::RecordBatchReaderProvider,
 };
 use sedona_extension::{runtime::RuntimeHandle, scalar_kernel::with_config_options_for_ffi};
 use sedona_geoparquet::provider::GeoParquetReadOptions;
@@ -218,7 +218,7 @@ impl InternalContext {
             Arc::new(RecordBatchReaderProvider::new(Box::new(stream_reader)))
         };
 
-        let inner = self.inner.ctx.read_table(provider)?;
+        let inner = self.inner.ctx.read_table(with_raster_columns(provider)?)?;
         Ok(new_data_frame(inner, self.runtime.clone()))
     }
 
@@ -227,7 +227,7 @@ impl InternalContext {
         provider_xptr: savvy::Sexp,
     ) -> Result<InternalDataFrame> {
         let provider = import_table_provider(provider_xptr, self.runtime.clone())?;
-        let inner = self.inner.ctx.read_table(provider)?;
+        let inner = self.inner.ctx.read_table(with_raster_columns(provider)?)?;
         Ok(new_data_frame(inner, self.runtime.clone()))
     }
 

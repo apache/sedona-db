@@ -29,6 +29,7 @@ use crate::url_table::install_sedona_url_table;
 use crate::{
     catalog::SedonaCatalogRegistry,
     random_geometry_provider::RandomGeometryFunction,
+    raster_table::with_raster_columns,
     show::{show_dataframe, DisplayTableOptions},
 };
 use arrow_array::RecordBatch;
@@ -829,7 +830,8 @@ impl SedonaContext {
 
         let provider = geoparquet_listing_table(&self.ctx, urls, options).await?;
 
-        self.ctx.read_table(Arc::new(provider))
+        self.ctx
+            .read_table(with_raster_columns(Arc::new(provider))?)
     }
 
     /// Creates a [`DataFrame`] from a file format factory.

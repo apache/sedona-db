@@ -541,3 +541,26 @@ def test_reads_pixels_of_either_zarr_format(tmp_path, zarr_format, name, tile):
     df = con.read(tmp_path.as_uri(), format=sedonadb_zarr.Zarr({"tile": tile}))
     tab = df.select(r=df.raster.funcs.rs_ensureloaded()).to_arrow_table()
     np.testing.assert_array_equal(Raster(tab["r"], 0).bands[0].to_numpy(), pixels)
+
+
+@pytest.mark.parametrize("tile", [False, True])
+def test_zarr_rasters_round_trip_through_parquet(tmp_path, zarr_group, tile):
+    con = sedonadb.connect()
+    df = con.read(zarr_group.as_uri(), format=sedonadb_zarr.Zarr({"tile": tile}))
+    df.to_view("zarr")
+    df.to_parquet(tmp_path / "rasters.parquet")
+    con.read_parquet(tmp_path / "rasters.parquet").to_view("stored")
+
+    def loaded(view):
+        table = con.sql(
+            f"SELECT raster, RS_EnsureLoaded(raster) AS loaded FROM {view}"
+        ).to_arrow_table()
+        rows = []
+        for raster, loaded in zip(table["raster"], table["loaded"]):
+            (band,) = raster.as_py().bands
+            assert len(band.source_data) == 0
+            pixels = loaded.as_py().bands[0].to_numpy().tolist()
+            rows.append((band.chunk["uri"], band.codecs, pixels))
+        return sorted(rows)
+
+    assert loaded("stored") == loaded("zarr")

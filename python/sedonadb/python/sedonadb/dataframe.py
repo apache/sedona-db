@@ -1596,6 +1596,11 @@ class DataFrame:
         reading the output and potentially read fewer row groups when only a
         subset of the file is needed for a given query.
 
+        A raster column is written as the plain struct that `RS_AsStruct` returns
+        and is read back as a raster column. Pixels that exist only in memory are
+        stored in the file; a band that refers to a file or a Zarr chunk stores
+        only that reference.
+
         Args:
             path: A filename, directory, or URL (e.g., `s3://bucket/path.parquet`) to
                 which parquet file(s) should be written.

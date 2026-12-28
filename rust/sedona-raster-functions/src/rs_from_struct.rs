@@ -27,7 +27,7 @@ use sedona_schema::raster::RasterSchema;
 /// RS_FromStruct() scalar UDF implementation
 ///
 /// Turns a plain struct with the stored raster shape, as a table reader
-/// decodes it, into a raster.
+/// decodes it, into a raster. A raster is returned as it is.
 pub fn rs_from_struct_udf() -> SedonaScalarUDF {
     SedonaScalarUDF::new(
         "rs_fromstruct",
@@ -41,8 +41,10 @@ struct RsFromStruct {}
 
 impl SedonaScalarKernel for RsFromStruct {
     fn return_type(&self, args: &[SedonaType]) -> Result<Option<SedonaType>> {
-        let [SedonaType::Arrow(data_type)] = args else {
-            return Ok(None);
+        let data_type = match args {
+            [SedonaType::Raster] => return Ok(Some(RASTER)),
+            [SedonaType::Arrow(data_type)] => data_type,
+            _ => return Ok(None),
         };
         if !matches!(data_type, arrow_schema::DataType::Struct(_)) {
             return Ok(None);
@@ -55,9 +57,12 @@ impl SedonaScalarKernel for RsFromStruct {
 
     fn invoke_batch(
         &self,
-        _arg_types: &[SedonaType],
+        arg_types: &[SedonaType],
         args: &[ColumnarValue],
     ) -> Result<ColumnarValue> {
+        if arg_types[0] == RASTER {
+            return Ok(args[0].clone());
+        }
         let array = args[0].to_array(1)?;
         let raster = raster_from_struct(array.as_struct())?;
         match &args[0] {
@@ -72,7 +77,7 @@ impl SedonaScalarKernel for RsFromStruct {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::Array;
+    use arrow_array::{Array, ArrayRef};
     use arrow_schema::{DataType, Field, Fields};
     use datafusion_expr::ScalarUDF;
     use sedona_testing::rasters::generate_test_rasters;
@@ -124,5 +129,14 @@ mod tests {
         assert_eq!(result.data_type(), RASTER.storage_type());
         assert_eq!(result.len(), 3);
         assert!(result.is_null(1));
+    }
+
+    #[test]
+    fn returns_a_raster_unchanged() {
+        let rasters: ArrayRef = Arc::new(generate_test_rasters(3, Some(1)).unwrap());
+        let tester = ScalarUdfTester::new(rs_from_struct_udf().into(), vec![RASTER]);
+        assert_eq!(tester.return_type().unwrap(), RASTER);
+        let result = tester.invoke_array(rasters.clone()).unwrap();
+        assert!(result.to_data().ptr_eq(&rasters.to_data()));
     }
 }

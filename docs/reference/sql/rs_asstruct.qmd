@@ -28,6 +28,9 @@ kernels:
 
 ## Description
 
+Writing a raster column to Parquet, with `to_parquet()` or `COPY TO`, applies
+this function, so it is needed only to write a raster some other way.
+
 The struct has the raster's fields except each band's decoded pixel buffer,
 which is never stored. A band whose pixels exist only in memory, such as the
 output of a raster function, stores them inline in its chunk with the `bytes`

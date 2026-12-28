@@ -171,7 +171,12 @@ def test_rs_ensureloaded_input_is_partitioned_by_raster_source(tmp_path):
         assert (spread in lines[split_at + 1]) == (target_partitions > 1), plan
         assert "RoundRobinBatch" not in plan, plan
 
-        rows = sd.sql(sql).to_arrow_table().to_pylist()
+        loaded = sd.sql(sql).to_arrow_table()
+        storage = [r for c in loaded["raster"].chunks for r in c.storage.to_pylist()]
+        rows = [
+            {"id": id, "raster": raster}
+            for id, raster in zip(loaded["id"].to_pylist(), storage)
+        ]
         results[target_partitions] = sorted(rows, key=lambda row: row["id"])
         assert len(rows) == 35
         assert results[target_partitions][-1]["raster"] is None
