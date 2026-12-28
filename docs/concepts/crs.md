@@ -224,6 +224,10 @@ A few deeper points, for the curious:
 
 ## See also
 
+- [Geography and Edges](geography.md) — planar vs. spherical edges, how
+  geography derives parameters from a CRS, and non-geographic CRS errors.
+- [Data Types](data-types.md) — how `SedonaType`, `ItemCRS`, `Raster`, and
+  `ArgMatcher` work across SedonaDB's type system.
 - [Joining Spatial Data with Different Coordinate Systems](../crs-examples.md) —
   a worked example of the CRS-mismatch error and how to resolve it across a
   spatial join.

@@ -136,6 +136,69 @@ pub fn create_mem_file(api: &'static GdalApi, file_name: &str, data: &[u8]) -> R
     Ok(())
 }
 
+/// A VSI in-memory file over bytes GDAL does not own: made by
+/// [`borrow_mem_file`], unlinked when dropped. The borrow keeps the bytes
+/// alive until GDAL can no longer reach them.
+pub struct BorrowedMemFile<'a> {
+    api: &'static GdalApi,
+    file_name: String,
+    _data: std::marker::PhantomData<&'a [u8]>,
+}
+
+impl BorrowedMemFile<'_> {
+    /// The file's name, under `/vsimem/`.
+    pub fn file_name(&self) -> &str {
+        &self.file_name
+    }
+}
+
+impl Drop for BorrowedMemFile<'_> {
+    fn drop(&mut self) {
+        let _ = unlink_mem_file(self.api, &self.file_name);
+    }
+}
+
+/// Creates a VSI in-memory file that reads `data` in place, without the
+/// copy [`create_mem_file`] makes. The file is unlinked when the returned
+/// guard is dropped.
+///
+/// # Safety
+///
+/// GDAL reaches `data` through the file's name, which the borrow does not
+/// cover. Every dataset or handle opened on the file must be closed before
+/// the guard is dropped, and none may be opened for writing.
+pub unsafe fn borrow_mem_file<'a>(
+    api: &'static GdalApi,
+    file_name: &str,
+    data: &'a [u8],
+) -> Result<BorrowedMemFile<'a>> {
+    let c_file_name = CString::new(file_name)?;
+    let len_i64 = i64::try_from(data.len())?;
+    let handle = unsafe {
+        call_gdal_api!(
+            api,
+            VSIFileFromMemBuffer,
+            c_file_name.as_ptr(),
+            // GDAL only writes through this pointer for a file opened for
+            // writing, which callers do not do.
+            data.as_ptr() as *mut u8,
+            len_i64,
+            0 // bTakeOwnership = false: the bytes stay ours
+        )
+    };
+    if handle.is_null() {
+        return Err(api.last_null_pointer_err("VSIFileFromMemBuffer"));
+    }
+    unsafe {
+        call_gdal_api!(api, VSIFCloseL, handle);
+    }
+    Ok(BorrowedMemFile {
+        api,
+        file_name: file_name.to_string(),
+        _data: std::marker::PhantomData,
+    })
+}
+
 /// Unlink (delete) a VSI in-memory file.
 pub fn unlink_mem_file(api: &'static GdalApi, file_name: &str) -> Result<()> {
     let c_file_name = CString::new(file_name)?;
@@ -251,6 +314,37 @@ mod tests {
 
             assert_eq!(buffer.len(), 4);
             assert_eq!(buffer.as_ref(), &[1_u8, 2, 3, 4]);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn borrowed_mem_file_reads_in_place_and_unlinks_on_drop() {
+        let file_name = "/vsimem/0c1d5b0e-6f8e-4a59-9d3c-3b4f2a7e1c52";
+
+        with_global_gdal_api(|api| {
+            let data = vec![1_u8, 2, 3, 4];
+            // SAFETY: nothing opens the file; it is only inspected below.
+            let file = unsafe { borrow_mem_file(api, file_name, &data) }.unwrap();
+            assert_eq!(file.file_name(), file_name);
+            // GDAL serves the caller's buffer, not a copy of it.
+            let c_file_name = CString::new(file_name).unwrap();
+            let mut length: i64 = 0;
+            let ptr = unsafe {
+                call_gdal_api!(
+                    api,
+                    VSIGetMemFileBuffer,
+                    c_file_name.as_ptr(),
+                    &mut length,
+                    0 // bUnlinkAndSeize = false
+                )
+            };
+            assert_eq!(ptr as *const u8, data.as_ptr());
+            assert_eq!(length, 4);
+            drop(file);
+
+            // Dropping the guard unlinked it.
+            assert!(unlink_mem_file(api, file_name).is_err());
         })
         .unwrap();
     }

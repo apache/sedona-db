@@ -17,6 +17,7 @@
 
 import pandas as pd
 import pandas.testing as pdt
+import pyarrow as pa
 import pytest
 
 from sedonadb._lib import SedonaError
@@ -38,6 +39,13 @@ def test_unnest_multiple_columns_parallel(con):
     df = con.sql("SELECT [1, 2] AS a, [10, 20] AS b")
     out = df.unnest("a", "b").sort("a").to_pandas()
     pdt.assert_frame_equal(out, pd.DataFrame({"a": [1, 2], "b": [10, 20]}))
+
+
+@pytest.mark.parametrize("name", ["VALS", "a.b", "a b", 'a"b'])
+def test_unnest_matches_the_exact_name(con, name):
+    tab = pa.table({name: [[1, 2]], "vals": [[3, 4, 5]]})
+    out = con.create_data_frame(tab).unnest(name).select(name).sort(name).to_pandas()
+    pdt.assert_frame_equal(out, pd.DataFrame({name: [1, 2]}))
 
 
 def test_unnest_st_dump_multigeometry(con):

@@ -262,8 +262,10 @@ impl InternalDataFrame {
                 "drop() requires at least one column name".to_string(),
             ));
         }
-        let borrowed: Vec<&str> = cols.iter().map(String::as_str).collect();
-        let inner = self.inner.clone().drop_columns(&borrowed)?;
+        // A `&str` would be parsed as a SQL identifier, which lowercases it and
+        // splits it at dots
+        let columns: Vec<Column> = cols.into_iter().map(Column::new_unqualified).collect();
+        let inner = self.inner.clone().drop_columns(&columns)?;
         Ok(InternalDataFrame::new(inner, self.runtime.clone()))
     }
 
@@ -273,7 +275,13 @@ impl InternalDataFrame {
                 "unnest() requires at least one column name".to_string(),
             ));
         }
-        let borrowed: Vec<&str> = columns.iter().map(String::as_str).collect();
+        // unnest_columns() parses names as SQL identifiers, so they are quoted to
+        // keep their case and dots
+        let quoted: Vec<String> = columns
+            .into_iter()
+            .map(|name| Column::new_unqualified(name).quoted_flat_name())
+            .collect();
+        let borrowed: Vec<&str> = quoted.iter().map(String::as_str).collect();
         let inner = self.inner.clone().unnest_columns(&borrowed)?;
         Ok(InternalDataFrame::new(inner, self.runtime.clone()))
     }

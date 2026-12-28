@@ -48,6 +48,8 @@ nav:
         - Spatial Joins: reference/sql-joins.md
       - Concepts:
         - Coordinate Reference Systems: concepts/crs.md
+        - Geography and Edges: concepts/geography.md
+        - Data Types: concepts/data-types.md
       - Examples:
         - GeoPandas interop: geopandas-interop.md
         - Overture Examples: overture-examples.md

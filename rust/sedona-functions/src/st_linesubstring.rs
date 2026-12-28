@@ -193,15 +193,8 @@ fn invoke_scalar(
         let (p1, p2) = unsafe { (line.coord_unchecked(i), line.coord_unchecked(i + 1)) };
 
         if start_dist >= d1 && start_dist <= d2 {
-            let segment_len = d2 - d1;
-            let fraction = if segment_len > 0.0 {
-                (start_dist - d1) / segment_len
-            } else {
-                0.0
-            };
-
             unsafe {
-                interpolate(&p1, &p2, fraction, dim, wkb_body)?;
+                write_point_on_segment(&p1, &p2, d1, d2, start_dist, dim, wkb_body)?;
             }
             point_count += 1;
         } else if d1 > start_dist && d1 < end_dist {
@@ -210,15 +203,8 @@ fn invoke_scalar(
         }
 
         if end_dist > d1 && end_dist <= d2 && s_f != e_f {
-            let segment_len = d2 - d1;
-            let fraction = if segment_len > 0.0 {
-                (end_dist - d1) / segment_len
-            } else {
-                0.0
-            };
-
             unsafe {
-                interpolate(&p1, &p2, fraction, dim, wkb_body)?;
+                write_point_on_segment(&p1, &p2, d1, d2, end_dist, dim, wkb_body)?;
             }
 
             point_count += 1;
@@ -240,6 +226,29 @@ fn invoke_scalar(
     }
 
     Ok(())
+}
+
+/// Writes the point that is `distance` along the line, on the segment from `p1` to `p2`
+///
+/// `d1` and `d2` are the distances along the line of `p1` and `p2`. A distance at either
+/// end of the segment gives that vertex itself: interpolating up to `p2` can round away
+/// from it (5.7 + (0.6 - 5.7) * 1.0 is 0.5999999999999996).
+unsafe fn write_point_on_segment<C: CoordTrait<T = f64>>(
+    p1: &C,
+    p2: &C,
+    d1: f64,
+    d2: f64,
+    distance: f64,
+    dim: Dimensions,
+    buf: &mut impl Write,
+) -> Result<(), SedonaGeometryError> {
+    if distance <= d1 {
+        write_wkb_coord_trait(buf, p1)
+    } else if distance >= d2 {
+        write_wkb_coord_trait(buf, p2)
+    } else {
+        unsafe { interpolate(p1, p2, (distance - d1) / (d2 - d1), dim, buf) }
+    }
 }
 
 unsafe fn interpolate<C: CoordTrait<T = f64>>(
@@ -317,6 +326,26 @@ mod tests {
         ] {
             let actual_vertex = tester.invoke_scalar_scalar_scalar(line, 0.5, 0.5).unwrap();
             tester.assert_scalar_result_equals(actual_vertex, "POINT (1 0)");
+        }
+
+        // Fractions that land on a vertex give that vertex exactly
+        for (line, s_f, e_f, expected) in [
+            (
+                "LINESTRING (5.7 8, 0.6 1.2)",
+                0.0,
+                1.0,
+                "LINESTRING (5.7 8, 0.6 1.2)",
+            ),
+            ("LINESTRING (5.7 8, 0.6 1.2)", 1.0, 1.0, "POINT (0.6 1.2)"),
+            (
+                "LINESTRING (5.7 8, 0.6 1.2, -4.5 -5.6)",
+                0.0,
+                0.5,
+                "LINESTRING (5.7 8, 0.6 1.2)",
+            ),
+        ] {
+            let actual = tester.invoke_scalar_scalar_scalar(line, s_f, e_f).unwrap();
+            tester.assert_scalar_result_equals(actual, expected);
         }
 
         let actual_empty = tester

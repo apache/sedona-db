@@ -252,10 +252,11 @@ fn calc_num_segments<C: CoordTrait<T = f64>>(c1: &C, c2: &C, max_segment_length:
     let dy = c2.y() - c1.y();
     let distance = (dx * dx + dy * dy).sqrt();
 
-    if distance <= max_segment_length {
-        1
-    } else {
+    if distance > max_segment_length {
         (distance / max_segment_length).ceil() as usize
+    } else {
+        // A NaN distance also takes this path: copy and count the endpoint once.
+        1
     }
 }
 
@@ -280,10 +281,7 @@ fn write_interpolated_coords<C: CoordTrait<T = f64>>(
         ));
     }
 
-    if num_segments == 1 {
-        // No subdivision needed, just write end coordinate
-        write_wkb_coord_trait(writer, c2)?;
-    } else {
+    if num_segments > 1 {
         // Branch once on dimension size, then run tight loop
         match dims.size() {
             2 => write_interpolated_2d(writer, c1, c2, num_segments)?,
@@ -296,6 +294,10 @@ fn write_interpolated_coords<C: CoordTrait<T = f64>>(
             }
         }
     }
+
+    // Copy the end coordinate, because interpolating it can be off by a rounding error,
+    // which would also leave a ring unclosed
+    write_wkb_coord_trait(writer, c2)?;
 
     Ok(num_segments)
 }
@@ -311,7 +313,7 @@ fn write_interpolated_2d<C: CoordTrait<T = f64>>(
     let x2 = c2.x();
     let y2 = c2.y();
 
-    for i in 1..=num_segments {
+    for i in 1..num_segments {
         let t = i as f64 / num_segments as f64;
         writer.write_all(&lerp(x1, x2, t).to_le_bytes())?;
         writer.write_all(&lerp(y1, y2, t).to_le_bytes())?;
@@ -333,7 +335,7 @@ fn write_interpolated_3d<C: CoordTrait<T = f64>>(
     let y2 = c2.y();
     let d2 = c2.nth_or_panic(2);
 
-    for i in 1..=num_segments {
+    for i in 1..num_segments {
         let t = i as f64 / num_segments as f64;
         writer.write_all(&lerp(x1, x2, t).to_le_bytes())?;
         writer.write_all(&lerp(y1, y2, t).to_le_bytes())?;
@@ -358,7 +360,7 @@ fn write_interpolated_4d<C: CoordTrait<T = f64>>(
     let z2 = c2.nth_or_panic(2);
     let m2 = c2.nth_or_panic(3);
 
-    for i in 1..=num_segments {
+    for i in 1..num_segments {
         let t = i as f64 / num_segments as f64;
         writer.write_all(&lerp(x1, x2, t).to_le_bytes())?;
         writer.write_all(&lerp(y1, y2, t).to_le_bytes())?;
@@ -371,7 +373,9 @@ fn write_interpolated_4d<C: CoordTrait<T = f64>>(
 #[cfg(test)]
 mod tests {
     use arrow_schema::DataType;
+    use datafusion_common::ScalarValue;
     use rstest::rstest;
+    use sedona_geometry::wkb_factory::wkb_linestring;
     use sedona_schema::datatypes::{WKB_GEOMETRY_ITEM_CRS, WKB_VIEW_GEOMETRY};
     use sedona_testing::compare::assert_array_equal;
     use sedona_testing::create::create_array;
@@ -708,6 +712,42 @@ mod tests {
             &WKB_GEOMETRY,
         );
         assert_array_equal(&result, &expected, &WKB_GEOMETRY);
+    }
+
+    #[rstest]
+    #[case(
+        "LINESTRING Z (5.7 8 5.7, 0.6 1.2 0.6)",
+        "LINESTRING Z (5.7 8 5.7, 3.15 4.6 3.15, 0.6 1.2 0.6)"
+    )]
+    #[case(
+        "LINESTRING ZM (5.7 8 5.7 8, 0.6 1.2 0.6 1.2)",
+        "LINESTRING ZM (5.7 8 5.7 8, 3.15 4.6 3.15 4.6, 0.6 1.2 0.6 1.2)"
+    )]
+    #[case(
+        "POLYGON ((0.6 1.2, 5.7 1.2, 5.7 8, 0.6 1.2))",
+        "POLYGON ((0.6 1.2, 3.1500000000000004 1.2, 5.7 1.2, 5.7 4.6, 5.7 8, 3.15 4.6, 0.6 1.2))"
+    )]
+    fn test_original_vertices_are_exact(#[case] wkt: &str, #[case] expected: &str) {
+        let tester = ScalarUdfTester::new(
+            st_segmentize_udf().into(),
+            vec![WKB_GEOMETRY, SedonaType::Arrow(DataType::Float64)],
+        );
+
+        // Interpolating the vertex at (0.6 1.2) gives 5.7 + 1.0 * (0.6 - 5.7) = 0.5999999999999996
+        let result = tester.invoke_scalar_scalar(wkt, 5.0).unwrap();
+        tester.assert_scalar_result_equals(result, expected);
+    }
+
+    #[test]
+    fn test_nan_edge_preserves_linestring_wkb() {
+        let tester = ScalarUdfTester::new(
+            st_segmentize_udf().into(),
+            vec![WKB_GEOMETRY, SedonaType::Arrow(DataType::Float64)],
+        );
+        let coords = [(0.0, 0.0), (f64::NAN, 1.0), (2.0, 2.0)];
+        let input = ScalarValue::Binary(Some(wkb_linestring(coords.into_iter()).unwrap()));
+        let result = tester.invoke_scalar_scalar(input.clone(), 5.0).unwrap();
+        assert_eq!(result, input);
     }
 
     #[rstest]
