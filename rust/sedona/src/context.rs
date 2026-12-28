@@ -2049,8 +2049,15 @@ mod tests {
                 .collect()
                 .await
                 .unwrap();
+            #[rustfmt::skip]
             assert_batches_eq!(
-                ["+------+", "| srid |", "+------+", "| 0    |", "+------+"],
+                [
+                    "+------+",
+                    "| srid |",
+                    "+------+",
+                    "| 0    |",
+                    "+------+",
+                ],
                 &batches
             );
 
