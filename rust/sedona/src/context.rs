@@ -1980,6 +1980,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn geoparquet_constant_geometry() {
+        // The Parquet reader replaces a column that is constant or missing in a file with a
+        // literal, which has to keep the geometry type
+        let tmpdir = tempdir().unwrap();
+        let dir = tmpdir.path().to_string_lossy();
+        let ctx = SedonaContext::new_local_interactive().await.unwrap();
+        for (name, query) in [
+            ("same", "SELECT 1 AS id, ST_Point(1, 2) AS geometry"),
+            ("null", "SELECT 2 AS id, ST_GeomFromText(NULL) AS geometry"),
+            ("missing", "SELECT 3 AS id"),
+        ] {
+            ctx.sql(&format!(
+                "COPY ({query}) TO '{dir}/{name}.parquet' STORED AS PARQUET"
+            ))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        }
+
+        let batches = ctx
+            .sql(&format!(
+                "SELECT id, ST_AsText(geometry) AS wkt FROM '{dir}/' ORDER BY id"
+            ))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_batches_eq!(
+            [
+                "+----+-------------+",
+                "| id | wkt         |",
+                "+----+-------------+",
+                "| 1  | POINT (1 2) |",
+                "| 2  |             |",
+                "| 3  |             |",
+                "+----+-------------+",
+            ],
+            &batches
+        );
+    }
+
+    #[tokio::test]
     async fn read_csv_with_format_options() {
         use datafusion::datasource::file_format::csv::CsvFormatFactory;
 
