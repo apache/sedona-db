@@ -21,7 +21,7 @@
 //! nodata); it reads no pixels. On object storage each open is a chain of
 //! round trips, so a batch's files are opened concurrently on short-lived
 //! threads, each open holding a permit of the session's [`RasterIoBudget`]
-//! (`sedona.raster.io_concurrency`). The GDAL loader's pixel reads draw on the
+//! (`sedona.raster.gdal_open_concurrency`). The GDAL loader's pixel reads draw on the
 //! same budget, so the cap is on header opens and pixel reads together, across
 //! every partition of the session. The result is built on the calling thread
 //! in row order, and a failing batch reports the error of its first failing
@@ -302,7 +302,7 @@ mod tests {
     use datafusion_common::cast::as_struct_array;
     use datafusion_expr::ScalarUDFImpl;
     use sedona_raster::array::RasterStructArray;
-    use sedona_raster::io_budget::DEFAULT_RASTER_IO_CONCURRENCY;
+    use sedona_raster::io_budget::DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY;
     use sedona_raster::traits::RasterRef;
     use sedona_testing::data::test_raster;
 
@@ -526,7 +526,7 @@ mod tests {
     fn read_concurrently_keeps_input_order() {
         let owned = numbered_paths(40);
         let paths: Vec<&str> = owned.iter().map(String::as_str).collect();
-        for size in [1, 4, DEFAULT_RASTER_IO_CONCURRENCY] {
+        for size in [1, 4, DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY] {
             let budget = RasterIoBudget::new(size);
             // Early paths take longest, so they finish last.
             let out = read_concurrently(&paths, &budget, |p| {
@@ -602,7 +602,7 @@ mod tests {
     fn read_concurrently_reports_the_first_failing_path() {
         let owned = numbered_paths(20);
         let paths: Vec<&str> = owned.iter().map(String::as_str).collect();
-        for size in [1, 3, DEFAULT_RASTER_IO_CONCURRENCY] {
+        for size in [1, 3, DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY] {
             let budget = RasterIoBudget::new(size);
             // Path 5 fails slowly and path 12 fails at once, so with any
             // parallelism 12's error is known first; 5's must still win.
@@ -738,7 +738,7 @@ mod tests {
         .unwrap();
         let serial: ArrayRef = Arc::new(serial.finish().unwrap());
 
-        for size in [1, 2, DEFAULT_RASTER_IO_CONCURRENCY] {
+        for size in [1, 2, DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY] {
             let input = ColumnarValue::Array(Arc::new(StringArray::from(rows.clone())));
             let ColumnarValue::Array(batch) = RsFromPath::with_budget(RasterIoBudget::new(size))
                 .invoke_batch_from_args(&[], &[input], &SedonaType::Arrow(DataType::Null), 0, None)
@@ -797,7 +797,7 @@ mod tests {
             Some(good.as_str()),
             Some("/definitely/missing/second.tif"),
         ];
-        for size in [1, DEFAULT_RASTER_IO_CONCURRENCY] {
+        for size in [1, DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY] {
             let kernel = RsFromPath::with_budget(RasterIoBudget::new(size));
             let input = ColumnarValue::Array(Arc::new(StringArray::from(rows.clone())));
             let err = kernel
@@ -813,7 +813,7 @@ mod tests {
     }
 
     /// With a session budget in the config, the call draws on it (resized
-    /// to `sedona.raster.io_concurrency`) rather than the UDF's own.
+    /// to `sedona.raster.gdal_open_concurrency`) rather than the UDF's own.
     #[test]
     fn invoke_draws_on_the_session_budget() {
         use sedona_common::option::SedonaOptions;
@@ -826,7 +826,9 @@ mod tests {
         RasterLoaderConfig::from_handle(Arc::new(RwLock::new(RasterLoaderRegistry::new())))
             .with_io_budget(session.clone())
             .install(&mut config.extensions);
-        config.set("sedona.raster.io_concurrency", "3").unwrap();
+        config
+            .set("sedona.raster.gdal_open_concurrency", "3")
+            .unwrap();
 
         let kernel = RsFromPath::default();
         let files: Vec<String> = ["test1.tiff", "test4.tiff", "test5.tiff"]

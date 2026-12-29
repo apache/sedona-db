@@ -19,6 +19,7 @@ mod catalog_planner;
 pub mod context;
 pub mod context_builder;
 mod exec;
+mod lazy_object_store;
 pub mod memory_pool;
 pub mod native_library;
 mod object_storage;

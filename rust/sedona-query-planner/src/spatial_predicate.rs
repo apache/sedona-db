@@ -45,7 +45,7 @@ impl std::fmt::Display for SpatialPredicate {
 ///
 /// This predicate represents a spatial join condition based on distance between geometries.
 /// It is used to find pairs of geometries from left and right tables where the distance
-/// between them is less than a specified threshold.
+/// between them is at most a specified threshold, or less than it if the predicate is strict.
 ///
 /// # Example SQL
 /// ```sql
@@ -58,6 +58,7 @@ impl std::fmt::Display for SpatialPredicate {
 /// * `right` - Expression to evaluate the right side geometry
 /// * `distance` - Expression to evaluate the distance threshold
 /// * `distance_side` - Which side the distance expression belongs to (for column references)
+/// * `is_strict` - Whether geometries exactly at the distance are left out
 #[derive(Debug, Clone)]
 pub struct DistancePredicate {
     /// The expression for evaluating the geometry value on the left side. The expression
@@ -73,6 +74,8 @@ pub struct DistancePredicate {
     /// is not a column reference. The most common case is that the distance expression is a
     /// literal value.
     pub distance_side: JoinSide,
+    /// Whether geometries exactly at the distance are left out (`<` instead of `<=`).
+    pub is_strict: bool,
 }
 
 impl DistancePredicate {
@@ -94,7 +97,14 @@ impl DistancePredicate {
             right,
             distance,
             distance_side,
+            is_strict: false,
         }
+    }
+
+    /// Sets whether geometries exactly at the distance are left out.
+    pub fn with_strict(mut self, is_strict: bool) -> Self {
+        self.is_strict = is_strict;
+        self
     }
 }
 
@@ -102,8 +112,11 @@ impl std::fmt::Display for DistancePredicate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "ST_Distance({}, {}) < {}",
-            self.left, self.right, self.distance
+            "ST_Distance({}, {}) {} {}",
+            self.left,
+            self.right,
+            if self.is_strict { "<" } else { "<=" },
+            self.distance
         )
     }
 }
@@ -439,6 +452,7 @@ impl SpatialPredicateTrait for DistancePredicate {
             right: Arc::clone(&self.left),
             distance: Arc::clone(&self.distance),
             distance_side: self.distance_side.negate(),
+            is_strict: self.is_strict,
         }
     }
 
@@ -477,6 +491,7 @@ impl SpatialPredicateTrait for DistancePredicate {
             right,
             distance,
             distance_side: self.distance_side,
+            is_strict: self.is_strict,
         }))
     }
 }
@@ -652,6 +667,7 @@ mod tests {
             right: proj_col("geom", 0),
             distance: proj_col("dist", 1),
             distance_side: JoinSide::Left,
+            is_strict: true,
         });
 
         let projected_left_exprs = vec![
@@ -671,6 +687,8 @@ mod tests {
         assert_is_column(&updated.right, "geom_r", 0);
         assert_is_column(&updated.distance, "dist_out", 1);
         assert_eq!(updated.distance_side, JoinSide::Left);
+        assert!(updated.is_strict);
+        assert!(updated.swap_for_swapped_children().is_strict);
         Ok(())
     }
 
@@ -684,6 +702,7 @@ mod tests {
             right: proj_col("geom", 1),
             distance: Arc::clone(&distance_lit),
             distance_side: JoinSide::None,
+            is_strict: false,
         });
 
         let projected_left_exprs = vec![proj_expr(proj_col("geom", 2), "geom_out")];

@@ -23,8 +23,12 @@
 //! loader takes a permit per file it reads, and `RS_FromPath` takes one per
 //! file it opens, so the cap is on their total.
 //!
-//! The budget's size is `sedona.raster.io_concurrency`; it can change while
-//! permits are out (see [`RasterIoBudget::set_limit`]).
+//! The budget's size is `sedona.raster.gdal_open_concurrency`; it can change
+//! while permits are out (see [`RasterIoBudget::set_limit`]).
+//!
+//! It covers only files GDAL opens itself. Chunks read through the
+//! session's object stores are limited by
+//! [`FetchLimits`](crate::fetch_limits::FetchLimits) instead.
 //!
 //! ## Every waiter is a thread
 //!
@@ -55,7 +59,7 @@ use std::cell::Cell;
 use std::marker::PhantomData;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-pub use sedona_common::option::DEFAULT_RASTER_IO_CONCURRENCY;
+pub use sedona_common::option::DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY;
 
 /// A counting budget of blocking raster I/O operations, shared by clones.
 ///
@@ -108,7 +112,7 @@ impl Inner {
 
 impl Default for RasterIoBudget {
     fn default() -> Self {
-        Self::new(DEFAULT_RASTER_IO_CONCURRENCY)
+        Self::new(DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY)
     }
 }
 
@@ -288,13 +292,13 @@ mod tests {
         assert_eq!(budget.available(), 1);
         assert_eq!(
             RasterIoBudget::default().limit(),
-            DEFAULT_RASTER_IO_CONCURRENCY
+            DEFAULT_RASTER_GDAL_OPEN_CONCURRENCY
         );
     }
 
     #[test]
     fn any_limit_is_accepted() {
-        // `SET sedona.raster.io_concurrency = 18446744073709551615` parses.
+        // `SET sedona.raster.gdal_open_concurrency = 18446744073709551615` parses.
         let budget = RasterIoBudget::new(usize::MAX);
         assert_eq!(budget.limit(), usize::MAX);
         let _permit = budget.try_acquire().unwrap();

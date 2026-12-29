@@ -382,3 +382,29 @@ def test_st_translate_3d(eng, geom, dx, dy, dz, expected):
         f"SELECT ST_Translate({geom_or_null(geom)}, {val_or_null(dx)}, {val_or_null(dy)}, {val_or_null(dz)})",
         expected,
     )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+@pytest.mark.parametrize(
+    ("geom", "expected"),
+    [
+        (None, None),
+        ("POINT EMPTY", "POINT EMPTY"),
+        ("POINT ZM (-73.5 45 10 2)", "POINT ZM (286.5 45 10 2)"),
+        (
+            "LINESTRING (-721 1, -180 2, 0 3, 180 4, 181 5, 360 6, 721 7)",
+            "LINESTRING (-361 1, 180 2, 0 3, 180 4, -179 5, 0 6, 361 7)",
+        ),
+        (
+            "POLYGON ((-5 0, -1 0, -1 5, -5 0), (-3 1, -2 3, -2 1, -3 1))",
+            "POLYGON ((355 0, 359 0, 359 5, 355 0), (357 1, 358 3, 358 1, 357 1))",
+        ),
+        (
+            "GEOMETRYCOLLECTION (MULTIPOINT (EMPTY, (-1 2)), LINESTRING (10 3, 190 4))",
+            "GEOMETRYCOLLECTION (MULTIPOINT (EMPTY, 359 2), LINESTRING (10 3, -170 4))",
+        ),
+    ],
+)
+def test_st_shiftlongitude(eng, geom, expected):
+    eng = eng.create_or_skip()
+    eng.assert_query_result(f"SELECT ST_ShiftLongitude({geom_or_null(geom)})", expected)
