@@ -44,6 +44,7 @@ Linux users can use `conda` to install the required dependencies. To do this in
 Docker from the repository root, start a container with the checkout mounted:
 
 ```shell
+git submodule update --init c/sedona-s2geography/s2geography c/sedona-s2geography/s2geometry
 docker run --rm -it -v "$PWD:/work" -w /work condaforge/mambaforge bash
 ```
 
@@ -63,6 +64,7 @@ Inside Docker, install the [Rust toolchain](https://rustup.rs/) and run
 ```shell
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
+export MATURIN_PEP517_ARGS="--features s2geography"
 dev/release/verify-release-candidate.sh
 ```
 
@@ -83,11 +85,12 @@ ulimit -n 65535
 export RUST_TEST_THREADS=4
 ```
 
-Verifiers may opt in to additional features normally tested in CI with dedicated tooling.
-For example, to verify with specific Python build-time features, the `MATURIN_PEP517_ARGS`
-environment variable may be set.
+The Python geography tests require the `s2geography` build feature, which is also
+enabled in CI. For a local checkout, initialize its source submodules and set
+`MATURIN_PEP517_ARGS` before verification:
 
 ```shell
+git submodule update --init c/sedona-s2geography/s2geography c/sedona-s2geography/s2geometry
 export MATURIN_PEP517_ARGS="--features s2geography"
 ```
 
