@@ -22,6 +22,9 @@ use std::{
 use regex::Regex;
 
 fn main() {
+    println!("cargo:rerun-if-changed=CMakeLists.txt");
+    println!("cargo:rerun-if-changed=write_linker_flags.cmake");
+
     // Run cmake. The cmake crate translates the Rust environment into a plausible
     // cmake one, although it's not perfect. Early observations are that
     // MACOS_DEPLOYMENT_TARGET isn't passed through properly but this can probably
@@ -44,6 +47,16 @@ fn main() {
         {
             cmake_config.define(key, value);
         }
+    }
+
+    // cmake-rs does not pass the C compiler to CMake when a toolchain file is
+    // set. The R build on Windows sets CC only for the Rust target, which CMake
+    // does not read, so specify R's compiler explicitly.
+    println!("cargo:rerun-if-env-changed=SEDONADB_R_CC");
+    if let Ok(cc) = std::env::var("SEDONADB_R_CC")
+        && !cc.is_empty()
+    {
+        cmake_config.define("CMAKE_C_COMPILER", cc);
     }
 
     // Use RelWithDebInfo if building release with debug symbols

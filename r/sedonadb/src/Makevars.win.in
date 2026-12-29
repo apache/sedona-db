@@ -27,7 +27,7 @@ VCPKG_MANIFEST_MODE = OFF
 CMAKE_TOOLCHAIN_FILE = @CMAKE_TOOLCHAIN_FILE@
 CMAKE_PREFIX_PATH = @CMAKE_PREFIX_PATH@
 OPENSSL_ROOT_DIR = @OPENSSL_ROOT_DIR@
-SPATIAL_VCPKG_PREFIX = @SPATIAL_VCPKG_PREFIX@
+SPATIAL_PREFIX = @SPATIAL_PREFIX@
 SPATIAL_PKG_CONFIG = @SPATIAL_PKG_CONFIG@
 SPATIAL_PKG_CONFIG_PATH = @SPATIAL_PKG_CONFIG_PATH@
 GDAL_VERSION = @GDAL_VERSION@
@@ -65,11 +65,11 @@ S2_WINDOWS_ABSL_LIBS = -L$(CMAKE_PREFIX_PATH)/lib \
 S2_LINK_GROUP_START = -Wl,--start-group
 S2_LINK_GROUP_END = -Wl,--end-group
 S2_LINK_LIBS = $(if $(findstring s2geography,$(FEATURE_FLAGS)),$(S2_LINK_GROUP_START) $(S2_NATIVE_LIBS) $(S2_WINDOWS_ABSL_LIBS) $(S2_LINK_GROUP_END))
-PKG_LIBS = -L$(LIBDIR) -lsedonadbr $(S2_LINK_LIBS) -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdll -lole32 @PKG_LIBS@
+PKG_LIBS = @LINK_FLAGS@ -L$(LIBDIR) -lsedonadbr $(S2_LINK_LIBS) -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdll -lsynchronization -lole32 @PKG_LIBS@
 
-# Rtools doesn't have the linker in the location that cargo expects, so we need
-# to overwrite it via configuration.
-CARGO_LINKER = x86_64-w64-mingw32.static.posix-gcc.exe
+# The linker that cargo uses for proc macros and build scripts. This and the
+# linker flags at the head of PKG_LIBS are filled in by configure.win.
+CARGO_LINKER = @CARGO_LINKER@
 
 # It seems pkg-config requires this envvar to be explicitly set in case of cross-compilation.
 #
@@ -85,6 +85,26 @@ PKG_CONFIG_SYSROOT_DIR = /x86_64-w64-mingw32.static.posix/
 # also incompatible with aws-lc-sys.
 CFLAGS_TWEAKED = $(filter-out -O%,$(CFLAGS)) -Wno-pedantic
 
+# Scope CC and CFLAGS to the Rust target (e.g., CC_x86_64_pc_windows_gnu). Some
+# build dependencies compile C code for the host, which can be an MSVC toolchain
+# that R's compiler cannot build for. R also sets the unscoped variables in the
+# environment, so they are unset before running cargo.
+TARGET_ENV = $(subst -,_,$(TARGET))
+
+# On arm64, bindgen passes the Rust target to clang as is, but clang does not
+# accept "gnullvm". BINDGEN_EXTRA_CLANG_ARGS_<target> below specifies the
+# equivalent clang target.
+#
+# Full DWARF debuginfo in the dev profile pushes sedonadb.dll past the 2 GiB
+# Windows PE image limit, causing LoadLibrary to fail during
+# devtools::load_all(). Default dev debuginfo to 0 unless overridden.
+
+OBJCOPY = objcopy
+BLOSC_PTHREAD_SYMBOLS = pthread_create pthread_cond_init pthread_cond_destroy \
+	pthread_cond_wait pthread_cond_signal pthread_cond_broadcast \
+	win32_pthread_join die
+BLOSC_PTHREAD_RENAMES = $(foreach sym,$(BLOSC_PTHREAD_SYMBOLS),--redefine-sym $(sym)=sedonadb_blosc_$(sym))
+
 all: $(SHLIB) copy_native_data clean_intermediate
 
 $(SHLIB): $(STATLIB)
@@ -98,7 +118,7 @@ $(STATLIB):
 	export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$(CARGO_LINKER)" && \
 	  export LIBRARY_PATH="$${LIBRARY_PATH};$(LIBDIR)/libgcc_mock" && \
 	  export PKG_CONFIG_SYSROOT_DIR="$(PKG_CONFIG_SYSROOT_DIR)" && \
-	  if [ -n "$(SPATIAL_VCPKG_PREFIX)" ]; then \
+	  if [ -n "$(SPATIAL_PREFIX)" ]; then \
 	    export PKG_CONFIG_ALLOW_CROSS=1; \
 	    export PKG_CONFIG_ALL_STATIC=1; \
 	    export PKG_CONFIG_SYSROOT_DIR=""; \
@@ -106,8 +126,8 @@ $(STATLIB):
 	    export PKG_CONFIG_PATH="$(SPATIAL_PKG_CONFIG_PATH)"; \
 	    export PKG_CONFIG_LIBDIR="$(dir $(SPATIAL_PKG_CONFIG))../lib/pkgconfig"; \
 	    export GDAL_STATIC=1; \
-	    export GDAL_INCLUDE_DIR="$(SPATIAL_VCPKG_PREFIX)/include"; \
-	    export GDAL_LIB_DIR="$(SPATIAL_VCPKG_PREFIX)/lib"; \
+	    export GDAL_INCLUDE_DIR="$(SPATIAL_PREFIX)/include"; \
+	    export GDAL_LIB_DIR="$(SPATIAL_PREFIX)/lib"; \
 	    export GDAL_VERSION="$(GDAL_VERSION)"; \
 	  fi && \
 	  if [ -n "$(VCPKG_ROOT)" ]; then \
@@ -127,23 +147,39 @@ $(STATLIB):
 	    export SEDONADB_R_LDFLAGS="$(SEDONADB_R_LDFLAGS)"; \
 	    export SEDONADB_R_LINK_FLAGS_FILE="$(S2_R_LINK_FLAGS)"; \
 	  fi && \
-	  export CC="$(CC)" && \
-	  export CFLAGS="$(CFLAGS_TWEAKED)" && \
+	  unset CC CFLAGS && \
+	  export CC_$(TARGET_ENV)="$(CC)" && \
+	  export CFLAGS_$(TARGET_ENV)="$(CFLAGS_TWEAKED)" && \
+	  export BINDGEN_EXTRA_CLANG_ARGS_aarch64_pc_windows_gnullvm="--target=aarch64-pc-windows-gnu" && \
+	  export CARGO_PROFILE_DEV_DEBUG="$${CARGO_PROFILE_DEV_DEBUG:-0}" && \
 	  export RUSTFLAGS="$(RUSTFLAGS)" && \
 	  cargo build --target $(TARGET) --lib --profile $(PROFILE) $(FEATURE_FLAGS) --manifest-path ./rust/Cargo.toml --target-dir $(TARGET_DIR)
+
+	# c-blosc (built for zarrs' blosc codec) compiles its own Windows pthread
+	# shim into blosc.o under the winpthread names, so the DLL link sees two
+	# definitions of each. Rename the shim's globals in that one object.
+	# Renaming them across the archive, or allowing multiple definitions, would
+	# point other libraries' pthread calls at the shim's incompatible types.
+	member=$$($(AR) t $(STATLIB) | grep -- '-blosc\.o$$' | head -n 1); \
+	if [ -n "$$member" ]; then \
+	  cd $(LIBDIR) && \
+	  $(AR) x libsedonadbr.a $$member && \
+	  $(OBJCOPY) $(BLOSC_PTHREAD_RENAMES) $$member && \
+	  $(AR) rs libsedonadbr.a $$member; \
+	fi
 
 clean_intermediate: $(SHLIB)
 	rm -f $(STATLIB)
 
-# GDAL and PROJ runtime data must match the vcpkg libraries bundled above.
+# Copy runtime data from the same installation as the linked libraries.
 # Copying these trees follows the Windows packaging pattern used by sf/vapour.
 copy_native_data:
-	if [ -n "$(SPATIAL_VCPKG_PREFIX)" ]; then \
-	  test -d "$(SPATIAL_VCPKG_PREFIX)/share/gdal"; \
-	  test -d "$(SPATIAL_VCPKG_PREFIX)/share/proj"; \
-	  rm -rf ../inst/gdal ../inst/proj; \
-	  cp -R "$(SPATIAL_VCPKG_PREFIX)/share/gdal" ../inst/gdal; \
-	  cp -R "$(SPATIAL_VCPKG_PREFIX)/share/proj" ../inst/proj; \
+	if [ -n "$(SPATIAL_PREFIX)" ]; then \
+	  rm -rf ../inst/gdal ../inst/proj && \
+	  cp -R "$(SPATIAL_PREFIX)/share/proj" ../inst/proj && \
+	  if [ -n "$(GDAL_VERSION)" ]; then \
+	    cp -R "$(SPATIAL_PREFIX)/share/gdal" ../inst/gdal; \
+	  fi; \
 	fi
 
 clean:

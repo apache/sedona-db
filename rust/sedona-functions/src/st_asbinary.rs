@@ -63,7 +63,16 @@ impl SedonaScalarKernel for STAsBinary {
         matcher.match_args(args)
     }
 
-    fn invoke_batch(&self, _: &[SedonaType], args: &[ColumnarValue]) -> Result<ColumnarValue> {
+    fn invoke_batch(
+        &self,
+        arg_types: &[SedonaType],
+        args: &[ColumnarValue],
+    ) -> Result<ColumnarValue> {
+        // An untyped NULL also matches, but its storage isn't binary
+        if let SedonaType::Arrow(DataType::Null) = arg_types[0] {
+            return args[0].cast_to(&DataType::Binary, None);
+        }
+
         // This currently works because our return_type() ensure we didn't need a cast
         Ok(args[0].clone())
     }
@@ -71,7 +80,7 @@ impl SedonaScalarKernel for STAsBinary {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{ArrayRef, BinaryArray, BinaryViewArray, LargeBinaryArray};
+    use arrow_array::{ArrayRef, BinaryArray, BinaryViewArray, LargeBinaryArray, NullArray};
     use datafusion_common::scalar::ScalarValue;
     use datafusion_expr::ScalarUDF;
     use rstest::rstest;
@@ -173,6 +182,25 @@ mod tests {
             &tester
                 .invoke_wkb_array(vec![Some("POINT (1 2)"), None, Some("POINT (1 2)")])
                 .unwrap(),
+            &(Arc::new(expected_array) as ArrayRef)
+        );
+    }
+
+    #[test]
+    fn udf_untyped_null_input() {
+        let tester = ScalarUdfTester::new(
+            st_asbinary_udf().into(),
+            vec![SedonaType::Arrow(DataType::Null)],
+        );
+
+        assert_eq!(
+            tester.invoke_scalar(ScalarValue::Null).unwrap(),
+            ScalarValue::Binary(None)
+        );
+
+        let expected_array: BinaryArray = [None::<&[u8]>, None].iter().collect();
+        assert_eq!(
+            &tester.invoke_array(Arc::new(NullArray::new(2))).unwrap(),
             &(Arc::new(expected_array) as ArrayRef)
         );
     }

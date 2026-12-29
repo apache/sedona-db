@@ -290,6 +290,7 @@ fn match_distance_predicate(
         arg0,
         arg1,
         arg_distance,
+        is_strict,
     } = parse_distance_predicate(expr)?;
 
     // Try to find the expressions that evaluates to the arguments of the spatial function
@@ -305,21 +306,15 @@ fn match_distance_predicate(
     let arg_dist_reprojected =
         reproject_column_references_for_side(&arg_distance, column_indices, arg_dist_side);
 
-    match (arg0_side, arg1_side) {
-        (JoinSide::Left, JoinSide::Right) => Some(DistancePredicate::new(
-            arg0_reprojected,
-            arg1_reprojected,
-            arg_dist_reprojected,
-            arg_dist_side,
-        )),
-        (JoinSide::Right, JoinSide::Left) => Some(DistancePredicate::new(
-            arg1_reprojected,
-            arg0_reprojected,
-            arg_dist_reprojected,
-            arg_dist_side,
-        )),
-        _ => None,
-    }
+    let (left, right) = match (arg0_side, arg1_side) {
+        (JoinSide::Left, JoinSide::Right) => (arg0_reprojected, arg1_reprojected),
+        (JoinSide::Right, JoinSide::Left) => (arg1_reprojected, arg0_reprojected),
+        _ => return None,
+    };
+    Some(
+        DistancePredicate::new(left, right, arg_dist_reprojected, arg_dist_side)
+            .with_strict(is_strict),
+    )
 }
 
 /// Match the scalar function expression to a KNN predicate such as

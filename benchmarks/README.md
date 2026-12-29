@@ -65,6 +65,13 @@ and Arrow result collection, with GeoPolars geometry results encoded as WKB.
 GeoPolars 0.1.0 supports concrete point, line, and polygon inputs. The
 geometry collection workloads run on the SQL engines.
 
+Item-level CRS benchmarks in `test_item_crs.py` run on SedonaDB only and also
+respect `SEDONADB_BENCH_ROWS`:
+
+```bash
+pytest test_item_crs.py --benchmark-group-by=func
+```
+
 To run a benchmark, simply run the corresponding test function. For example, to run the benchmarks for st_buffer, you can run
 
 ```bash

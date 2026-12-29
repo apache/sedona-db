@@ -540,7 +540,8 @@ class DataFrame:
 
         Args:
             *columns: One or more list/array column names to expand. At least
-                one is required.
+                one is required. Names are literal, so `"t.vals"` is a column
+                called `t.vals`, not the column `vals` of `t`.
 
         Examples:
 

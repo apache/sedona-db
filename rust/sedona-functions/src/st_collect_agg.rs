@@ -189,8 +189,9 @@ impl CollectionAccumulator {
         let mut new_header = Vec::new();
         write_collection_header(&mut new_header, &self.types_and_dims, self.count)?;
 
-        // Update the header bytes of the output and return it
-        if let Some(mut out) = self.item.take() {
+        // Update the header bytes of a copy and return it. The state must be kept because
+        // a window aggregate evaluates the same accumulator more than once.
+        if let Some(mut out) = self.item.clone() {
             out[0..WKB_HEADER_SIZE].copy_from_slice(&new_header);
             Ok(Some(out))
         } else {
@@ -771,6 +772,26 @@ mod test {
         );
     }
 
+    /// Window aggregates evaluate the same accumulator once per frame
+    #[test]
+    fn evaluate_keeps_state() {
+        let mut acc = CollectionAccumulator::try_new(WKB_GEOMETRY, WKB_GEOMETRY).unwrap();
+        for (item, expected) in [
+            (None, None),
+            (Some("POINT (0 1)"), Some("MULTIPOINT (0 1)")),
+            (None, Some("MULTIPOINT (0 1)")),
+            (Some("POINT (2 3)"), Some("MULTIPOINT (0 1, 2 3)")),
+            (
+                Some("LINESTRING (4 5, 6 7)"),
+                Some("GEOMETRYCOLLECTION (POINT (0 1), POINT (2 3), LINESTRING (4 5, 6 7))"),
+            ),
+        ] {
+            acc.update_batch(&[create_array(&[item], &WKB_GEOMETRY)])
+                .unwrap();
+            assert_scalar_equal_wkb_geometry(&acc.evaluate().unwrap(), expected);
+        }
+    }
+
     /// size() counts the WKB the groups hold until they are emitted
     #[test]
     fn groups_accumulator_size_counts_items() {
@@ -817,7 +838,11 @@ mod test {
         let batches = vec![batch0, batch1];
         let expected = create_scalar(Some("MULTIPOINT (0 1, 2 3, 4 5, 6 7)"), &sedona_type);
 
-        assert_scalar_equal(&tester.aggregate(&batches).unwrap(), &expected);
+        assert_scalar_equal(
+            &tester.aggregate(&batches).unwrap(),
+            &expected,
+            &tester.return_type().unwrap(),
+        );
     }
 
     #[rstest]
@@ -849,6 +874,7 @@ mod test {
                 .aggregate(&vec![batch0.clone(), batch1.clone()])
                 .unwrap(),
             &expected,
+            &tester.return_type().unwrap(),
         );
     }
 
@@ -881,6 +907,7 @@ mod test {
                 .aggregate(&vec![batch0.clone(), batch1.clone()])
                 .unwrap(),
             &expected,
+            &tester.return_type().unwrap(),
         );
     }
 

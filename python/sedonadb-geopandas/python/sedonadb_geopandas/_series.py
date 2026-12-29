@@ -3684,11 +3684,7 @@ class GeoSeries(Series):
         return self._predicate("within", other, align)
 
     def touches(self, other, align=None):
-        """Whether each geometry touches `other` (`ST_Touches`).
-
-        Known engine issue: a geometry collection mixing dimensions can be
-        misclassified (apache/sedona-db#1383).
-        """
+        """Whether each geometry touches `other` (`ST_Touches`)."""
         return self._predicate("touches", other, align)
 
     def crosses(self, other, align=None):

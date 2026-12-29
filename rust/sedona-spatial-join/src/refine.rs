@@ -175,17 +175,68 @@ impl IndexQueryResultRefinerFactory for DefaultIndexQueryResultRefinerFactory {
                     build_stats.clone(),
                 ) {
                     Ok(refiner) => Ok(Arc::new(refiner)),
-                    Err(_) => {
-                        // TG does not support all spatial predicates. Fallback to Geo if TG fails to initialize
-                        Ok(Arc::new(geo::GeoRefiner::new(
-                            predicate,
-                            options,
-                            build_stats,
-                        )))
-                    }
+                    // TG does not support all spatial predicates. Fall back to GEOS for crosses and
+                    // overlaps, like ST_Crosses and ST_Overlaps. Geo may not notice that two lines
+                    // share a segment if another line crosses it.
+                    Err(_) if matches!(predicate, SpatialPredicate::Relation(_)) => Ok(Arc::new(
+                        geos::GeosRefiner::new(predicate, options, num_build_geoms, build_stats),
+                    )),
+                    Err(_) => Ok(Arc::new(geo::GeoRefiner::new(
+                        predicate,
+                        options,
+                        build_stats,
+                    ))),
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spatial_predicate::{RelationPredicate, SpatialRelationType};
+    use datafusion_physical_expr::expressions::Column;
+    use rstest::rstest;
+    use sedona_testing::create::make_wkb;
+
+    #[rstest]
+    fn lines_that_share_a_crossed_segment_overlap(
+        #[values(SpatialLibrary::Tg, SpatialLibrary::Geos)] spatial_library: SpatialLibrary,
+        #[values((SpatialRelationType::Overlaps, true), (SpatialRelationType::Crosses, false))]
+        relation: (SpatialRelationType, bool),
+    ) {
+        // GEOS 3.12 classifies this pair as crossing despite the shared segment.
+        if ::geos::version().unwrap().starts_with("3.12.") {
+            return;
+        }
+
+        let (relation_type, expected) = relation;
+        let build = make_wkb("LINESTRING (0 0, 1 2, 4 3)");
+        let probe = make_wkb("MULTILINESTRING ((0 0, 1 2), (0 2, 3 1))");
+        let build = wkb::reader::read_wkb(&build).unwrap();
+        let probe = wkb::reader::read_wkb(&probe).unwrap();
+
+        let predicate = SpatialPredicate::Relation(RelationPredicate::new(
+            Arc::new(Column::new("left", 0)),
+            Arc::new(Column::new("right", 0)),
+            relation_type,
+        ));
+        let options = SpatialJoinOptions {
+            spatial_library,
+            ..Default::default()
+        };
+        let refiner = DefaultIndexQueryResultRefinerFactory
+            .create_refiner(&predicate, options, 1, GeoStatistics::empty())
+            .unwrap();
+        let candidates = [IndexQueryResult {
+            wkb: &build,
+            distance: None,
+            geom_idx: 0,
+            position: (0, 0),
+        }];
+        let matches = refiner.refine(&probe, &candidates).unwrap();
+        assert_eq!(matches.len(), usize::from(expected));
     }
 }
 

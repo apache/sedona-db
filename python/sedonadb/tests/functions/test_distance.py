@@ -347,6 +347,17 @@ def test_st_longestline(eng, geom1, geom2, expected):
             "POINT (0 0)",
             10,
         ),
+        # An empty member of a non-empty multi geometry is skipped
+        (
+            "POINT (1 2)",
+            "MULTILINESTRING (EMPTY, (0 0, 1 1))",
+            1,
+        ),
+        (
+            "MULTIPOINT (EMPTY, (1 2))",
+            "LINESTRING (0 0, 3 0)",
+            2,
+        ),
     ],
 )
 def test_st_distance(eng, geom1, geom2, expected):

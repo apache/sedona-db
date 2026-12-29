@@ -120,11 +120,13 @@ mod tests {
         assert_scalar_equal(
             &tester.invoke_wkb_scalar(Some("POINT (1 2)")).unwrap(),
             &ScalarValue::Utf8(Some("POINT(1 2)".to_string())),
+            &tester.return_type().unwrap(),
         );
 
         assert_scalar_equal(
             &tester.invoke_wkb_scalar(None).unwrap(),
             &ScalarValue::Utf8(None),
+            &tester.return_type().unwrap(),
         );
 
         let expected_array: ArrayRef =

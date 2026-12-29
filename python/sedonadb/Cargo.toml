@@ -34,7 +34,6 @@ s2geography = ["sedona/s2geography"]
 gpu = ["sedona/gpu"]
 
 [dependencies]
-adbc_core = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
 bytes = { workspace = true }
@@ -42,7 +41,6 @@ arrow-array = { workspace = true }
 async-trait = { workspace = true }
 datafusion = { workspace = true }
 datafusion-common = { workspace = true }
-datafusion-execution = { workspace = true }
 datafusion-expr = { workspace = true }
 datafusion-ffi = { workspace = true }
 futures = { workspace = true }
@@ -60,7 +58,6 @@ sedona-schema = { workspace = true }
 sedona-gdal = { workspace = true }
 sedona-proj = { workspace = true }
 sedona-tg = { workspace = true }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 mimalloc = { workspace = true, optional = true }

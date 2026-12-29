@@ -93,6 +93,9 @@ from sedonadb.testing import geom_or_null, PostGIS, SedonaDB, val_or_null
             "POINT (1 0)",
             True,
         ),
+        # Points on the boundary are fine if another one is in the interior
+        ("LINESTRING (0 0, 2 0)", "MULTIPOINT ((0 0), (1 0))", True),
+        ("LINESTRING (0 0, 2 0)", "MULTIPOINT ((0 0), (2 0))", False),
     ],
 )
 def test_st_contains(eng, geom1, geom2, expected):
@@ -368,6 +371,30 @@ def test_st_intersects(eng, geom1, geom2, expected):
             "GEOMETRYCOLLECTION (MULTILINESTRING ((0 0, 1 0), (1 0, 2 0)))",
             "POINT (1 0)",
             False,
+        ),
+        # Mixed-dimension GeometryCollections (apache/sedona-db#1383)
+        (
+            "LINESTRING (0 0, 2 2)",
+            "GEOMETRYCOLLECTION (POINT (1 1), LINESTRING (0 0, 1 0))",
+            False,
+        ),
+        (
+            "POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))",
+            "GEOMETRYCOLLECTION (POINT (1 1), LINESTRING (0 0, 1 0))",
+            False,
+        ),
+        (
+            "POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1))",
+            "GEOMETRYCOLLECTION (POINT (1 1), LINESTRING (0 0, 1 0))",
+            True,
+        ),
+        # Every segment of both polygons touches the other polygon
+        ("POLYGON ((0 0, 2 0, 2 2, 0 0))", "POLYGON ((0 0, 2 2, 0 2, 0 0))", True),
+        # A hole that touches a polygon inside it away from the polygon's vertices
+        (
+            "POLYGON ((0 0, 8 0, 8 8, 0 8, 0 0), (2 2, 4 3, 6 2, 6 6, 2 6, 2 2))",
+            "POLYGON ((3 3, 5 3, 4 5, 3 3))",
+            True,
         ),
         # Identical geometries are not considered touching
         ("POINT (0 0)", "POINT (0 0)", False),
@@ -734,3 +761,42 @@ def test_st_relate_pattern(eng, geom1, geom2, pattern, expected):
         f"SELECT ST_Relate({geom_or_null(geom1)}, {geom_or_null(geom2)}, {pattern_sql})",
         expected,
     )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+def test_st_relatematch(eng):
+    eng = eng.create_or_skip()
+    eng.assert_query_result(
+        """
+        SELECT matrix, pattern, expected
+        FROM (VALUES
+            ('101202FFF', 'TTTTTTFFF', true),
+            ('0FFFFF212', '1********', false),
+            ('0fffff212', '0FFFFF212', true),
+            ('0FFFFF212', 't*f**f***', false),
+            ('tFFFFFFFF', 'T********', true),
+            ('*FFFFFFFF', 'T********', false),
+            ('*FFFFFFFF', '*********', true),
+            ('0',         '0FFFFFFFF', true),
+            ('0FFFFF212', 'T*******X', false),
+            (NULL,        '*********', NULL),
+            ('0FFFFF212', NULL,        NULL)
+        ) AS t(matrix, pattern, expected)
+        WHERE ST_RelateMatch(matrix, pattern) IS DISTINCT FROM expected
+        """,
+        [],
+    )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+@pytest.mark.parametrize(
+    ("matrix", "pattern", "message"),
+    [
+        ("0FFFFF21X", "F********", "matrix must contain only|Unknown dimension symbol"),
+        ("0FFFFF212", "********", "9-cell pattern|Should be length 9"),
+    ],
+)
+def test_st_relatematch_invalid_input(eng, matrix, pattern, message):
+    eng = eng.create_or_skip()
+    with pytest.raises(Exception, match=message):
+        eng.execute_and_collect(f"SELECT ST_RelateMatch('{matrix}', '{pattern}')")

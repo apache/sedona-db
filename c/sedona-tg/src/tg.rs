@@ -290,10 +290,19 @@ pub unsafe fn set_allocator(
 mod test {
     use super::*;
 
+    fn deep_copy(geom: &Geom) -> Geom {
+        unsafe extern "C" {
+            fn tg_geom_copy(geom: *const tg_geom) -> *mut tg_geom;
+        }
+        // tg_geom_copy returns an independently owned geometry.
+        unsafe { Geom::try_new(tg_geom_copy(geom.inner)) }.unwrap()
+    }
+
     #[test]
     fn geom() {
         let geom = Geom::parse_wkt("POINT (0 1)", Default::default()).unwrap();
         assert_eq!(geom.to_wkt(), "POINT(0 1)");
+        assert_eq!(deep_copy(&geom).to_wkt(), "POINT(0 1)");
 
         let wkb = geom.to_wkb();
         assert!(!wkb.is_empty());
@@ -301,6 +310,68 @@ mod test {
         assert_eq!(geom2.to_wkt(), "POINT(0 1)");
 
         assert!(geom.memsize() > 0);
+    }
+
+    #[test]
+    fn contains_with_shared_polygon() {
+        const READERS: usize = 8;
+        let inner = Geom::parse_wkt("POLYGON ((1 4,5 4,5 5,1 5,1 4))", IndexType::Natural).unwrap();
+        for (wkt, expected) in [
+            ("POLYGON ((0 0,6 0,6 6,0 6,0 0))", true),
+            // All inner vertices lie in the two arms, but the edges cross the notch.
+            ("POLYGON ((0 0,6 0,6 6,4 6,4 2,2 2,2 6,0 6,0 0))", false),
+            (
+                "POLYGON ((0 0,6 0,6 6,0 6,0 0),(2 4,4 4,4 5,2 5,2 4))",
+                false,
+            ),
+        ] {
+            let outer = Geom::parse_wkt(wkt, IndexType::Natural).unwrap();
+            let start = std::sync::Barrier::new(READERS);
+            let read = |worker: usize| {
+                start.wait();
+                for round in 0..16 {
+                    let copy;
+                    let polygon = if (worker + round).is_multiple_of(2) {
+                        &outer
+                    } else {
+                        copy = deep_copy(&outer);
+                        &copy
+                    };
+                    assert_eq!(Contains::evaluate(polygon, &inner).unwrap(), expected);
+                }
+            };
+            std::thread::scope(|scope| {
+                for worker in 0..READERS {
+                    let read = &read;
+                    scope.spawn(move || read(worker));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn contains_with_indexed_polygon_copy() {
+        // Subdivide one edge of the triangle to exceed the indexing threshold.
+        let mut ring: Vec<_> = (0..=32).map(|x| (f64::from(x), 0.0)).collect();
+        ring.extend([(0.0, 32.0), (0.0, 0.0)]);
+        let wkb = wkb_polygon(&ring);
+        let inside = Geom::parse_wkt("POINT (8 8)", IndexType::Default).unwrap();
+        let outside = Geom::parse_wkt("POINT (24 24)", IndexType::Default).unwrap();
+
+        let mut previous_size = Geom::parse_wkb(&wkb, IndexType::Unindexed)
+            .unwrap()
+            .memsize();
+        for index in [IndexType::Natural, IndexType::YStripes] {
+            let source = Geom::parse_wkb(&wkb, index).unwrap();
+            // Natural adds a segment index, and YStripes adds stripes as well.
+            assert!(source.memsize() > previous_size, "{index:?}");
+            previous_size = source.memsize();
+            let copy = deep_copy(&source);
+            drop(source);
+            assert_eq!(copy.memsize(), previous_size);
+            assert!(Contains::evaluate(&copy, &inside).unwrap());
+            assert!(!Contains::evaluate(&copy, &outside).unwrap());
+        }
     }
 
     fn test_predicate<Op: BinaryPredicate>(lhs: &str, rhs: &str, expected: bool) {
@@ -653,6 +724,89 @@ mod test {
     }
 
     #[test]
+    fn touches_mixed_dimension_collection() {
+        let gc = "GEOMETRYCOLLECTION (POINT (1 1), LINESTRING (0 0, 1 0))";
+        let nested_gc =
+            "GEOMETRYCOLLECTION (GEOMETRYCOLLECTION (POINT (1 1)), LINESTRING (0 0, 1 0))";
+        let line_crossing_point = "LINESTRING (0 0, 2 2)";
+        let poly_containing_point = "POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))";
+        let poly_touching_point = "POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1))";
+
+        // Issue #1383 cases in both argument orders, including nested collection
+        for collection in [gc, nested_gc] {
+            for (other, expected) in [
+                (line_crossing_point, false),
+                (poly_containing_point, false),
+                (poly_touching_point, true),
+            ] {
+                test_predicate::<Touches>(collection, other, expected);
+                test_predicate::<Touches>(other, collection, expected);
+            }
+        }
+
+        // Mixed-dimension GeometryCollection vs GeometryCollection in both orders
+        let gc_point_and_far_poly =
+            "GEOMETRYCOLLECTION (POINT (1 1), POLYGON ((5 5, 6 5, 6 6, 5 6, 5 5)))";
+        let gc_far_point_and_touching_poly =
+            "GEOMETRYCOLLECTION (POINT (5 5), POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1)))";
+        let gc_line_and_far_point = "GEOMETRYCOLLECTION (LINESTRING (0 0, 1 0), POINT (5 5))";
+        let gc_endpoint_and_far_poly =
+            "GEOMETRYCOLLECTION (POINT (0 0), POLYGON ((10 10, 11 10, 11 11, 10 11, 10 10)))";
+        for (lhs, rhs, expected) in [
+            (gc, gc_point_and_far_poly, false),
+            (gc, gc_far_point_and_touching_poly, true),
+            (gc_line_and_far_point, gc_endpoint_and_far_poly, true),
+        ] {
+            test_predicate::<Touches>(lhs, rhs, expected);
+            test_predicate::<Touches>(rhs, lhs, expected);
+        }
+
+        // MultiPoint + LineString where MultiPoint touches polygon and LineString is disjoint
+        let mp_and_line = "GEOMETRYCOLLECTION (MULTIPOINT ((0 0), (1 1)), LINESTRING (0 0, 1 0))";
+        test_predicate::<Touches>(mp_and_line, poly_touching_point, true);
+        test_predicate::<Touches>(poly_touching_point, mp_and_line, true);
+
+        // Polygon + LineString where the line extends past the polygon and only the line meets other
+        let poly_and_protruding_line =
+            "GEOMETRYCOLLECTION (POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0)), LINESTRING (1 1, 4 1))";
+        for (other, expected) in [
+            ("POLYGON ((4 0, 6 0, 6 2, 4 2, 4 0))", true),
+            ("POLYGON ((2.5 0, 5 0, 5 2, 2.5 2, 2.5 0))", false),
+            ("POINT (4 1)", true),
+            ("POINT (3 1)", false),
+        ] {
+            test_predicate::<Touches>(poly_and_protruding_line, other, expected);
+            test_predicate::<Touches>(other, poly_and_protruding_line, expected);
+        }
+
+        // Collection with an empty higher-dimension member
+        let point_and_empty_line = "GEOMETRYCOLLECTION (POINT (1 1), LINESTRING EMPTY)";
+        test_predicate::<Touches>(point_and_empty_line, poly_touching_point, true);
+        test_predicate::<Touches>(poly_touching_point, point_and_empty_line, true);
+
+        // Interacting components remain guarded as unsupported
+        for (lhs_wkt, rhs_wkt) in [
+            (
+                "GEOMETRYCOLLECTION (POINT (0 0), LINESTRING (0 0, 1 0))",
+                "POINT (0 0)",
+            ),
+            (
+                "GEOMETRYCOLLECTION (POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0)), LINESTRING (0 0, 2 0))",
+                "POINT (1 0)",
+            ),
+        ] {
+            let lhs = Geom::parse_wkt(lhs_wkt, IndexType::Natural).unwrap();
+            let rhs = Geom::parse_wkt(rhs_wkt, IndexType::Natural).unwrap();
+            for (a, b) in [(&lhs, &rhs), (&rhs, &lhs)] {
+                assert!(matches!(
+                    Touches::evaluate(a, b),
+                    Err(TgError::UnsupportedTouchesPredicate)
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn overlapping_lines_do_not_touch() {
         test_predicate::<Touches>("LINESTRING (0 0, 1 0)", "LINESTRING (0 0, 2 0)", false);
         test_predicate::<Touches>("LINESTRING (0 0, 2 0)", "LINESTRING (0 0, 1 0)", false);
@@ -685,6 +839,33 @@ mod test {
         let longer = "LINESTRING (0 0, 200000001 199999999)";
         test_predicate::<Touches>("LINESTRING (0 0, 100000000 99999999)", longer, true);
         test_predicate::<Touches>("LINESTRING (100000000 99999999, 0 0)", longer, true);
+        test_predicate::<Touches>("MULTILINESTRING ((0 0, 100000000 99999999))", longer, true);
+        // Endpoint is nearly on `longer` (cross product -1) so the lines cross in their interiors
+        test_predicate::<Touches>(
+            "LINESTRING (100000000 99999999, 150000000 149999999)",
+            longer,
+            false,
+        );
+        test_predicate::<Touches>(
+            "MULTILINESTRING ((100000000 99999999, 150000000 149999999))",
+            longer,
+            false,
+        );
+        // Decimal endpoint (1, 0.1) lies slightly above (0, 0)-(5, 0.5) in binary64, so
+        // the lines only meet at (0, 0).
+        let decimal_a = "LINESTRING (0 0, 5 0.5)";
+        let decimal_b = "LINESTRING (0 0, 1 1, 1 0.1)";
+        test_predicate::<Touches>(decimal_a, decimal_b, true);
+        test_predicate::<Touches>(decimal_b, decimal_a, true);
+        test_predicate::<Touches>("MULTILINESTRING ((0 0, 5 0.5))", decimal_b, true);
+        test_predicate::<Touches>(decimal_b, "MULTILINESTRING ((0 0, 5 0.5))", true);
+
+        // Shared junction in a MultiLineString cancels by Mod-2 rule (not a boundary)
+        let joined_multi = "MULTILINESTRING ((0 0, 1 0), (1 0, 2 0))";
+        test_predicate::<Touches>(joined_multi, "LINESTRING (1 -1, 1 1)", false);
+        test_predicate::<Touches>("LINESTRING (1 -1, 1 1)", joined_multi, false);
+        test_predicate::<Touches>(joined_multi, "LINESTRING (1 0, 1 1)", true);
+        test_predicate::<Touches>("LINESTRING (1 0, 1 1)", joined_multi, true);
     }
 
     // WKB builders for multi geometries with empty members, which WKT can't
@@ -792,6 +973,397 @@ mod test {
         test_predicate_wkb::<Equals>(&wkb_point(0.5, 0.5), &collection, true);
         let collection = wkb_collection(7, &[line.clone(), empty_polygon]);
         test_predicate_wkb::<Contains>(&line, &collection, true);
+    }
+
+    #[test]
+    fn line_along_polygon_boundary() {
+        let check = |poly: &str, line: &str, contains: bool, covers: bool| {
+            test_predicate::<Contains>(poly, line, contains);
+            test_predicate::<Within>(line, poly, contains);
+            test_predicate::<Covers>(poly, line, covers);
+            test_predicate::<CoveredBy>(line, poly, covers);
+        };
+
+        let square = "POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))";
+        for (line, contains, covers) in [
+            ("LINESTRING (0 0, 1 0, 1 1)", true, true),
+            ("LINESTRING (0 1, 0 0, 2 0, 1.5 0.5)", true, true),
+            ("LINESTRING (0 0, 1 0, 1 2)", true, true),
+            ("LINESTRING (0 0, 2 0, 1 1, 0 0)", true, true),
+            ("LINESTRING (0 0, 0 0, 1 1)", true, true),
+            ("LINESTRING (1 1, 1 1)", true, true),
+            ("LINESTRING (0 0, 2 0)", false, true),
+            ("LINESTRING (0 0, 2 0, 2 2, 0 2, 0 0)", false, true),
+            ("LINESTRING (0 0, 0 0)", false, true),
+            ("LINESTRING (0 0, 1 0, 1 1, 1 3)", false, false),
+        ] {
+            check(square, line, contains, covers);
+        }
+
+        let split_edge_square = "POLYGON ((1 0, 2 0, 2 2, 0 2, 0 0, 1 0))";
+        check(split_edge_square, "LINESTRING (0 0, 2 0)", false, true);
+        check(split_edge_square, "LINESTRING (0 0, 2 0, 1 1)", true, true);
+
+        for l_shape in [
+            "POLYGON ((0 0, 2 0, 2 2, 1 2, 1 1, 0 1, 0 0))",
+            "POLYGON ((1 2, 2 2, 2 0, 0 0, 0 1, 1 1, 1 2))",
+            "POLYGON ((1 1, 0 1, 0 0, 2 0, 2 2, 1 2, 1 1))",
+        ] {
+            for (line, contains, covers) in [
+                ("LINESTRING (0 1, 1 1, 1.5 1.5)", true, true),
+                ("LINESTRING (1 0, 1 2)", true, true),
+                ("LINESTRING (1 2, 1 0)", true, true),
+                ("LINESTRING (0 0, 1 0, 1 2)", true, true),
+                ("LINESTRING (0.5 0.5, 1 0, 1 2)", true, true),
+                ("LINESTRING (0 1, 2 1)", true, true),
+                ("LINESTRING (0 1, 1 1, 1 2)", false, true),
+                ("LINESTRING (0 1, 1 2)", false, false),
+                ("LINESTRING (0 0, 0 1, 1 2)", false, false),
+            ] {
+                check(l_shape, line, contains, covers);
+            }
+            test_predicate::<Touches>(l_shape, "LINESTRING (1 0, 1 2)", false);
+            test_predicate::<Touches>(l_shape, "LINESTRING (1 2, 1 0)", false);
+        }
+
+        for c_shape in [
+            "POLYGON ((0 0, 3 0, 3 1, 1 1, 1 2, 3 2, 3 3, 0 3, 0 0))",
+            "POLYGON ((0 0, 4 0, 3 1, 1 1, 1 2, 3 2, 4 3, 0 3, 0 0))",
+        ] {
+            check(c_shape, "LINESTRING (3 1, 3 2)", false, false);
+        }
+
+        for (poly, line, contains, covers) in [
+            (
+                "POLYGON ((0 0, 4 0, 4 4, 2 2, 0 4, 0 0))",
+                "LINESTRING (0 2, 4 2)",
+                true,
+                true,
+            ),
+            (
+                "POLYGON ((0 0, 4 0, 4 4, 3 4, 3.5 2, 2 2, 1 4, 0 4, 0 0))",
+                "LINESTRING (1 0, 3 4)",
+                false,
+                false,
+            ),
+            (
+                "POLYGON ((0 0, 5 0, 5 4, 2 4, 2 2, 1 2, 1 4, 0 4, 0 0))",
+                "LINESTRING (0.5 3, 4.5 3)",
+                false,
+                false,
+            ),
+        ] {
+            check(poly, line, contains, covers);
+        }
+
+        let with_hole = "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), (1 1, 3 1, 3 3, 1 3, 1 1))";
+        check(with_hole, "LINESTRING (0 0, 2 0, 2 0.5)", true, true);
+        check(with_hole, "LINESTRING (1 1, 3 1, 3.5 1)", true, true);
+        check(with_hole, "LINESTRING (1 1, 4 1)", true, true);
+        check(with_hole, "LINESTRING (3 3, 0 3)", true, true);
+        check(with_hole, "LINESTRING (0 1, 3 1)", true, true);
+        check(with_hole, "LINESTRING (1 1, 3 1, 3 3)", false, true);
+
+        check(
+            "POLYGON ((0 0, 5 0, 5 5, 0 5, 0 0), (1 1, 2 1, 2 2, 1 2, 1 1))",
+            "LINESTRING (0.5 1.5, 4.5 1.5)",
+            false,
+            false,
+        );
+        check(
+            "POLYGON ((0 0, 4 0, 4 4, 2 4, 2 2, 0 2, 0 0), \
+             (2.5 0.5, 3.5 0.5, 3.5 1.5, 2.5 1.5, 2.5 0.5))",
+            "LINESTRING (0 2, 4 2)",
+            true,
+            true,
+        );
+
+        let with_concave_hole =
+            "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), (1 1, 3 1, 3 3, 2 3, 2 2, 1 2, 1 1))";
+        for (line, contains, covers) in [
+            ("LINESTRING (2 1, 2 2)", false, false),
+            ("LINESTRING (2 1, 2 3)", false, false),
+            ("LINESTRING (2 2, 3 2)", false, false),
+            ("LINESTRING (0 0, 2 0, 2 1, 2 2)", false, false),
+            ("LINESTRING (1 2, 2 3)", true, true),
+        ] {
+            check(with_concave_hole, line, contains, covers);
+        }
+
+        let touching_concave_holes = "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), \
+            (1 1, 3 1, 3 3, 2 3, 2 2, 1 2, 1 1), \
+            (0.5 2, 1 2, 1 2.5, 0.5 2.5, 0.5 2))";
+        check(
+            touching_concave_holes,
+            "LINESTRING (0.5 2, 1 2, 2 3)",
+            true,
+            true,
+        );
+        let concave_hole_touches_ext = "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), \
+            (0 2, 1 1, 3 1, 3 3, 2 3, 2 2, 0 2))";
+        check(
+            concave_hole_touches_ext,
+            "LINESTRING (0 0, 0 2, 2 3)",
+            true,
+            true,
+        );
+
+        for (poly, line, contains, covers, touches) in [
+            (
+                "POLYGON ((0 0, 1 5, 0 7, 0 0))",
+                "LINESTRING (0 0, 0.2 1, 1 5)",
+                false,
+                false,
+                true,
+            ),
+            (
+                "POLYGON ((0 0, 1 5, 0 7, 0 0))",
+                "LINESTRING (0 0, 0.2 1, 0.6 3, 1 5)",
+                false,
+                false,
+                false,
+            ),
+            (
+                "POLYGON ((1 5, 0 7, 0 0, 1 5))",
+                "LINESTRING (0 0, 0.2 1, 0.6 3, 1 5)",
+                false,
+                false,
+                false,
+            ),
+            (
+                "POLYGON ((0 0, 1 5, 0 7, 0 0))",
+                "LINESTRING (0.2 1, 0.6 3)",
+                false,
+                false,
+                false,
+            ),
+            (
+                "POLYGON ((0 0, 1 5, 5 5, 5 0, 0 0))",
+                "LINESTRING (0.2 1, 0.4 2)",
+                true,
+                true,
+                false,
+            ),
+            (
+                "POLYGON ((0 0, 1 5, 5 5, 5 0, 0 0), (2 2, 3 2, 3 3, 2 3, 2 2))",
+                "LINESTRING (0.2 1, 0.4 2)",
+                true,
+                true,
+                false,
+            ),
+            (
+                "POLYGON ((0 0, 3 1, 3 4, 0 4, 0 0))",
+                "LINESTRING (0 0, 1 0.3333333333333333, 3 1)",
+                false,
+                false,
+                true,
+            ),
+            (
+                "POLYGON ((0 0, 3 1, 3 4, 2 4, 2 3, 1 3, 1 4, 0 4, 0 0))",
+                "LINESTRING (0 0, 1 0.3333333333333333, 3 1)",
+                false,
+                false,
+                true,
+            ),
+            (
+                "POLYGON ((0 0, 1 5, 0 7, 0 0))",
+                "LINESTRING (0 0, 0.25 1.25, 0.5 2.5, 1 5)",
+                false,
+                true,
+                true,
+            ),
+            (
+                "POLYGON ((0 0, 1 5, 0 7, 0 0))",
+                "LINESTRING (0.25 1.25, 0.75 3.75)",
+                false,
+                true,
+                true,
+            ),
+            (
+                "POLYGON ((0 0, 1 5, 0 7, 0 0))",
+                "LINESTRING (0 0, 0.25 1.25, 0.25 3)",
+                true,
+                true,
+                false,
+            ),
+            (
+                "POLYGON ((0 0, 888238788 695405216, 0 695405216, 0 0))",
+                "LINESTRING (0 0, 623512599 488150168, 888238788 695405216)",
+                false,
+                true,
+                true,
+            ),
+            (
+                "POLYGON ((0 0, 888238788 695405216, 0 695405216, 0 0))",
+                "LINESTRING (0 0, 623512599 488150168, 400000000 500000000)",
+                true,
+                true,
+                false,
+            ),
+        ] {
+            check(poly, line, contains, covers);
+            test_predicate::<Touches>(poly, line, touches);
+        }
+
+        let hole_touches_ext = "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), (0 2, 2 1, 2 3, 0 2))";
+        check(hole_touches_ext, "LINESTRING (0 0, 0 2, 2 1)", false, true);
+        check(
+            hole_touches_ext,
+            "LINESTRING (0 0, 0 2, 2 1, 2 0.5)",
+            true,
+            true,
+        );
+
+        let two_touching_holes = "POLYGON ((0 0, 6 0, 6 6, 0 6, 0 0), \
+            (1 1, 3 1, 3 3, 1 3, 1 1), (3 3, 5 3, 5 5, 3 5, 3 3))";
+        check(
+            two_touching_holes,
+            "LINESTRING (1 3, 3 3, 5 3)",
+            false,
+            true,
+        );
+        check(two_touching_holes, "LINESTRING (1 3, 5 3)", false, true);
+        check(two_touching_holes, "LINESTRING (1 3, 5.5 3)", true, true);
+
+        let notch_midpoint = "POLYGON ((0 0, 2 0, 2 4, 1 4, 0.7 2, 0 4, 0 0))";
+        for line in ["LINESTRING (0.4 0, 1 4)", "LINESTRING (1 4, 0.4 0)"] {
+            check(notch_midpoint, line, true, true);
+            test_predicate::<Touches>(notch_midpoint, line, false);
+        }
+        let ulp_slit = "POLYGON ((0 0, 3 0, 3 2, 1.0000000000000002 2, \
+            1.0000000000000002 1, 1 1, 1 2, 0 2, 0 0))";
+        check(ulp_slit, "LINESTRING (0 2, 3 2)", false, false);
+        test_predicate::<Touches>(ulp_slit, "LINESTRING (0 2, 3 2)", true);
+
+        let concave_hole_outer = "POLYGON ((-1 -1, 5 -1, 5 5, -1 5, -1 -1), \
+            (0 0, 4 0, 4 4, 2 2, 0 4, 0 0))";
+        for (inner, expected) in [
+            ("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))", false),
+            ("POLYGON ((0 0, 4 0, 4 4, 2 2, 0 4, 0 0))", false),
+            ("POLYGON ((0 4, 2 2, 4 4, 0 4))", true),
+            (
+                "POLYGON ((-0.5 -0.5, 4.5 -0.5, 4.5 4.5, -0.5 4.5, -0.5 -0.5), \
+                 (0 0, 4 0, 4 4, 0 4, 0 0))",
+                true,
+            ),
+            (
+                "POLYGON ((-0.5 -0.5, 4.5 -0.5, 4.5 4.5, -0.5 4.5, -0.5 -0.5), \
+                 (1 0.5, 3 0.5, 3 1.5, 1 1.5, 1 0.5))",
+                false,
+            ),
+        ] {
+            check(concave_hole_outer, inner, expected, expected);
+        }
+
+        let multi_poly = "MULTIPOLYGON (((0 0, 2 0, 2 2, 0 2, 0 0)), \
+            ((10 0, 12 0, 12 2, 10 2, 10 0)))";
+        check(multi_poly, "LINESTRING (0 0, 1 0, 1 1)", true, true);
+        check(
+            multi_poly,
+            "MULTILINESTRING ((0 0, 1 0), (10 0, 11 0, 11 1))",
+            true,
+            true,
+        );
+        check(
+            multi_poly,
+            "MULTILINESTRING ((0 0, 1 0), (10 0, 11 0))",
+            false,
+            true,
+        );
+
+        let mut pts = Vec::new();
+        for i in 0..16 {
+            pts.push(format!("{} 0", 2.0 * i as f64 / 16.0));
+        }
+        for i in 0..16 {
+            pts.push(format!("2 {}", 2.0 * i as f64 / 16.0));
+        }
+        for i in 0..16 {
+            pts.push(format!("{} 2", 2.0 - 2.0 * i as f64 / 16.0));
+        }
+        for i in 0..16 {
+            pts.push(format!("0 {}", 2.0 - 2.0 * i as f64 / 16.0));
+        }
+        pts.push("0 0".to_string());
+        let indexed_square = format!("POLYGON (({}))", pts.join(", "));
+        let mut comb_pts = vec!["0 0".to_string(), "42 0".to_string(), "42 4".to_string()];
+        for k in (1..=20).rev() {
+            let x = k * 2;
+            comb_pts.push(format!("{x} 4"));
+            comb_pts.push(format!("{x} 2"));
+            comb_pts.push(format!("{} 2", x - 1));
+            comb_pts.push(format!("{} 4", x - 1));
+        }
+        comb_pts.push("0 4".to_string());
+        comb_pts.push("0 0".to_string());
+        let comb = format!("POLYGON (({}))", comb_pts.join(", "));
+        for index_type in [
+            IndexType::Unindexed,
+            IndexType::Natural,
+            IndexType::YStripes,
+        ] {
+            let poly = Geom::parse_wkt(&indexed_square, index_type).unwrap();
+            let inside = Geom::parse_wkt("LINESTRING (0 0, 1 0, 1 1)", index_type).unwrap();
+            let on_edge = Geom::parse_wkt("LINESTRING (0 0, 2 0)", index_type).unwrap();
+            assert!(Contains::evaluate(&poly, &inside).unwrap());
+            assert!(Within::evaluate(&inside, &poly).unwrap());
+            assert!(!Contains::evaluate(&poly, &on_edge).unwrap());
+            assert!(!Within::evaluate(&on_edge, &poly).unwrap());
+            assert!(Covers::evaluate(&poly, &on_edge).unwrap());
+
+            let comb_geom = Geom::parse_wkt(&comb, index_type).unwrap();
+            let comb_in = Geom::parse_wkt("LINESTRING (0 2, 42 2)", index_type).unwrap();
+            let comb_gaps = Geom::parse_wkt("LINESTRING (0 4, 42 4)", index_type).unwrap();
+            assert!(Contains::evaluate(&comb_geom, &comb_in).unwrap());
+            assert!(Within::evaluate(&comb_in, &comb_geom).unwrap());
+            assert!(Covers::evaluate(&comb_geom, &comb_in).unwrap());
+            assert!(!Touches::evaluate(&comb_geom, &comb_in).unwrap());
+            assert!(!Contains::evaluate(&comb_geom, &comb_gaps).unwrap());
+            assert!(!Covers::evaluate(&comb_geom, &comb_gaps).unwrap());
+            assert!(Touches::evaluate(&comb_geom, &comb_gaps).unwrap());
+
+            let hole_outer = Geom::parse_wkt(concave_hole_outer, index_type).unwrap();
+            let hole_env =
+                Geom::parse_wkt("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))", index_type).unwrap();
+            assert!(!Contains::evaluate(&hole_outer, &hole_env).unwrap());
+            assert!(!Covers::evaluate(&hole_outer, &hole_env).unwrap());
+        }
+    }
+
+    #[test]
+    fn polygons_touch_along_every_segment() {
+        let triangle = "POLYGON ((0 0, 2 0, 2 2, 0 0))";
+        let donut = "POLYGON ((0 0, 8 0, 8 8, 0 8, 0 0), (2 2, 4 3, 6 2, 6 6, 2 6, 2 2))";
+        for (lhs, rhs, touches) in [
+            // Every segment of both polygons touches the other polygon
+            (triangle, "POLYGON ((0 0, 2 2, 0 2, 0 0))", true),
+            (triangle, "POLYGON ((0 0, 2 2, 0 3, 0 0))", true),
+            (triangle, "POLYGON ((2 0, 4 0, 2 2, 2 0))", true),
+            (
+                "POLYGON ((0 0, 4 0, 4 4, 2 1, 0 0))",
+                "POLYGON ((0 0, 2 1, 4 4, 0 0))",
+                true,
+            ),
+            // ...but these are the same polygon
+            (triangle, triangle, false),
+            (triangle, "POLYGON ((2 2, 0 0, 2 0, 2 2))", false),
+            (triangle, "POLYGON ((0 0, 1 1, 2 2, 2 0, 0 0))", false),
+            // Inside a hole: only a point of the hole touches a segment of the polygon
+            (donut, "POLYGON ((3 3, 5 3, 4 5, 3 3))", true),
+            (donut, "POLYGON ((3 4, 5 4, 4 5, 3 4))", false),
+            (donut, "POLYGON ((2 2, 4 3, 6 2, 6 6, 2 6, 2 2))", true),
+        ] {
+            for index_type in [
+                IndexType::Unindexed,
+                IndexType::Natural,
+                IndexType::YStripes,
+            ] {
+                let a = Geom::parse_wkt(lhs, index_type).unwrap();
+                let b = Geom::parse_wkt(rhs, index_type).unwrap();
+                assert_eq!(Touches::evaluate(&a, &b).unwrap(), touches, "{lhs} {rhs}");
+                assert_eq!(Touches::evaluate(&b, &a).unwrap(), touches, "{rhs} {lhs}");
+            }
+        }
     }
 
     #[test]
@@ -983,5 +1555,259 @@ mod test {
                 assert!(tg_segment_intersects_segment(seg_ba, cross));
             }
         }
+    }
+
+    #[test]
+    fn line_contains_collection_with_boundary_point() {
+        let line = "LINESTRING (0 0, 2 0)";
+        for (other, expected) in [
+            // One point in the interior is enough, the others may be on the boundary
+            ("MULTIPOINT ((0 0), (1 0))", true),
+            ("MULTIPOINT ((1 0), (0 0), (2 0))", true),
+            (
+                "GEOMETRYCOLLECTION (POINT (0 0), LINESTRING (0 0, 1 0))",
+                true,
+            ),
+            ("MULTIPOINT ((0 0), (2 0))", false),
+            ("MULTIPOINT ((0 0), (1 0), (3 0))", false),
+            ("MULTIPOINT ((3 0), (1 0))", false),
+        ] {
+            test_predicate::<Contains>(line, other, expected);
+            test_predicate::<Within>(other, line, expected);
+        }
+    }
+
+    #[test]
+    fn line_predicates_with_empty_collection_members() {
+        let line = "LINESTRING (0 0, 2 0)";
+        for (members, contains, covers) in [
+            ("POINT EMPTY, POINT (1 0)", true, true),
+            ("POINT (0 0), POINT EMPTY", false, true),
+            ("POINT (1 0), POINT EMPTY, POINT (3 0)", false, false),
+            ("POINT EMPTY, LINESTRING EMPTY", false, false),
+            ("GEOMETRYCOLLECTION (POINT EMPTY), POINT (1 0)", true, true),
+        ] {
+            let flat = format!("GEOMETRYCOLLECTION ({members})");
+            let nested = format!("GEOMETRYCOLLECTION ({flat})");
+            for collection in [&flat, &nested] {
+                test_predicate::<Contains>(line, collection, contains);
+                test_predicate::<Within>(collection, line, contains);
+                test_predicate::<Covers>(line, collection, covers);
+                test_predicate::<CoveredBy>(collection, line, covers);
+            }
+        }
+    }
+
+    #[test]
+    fn line_predicates_with_null_collection_member() {
+        unsafe extern "C" {
+            fn tg_geom_new_geometrycollection(
+                geoms: *const *const tg_geom,
+                ngeoms: std::ffi::c_int,
+            ) -> *mut tg_geom;
+        }
+
+        let line = Geom::parse_wkt("LINESTRING (0 0, 2 0)", Default::default()).unwrap();
+        let point = Geom::parse_wkt("POINT (1 0)", Default::default()).unwrap();
+        let children = [std::ptr::null(), point.inner.cast_const()];
+        // The C constructor accepts null entries and retains the non-null children.
+        let collection = unsafe {
+            Geom::try_new(tg_geom_new_geometrycollection(
+                children.as_ptr(),
+                children.len() as _,
+            ))
+        }
+        .unwrap();
+        assert!(Contains::evaluate(&line, &collection).unwrap());
+        assert!(Covers::evaluate(&line, &collection).unwrap());
+    }
+
+    #[test]
+    fn closed_linestring_has_no_boundary() {
+        let closed_square = "LINESTRING (0 0, 1 0, 1 1, 0 1, 0 0)";
+
+        // Point on the closing vertex is in the interior, not on a boundary
+        for pt in ["POINT (0 0)", "POINT (1 0)", "POINT (0.5 0)"] {
+            test_predicate::<Touches>(pt, closed_square, false);
+            test_predicate::<Touches>(closed_square, pt, false);
+            test_predicate::<Within>(pt, closed_square, true);
+            test_predicate::<Contains>(closed_square, pt, true);
+            test_predicate::<CoveredBy>(pt, closed_square, true);
+            test_predicate::<Covers>(closed_square, pt, true);
+            test_predicate::<Intersects>(pt, closed_square, true);
+            test_predicate::<Disjoint>(pt, closed_square, false);
+        }
+
+        // Open line crossing or meeting the closing vertex in its interior does not touch
+        for line in [
+            "LINESTRING (-1 1, 1 -1)",
+            "LINESTRING (-1 0, 0 0, 0 -1)",
+            "LINESTRING (-1 1, 1 -1, 1 0)",
+            "LINESTRING (0 0, 1 0)",
+        ] {
+            test_predicate::<Touches>(line, closed_square, false);
+            test_predicate::<Touches>(closed_square, line, false);
+            test_predicate::<Intersects>(line, closed_square, true);
+        }
+
+        // Open line whose own boundary meets the closed line DOES touch
+        for line in [
+            "LINESTRING (-1 0, 0 0)",
+            "LINESTRING (0 0, -1 -1)",
+            "LINESTRING (1 0, 2 0)",
+            "LINESTRING (0.5 0, 0.5 -1)",
+            "LINESTRING (0 0, -1 0, -1 1, 0 1)",
+            "LINESTRING (0 0, 0 0, -1 0)",
+            "LINESTRING (-1 0, 0 0, 0 0)",
+            "LINESTRING (0 0, -1 0, -1 1, 0 0, 0 -1)",
+        ] {
+            test_predicate::<Touches>(line, closed_square, true);
+            test_predicate::<Touches>(closed_square, line, true);
+        }
+
+        // Open line whose interior segment passes through its own boundary endpoint
+        test_predicate::<Touches>(
+            "LINESTRING (0 0, 0 1, -1 -1, 1 1)",
+            "LINESTRING (0 0, 1 0, 1 -1, 0 -1, 0 0)",
+            true,
+        );
+        test_predicate::<Touches>(
+            "LINESTRING (0 0, 1 0, 1 -1, 0 -1, 0 0)",
+            "LINESTRING (0 0, 0 1, -1 -1, 1 1)",
+            true,
+        );
+        test_predicate::<Touches>(
+            "LINESTRING (0 0, 1 0, 0.5 0)",
+            "LINESTRING (0.5 -1, 0.5 1)",
+            true,
+        );
+        test_predicate::<Touches>(
+            "LINESTRING (0.5 -1, 0.5 1)",
+            "LINESTRING (0 0, 1 0, 0.5 0)",
+            true,
+        );
+
+        // Closed line with repeated closing vertex still touched by open line
+        let repeated_closed = "LINESTRING (0 0, 0 0, 1 0, 1 1, 0 1, 0 0)";
+        test_predicate::<Touches>("LINESTRING (-1 0, 0 0)", repeated_closed, true);
+        test_predicate::<Touches>(repeated_closed, "LINESTRING (-1 0, 0 0)", true);
+
+        // Two closed lines can never touch (neither has a boundary)
+        for other_closed in [
+            "LINESTRING (0 0, -1 0, -1 -1, 0 -1, 0 0)",
+            "LINESTRING (1 0, 2 0, 2 1, 1 1, 1 0)",
+        ] {
+            test_predicate::<Touches>(closed_square, other_closed, false);
+            test_predicate::<Touches>(other_closed, closed_square, false);
+            test_predicate::<Intersects>(closed_square, other_closed, true);
+        }
+
+        // Degenerate 3-point out-and-back closed line
+        let out_and_back = "LINESTRING (0 0, 1 0, 0 0)";
+        for pt in ["POINT (0 0)", "POINT (1 0)"] {
+            test_predicate::<Touches>(pt, out_and_back, false);
+            test_predicate::<Touches>(out_and_back, pt, false);
+            test_predicate::<Within>(pt, out_and_back, true);
+            test_predicate::<Contains>(out_and_back, pt, true);
+        }
+        test_predicate::<Touches>("LINESTRING (-1 0, 0 0)", out_and_back, true);
+        test_predicate::<Touches>(out_and_back, "LINESTRING (-1 0, 0 0)", true);
+        test_predicate::<Touches>("LINESTRING (0 -1, 0 1)", out_and_back, false);
+        test_predicate::<Touches>("LINESTRING (1 -1, 1 1)", out_and_back, false);
+
+        // Degenerate 2-point and 3-point zero-length closed lines
+        let zero_len_2 = "LINESTRING (0 0, 0 0)";
+        let zero_len_3 = "LINESTRING (0 0, 0 0, 0 0)";
+        for zero_len in [zero_len_2, zero_len_3] {
+            test_predicate::<Touches>("POINT (0 0)", zero_len, false);
+            test_predicate::<Touches>(zero_len, "POINT (0 0)", false);
+            test_predicate::<Within>("POINT (0 0)", zero_len, true);
+            test_predicate::<Contains>(zero_len, "POINT (0 0)", true);
+            test_predicate::<Equals>("POINT (0 0)", zero_len, true);
+            test_predicate::<Equals>(zero_len, "POINT (0 0)", true);
+        }
+        test_predicate::<Touches>("LINESTRING (0 0, 1 0)", zero_len_2, true);
+        test_predicate::<Touches>(zero_len_2, "LINESTRING (0 0, 1 0)", true);
+        test_predicate::<Contains>("LINESTRING (0 0, 1 0)", zero_len_2, false);
+        test_predicate::<Within>(zero_len_2, "LINESTRING (0 0, 1 0)", false);
+        test_predicate::<Contains>("LINESTRING (-1 0, 1 0)", zero_len_2, true);
+        test_predicate::<Contains>(closed_square, zero_len_2, true);
+        test_predicate::<Within>(zero_len_2, closed_square, true);
+        test_predicate::<Touches>("LINESTRING (-1 0, 1 0)", zero_len_2, false);
+        test_predicate::<Touches>(zero_len_2, "LINESTRING (-1 0, 1 0)", false);
+        test_predicate::<Touches>(closed_square, zero_len_2, false);
+        test_predicate::<Touches>(zero_len_2, closed_square, false);
+        test_predicate::<Touches>(zero_len_2, zero_len_2, false);
+
+        // Open lines still have boundary at their endpoints
+        for open_line in [
+            "LINESTRING (0 0, 1 0)",
+            "LINESTRING (0 0, 0 0, 1 0)",
+            "LINESTRING (0 0, 1 0, 1 1, 0 0, -1 0)",
+        ] {
+            test_predicate::<Touches>("POINT (0 0)", open_line, true);
+            test_predicate::<Touches>(open_line, "POINT (0 0)", true);
+            test_predicate::<Within>("POINT (0 0)", open_line, false);
+            test_predicate::<Contains>(open_line, "POINT (0 0)", false);
+            test_predicate::<CoveredBy>("POINT (0 0)", open_line, true);
+            test_predicate::<Covers>(open_line, "POINT (0 0)", true);
+        }
+        test_predicate::<Touches>("LINESTRING (-1 1, 1 -1)", "LINESTRING (0 0, 1 0)", true);
+
+        // MultiPoint, MultiLineString, and GeometryCollection with closed lines
+        test_predicate::<Touches>("MULTIPOINT ((0 0))", closed_square, false);
+        test_predicate::<Touches>(closed_square, "MULTIPOINT ((0 0))", false);
+        test_predicate::<Within>("MULTIPOINT ((0 0))", closed_square, true);
+        test_predicate::<Contains>(closed_square, "MULTIPOINT ((0 0))", true);
+        test_predicate::<Within>("MULTIPOINT ((0 0), (0.5 0))", closed_square, true);
+        test_predicate::<Contains>(closed_square, "MULTIPOINT ((0 0), (0.5 0))", true);
+
+        let multi_closed = "MULTILINESTRING ((0 0, 1 0, 1 1, 0 1, 0 0))";
+        test_predicate::<Touches>("POINT (0 0)", multi_closed, false);
+        test_predicate::<Within>("POINT (0 0)", multi_closed, true);
+        test_predicate::<Contains>(multi_closed, "POINT (0 0)", true);
+        test_predicate::<Touches>("LINESTRING (-1 1, 1 -1)", multi_closed, false);
+
+        // Non-interacting MultiLineString & GeometryCollection with a closed component
+        let multi_closed_disjoint = "MULTILINESTRING ((0 0, 1 0, 1 1, 0 1, 0 0), (5 5, 6 5))";
+        test_predicate::<Touches>("POINT (0 0)", multi_closed_disjoint, false);
+        test_predicate::<Within>("POINT (0 0)", multi_closed_disjoint, true);
+        test_predicate::<Contains>(multi_closed_disjoint, "POINT (0 0)", true);
+
+        let gc_closed_disjoint =
+            "GEOMETRYCOLLECTION (POINT (5 5), LINESTRING (0 0, 1 0, 1 1, 0 1, 0 0))";
+        test_predicate::<Touches>("POINT (0 0)", gc_closed_disjoint, false);
+        test_predicate::<Within>("POINT (0 0)", gc_closed_disjoint, true);
+        test_predicate::<Contains>(gc_closed_disjoint, "POINT (0 0)", true);
+
+        // Closed + open component meeting at (0 0): Mod-2 multiplicity is 1 (boundary)
+        let multi_closed_plus_open = "MULTILINESTRING ((0 0, 1 0, 1 1, 0 1, 0 0), (0 0, -1 0))";
+        test_predicate::<Within>("POINT (0 0)", multi_closed_plus_open, false);
+        test_predicate::<Contains>(multi_closed_plus_open, "POINT (0 0)", false);
+
+        let gc_closed = "GEOMETRYCOLLECTION (POINT (0 0), LINESTRING (0 0, 1 0, 1 1, 0 1, 0 0))";
+        test_predicate::<Within>("POINT (0 0)", gc_closed, true);
+        test_predicate::<Contains>(gc_closed, "POINT (0 0)", true);
+
+        // Indexed closed line (>= 32 vertices triggers TG_NATURAL index)
+        let mut pts = Vec::with_capacity(41);
+        for i in 0..10 {
+            pts.push(format!("{i} 0"));
+        }
+        for i in 0..10 {
+            pts.push(format!("10 {i}"));
+        }
+        for i in (1..=10).rev() {
+            pts.push(format!("{i} 10"));
+        }
+        for i in (0..=10).rev() {
+            pts.push(format!("0 {i}"));
+        }
+        let indexed_closed = format!("LINESTRING ({})", pts.join(", "));
+        test_predicate::<Touches>("POINT (0 0)", &indexed_closed, false);
+        test_predicate::<Within>("POINT (0 0)", &indexed_closed, true);
+        test_predicate::<Contains>(&indexed_closed, "POINT (0 0)", true);
+        test_predicate::<Touches>("LINESTRING (-1 1, 1 -1)", &indexed_closed, false);
+        test_predicate::<Touches>("LINESTRING (-1 0, 0 0)", &indexed_closed, true);
     }
 }

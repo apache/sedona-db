@@ -19,6 +19,7 @@ use std::{collections::HashMap, fmt, sync::Arc};
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field, SchemaRef};
 use datafusion::datasource::{listing::PartitionedFile, physical_plan::parquet::ParquetAccessPlan};
+use datafusion::physical_expr_common::physical_expr::snapshot_physical_expr;
 use datafusion_common::{
     Result,
     cast::{as_binary_array, as_binary_view_array, as_large_binary_array},
@@ -188,9 +189,13 @@ impl MorselPlanner for GeoParquetMetadataPlanner {
             if self.enable_pruning
                 && let Some(predicate) = self.predicate.as_ref()
             {
+                // Resolve dynamic filters (e.g., pushed down from a join) to their
+                // current value so that a filter updated before this file is opened
+                // can prune it.
+                let predicate = snapshot_physical_expr(Arc::clone(predicate))?;
                 let spatial_filter = SpatialFilterFactory::default()
                     .with_bounder_factory(self.bounder_factory.clone())
-                    .try_from_expr(predicate)?;
+                    .try_from_expr(&predicate)?;
                 if let Some(metadata) = metadata.as_ref() {
                     filter_access_plan_using_geoparquet_file_metadata(
                         &self.file_schema,

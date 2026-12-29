@@ -794,8 +794,11 @@ mod test {
     };
     use datafusion_common::ScalarValue;
     use datafusion_expr::{Expr, Operator, ScalarUDF, Signature, SimpleScalarUDF, Volatility};
-    use datafusion_physical_expr::PhysicalExpr;
-    use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
+    use datafusion_physical_expr::expressions::{
+        BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal, lit,
+    };
+    use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+    use datafusion_physical_plan::{collect, display::DisplayableExecutionPlan};
 
     use rstest::rstest;
     use sedona_geometry::types::Edges;
@@ -1021,6 +1024,93 @@ mod test {
 
         let batches_out = df.collect().await.unwrap();
         assert!(!batches_out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pruning_with_dynamic_filter() {
+        let data_dir = geoarrow_data_dir().unwrap();
+        let ctx = setup_context();
+        let plan = ctx
+            .table(format!("{data_dir}/example/files/*_geo.parquet"))
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let file_scan_conf = plan
+            .downcast_ref::<DataSourceExec>()
+            .expect("plan root should be DataSourceExec")
+            .data_source()
+            .downcast_ref::<FileScanConfig>()
+            .expect("data source should be FileScanConfig")
+            .clone();
+
+        // Push a dynamic filter into the scan in the same way a join does
+        let geometry: Arc<dyn PhysicalExpr> = Arc::new(Column::new(
+            "geometry",
+            plan.schema().index_of("geometry").unwrap(),
+        ));
+        let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&geometry)],
+            lit(true),
+        ));
+        let pushdown = file_scan_conf
+            .file_source()
+            .try_pushdown_filters(
+                vec![Arc::clone(&dynamic_filter) as Arc<dyn PhysicalExpr>],
+                &ConfigOptions::default(),
+            )
+            .unwrap();
+        let scan_conf = FileScanConfigBuilder::from(file_scan_conf)
+            .with_source(pushdown.updated_node.unwrap())
+            .build();
+
+        let udf: Arc<ScalarUDF> = Arc::new(
+            SimpleScalarUDF::new_with_signature(
+                "st_intersects",
+                Signature::any(2, Volatility::Immutable),
+                DataType::Boolean,
+                Arc::new(|_args| Ok(ScalarValue::Boolean(Some(true)).into())),
+            )
+            .into(),
+        );
+        let storage_field = WKB_GEOMETRY.to_storage_field("", true).unwrap();
+
+        // The filter has not been updated yet: nothing is pruned
+        let scan = DataSourceExec::from_data_source(scan_conf.clone());
+        let batches_out = collect(scan.clone(), ctx.task_ctx()).await.unwrap();
+        assert!(!batches_out.is_empty());
+        let metrics = DisplayableExecutionPlan::with_metrics(scan.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(metrics.contains("files_ranges_spatial_pruned=37 total \u{2192} 37 matched"));
+
+        // Update the filter to a window that intersects no file before the scan
+        // opens any file: every file is pruned
+        dynamic_filter
+            .update(Arc::new(ScalarFunctionExpr::new(
+                "st_intersects",
+                Arc::clone(&udf),
+                vec![
+                    Arc::clone(&geometry),
+                    Arc::new(Literal::new_with_metadata(
+                        create_scalar(Some("POINT (100 200)"), &WKB_GEOMETRY),
+                        Some(storage_field.metadata().into()),
+                    )),
+                ],
+                Arc::new(Field::new("", DataType::Boolean, true)),
+                Arc::new(ConfigOptions::default()),
+            )))
+            .unwrap();
+        let scan = DataSourceExec::from_data_source(scan_conf.clone());
+        let batches_out = collect(scan.clone(), ctx.task_ctx()).await.unwrap();
+        assert!(batches_out.is_empty());
+        let metrics = DisplayableExecutionPlan::with_metrics(scan.as_ref())
+            .indent(true)
+            .to_string();
+        // Both scans share the file source's metrics: the 37 files of the
+        // second scan are all pruned
+        assert!(metrics.contains("files_ranges_spatial_pruned=74 total \u{2192} 37 matched"));
     }
 
     #[tokio::test]

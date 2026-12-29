@@ -246,3 +246,14 @@ def test_st_segmentize_geometrycollection(eng):
         "GEOMETRYCOLLECTION (POINT (0 1), LINESTRING (0 0, 0 1, 0 2))",
         wkt_precision=6,
     )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+def test_st_segmentize_keeps_ring_closed(eng):
+    eng = eng.create_or_skip()
+    # Interpolating the last vertex would give 0.5999999999999996 instead of 0.6
+    geom = "POLYGON ((0.6 1.2, 5.7 1.2, 5.7 8, 0.6 1.2))"
+    eng.assert_query_result(
+        f"SELECT ST_IsClosed(ST_ExteriorRing(ST_Segmentize({geom_or_null(geom)}, 5.0)))",
+        True,
+    )

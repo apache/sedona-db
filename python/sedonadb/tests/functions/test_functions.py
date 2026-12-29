@@ -184,6 +184,23 @@ def test_st_aswkt_alias(eng):
             "GEOMETRYCOLLECTION (POINT (0.5 0.5), LINESTRING (1.5 1.5, 2.5 2.5))",
             '{"type":"GeometryCollection","geometries":[{"type":"Point","coordinates":[0.5,0.5]},{"type":"LineString","coordinates":[[1.5,1.5],[2.5,2.5]]}]}',
         ),
+        # Z values are kept and M values are left out
+        (
+            "POINT Z (0.5 1.5 2.5)",
+            '{"type":"Point","coordinates":[0.5,1.5,2.5]}',
+        ),
+        (
+            "LINESTRING ZM (0.5 0.5 1.5 2.5, 1.5 1.5 3.5 4.5)",
+            '{"type":"LineString","coordinates":[[0.5,0.5,1.5],[1.5,1.5,3.5]]}',
+        ),
+        (
+            "POINT M (0.5 1.5 2.5)",
+            '{"type":"Point","coordinates":[0.5,1.5]}',
+        ),
+        (
+            "MULTIPOINT (EMPTY, (0.5 1.5))",
+            '{"type":"MultiPoint","coordinates":[[],[0.5,1.5]]}',
+        ),
     ],
 )
 def test_st_asgeojson(eng, geom, expected):
@@ -624,8 +641,7 @@ def test_st_buffer(eng, geom, dist, expected_area):
     eng.assert_query_result(
         f"SELECT ST_Area(ST_Buffer({geom_or_null(geom)}, {val_or_null(dist)}))",
         expected_area,
-        # geos passes with 1e-9, but geo needs it as high as 1e-3
-        numeric_epsilon=1e-3,
+        numeric_epsilon=1e-9,
     )
 
 
@@ -1098,9 +1114,9 @@ def test_st_isvalid(eng, geom, expected):
             "POLYGON ((0 0, 0 10, 10 10, 10 0, 0 0))",
         ),
         (
-            "MULTIPOINT ((0 0), (10 0), (10 10), (0 10), (2 2), (8 2), (8 8), (2 8))",
+            "MULTIPOINT ((0 0), (12 0), (11 11), (0 10), (2 2), (9 3), (7 8), (3 7))",
             0.1,
-            "POLYGON ((2 8, 0 10, 10 10, 8 8, 10 0, 8 2, 0 0, 2 2, 2 8))",
+            "POLYGON ((2 2, 0 0, 0 10, 3 7, 7 8, 11 11, 9 3, 12 0, 2 2))",
         ),
         (
             "GEOMETRYCOLLECTION(POINT(40 10),LINESTRING(10 10,20 20,10 40),POLYGON((40 40,20 45,45 30,40 40)))",
@@ -1391,6 +1407,58 @@ def test_st_makeline(eng):
 def test_st_dimension(eng, geom, expected):
     eng = eng.create_or_skip()
     eng.assert_query_result(f"SELECT ST_Dimension({geom_or_null(geom)})", expected)
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+@pytest.mark.parametrize(
+    ("geom", "expected"),
+    [
+        (None, None),
+        ("POINT ZM (1 2 3 4)", "GEOMETRYCOLLECTION ZM (POINT ZM (1 2 3 4))"),
+        ("POINT EMPTY", "GEOMETRYCOLLECTION (POINT EMPTY)"),
+        ("LINESTRING EMPTY", "GEOMETRYCOLLECTION (LINESTRING EMPTY)"),
+        ("POLYGON EMPTY", "GEOMETRYCOLLECTION (POLYGON EMPTY)"),
+        ("MULTIPOINT Z EMPTY", "GEOMETRYCOLLECTION Z EMPTY"),
+        (
+            "MULTIPOINT M ((3 4 5), (1 2 3))",
+            "GEOMETRYCOLLECTION M (POINT M (3 4 5), POINT M (1 2 3))",
+        ),
+        (
+            "MULTILINESTRING (EMPTY, (1 2, 3 4))",
+            "GEOMETRYCOLLECTION (LINESTRING EMPTY, LINESTRING (1 2, 3 4))",
+        ),
+        (
+            "MULTIPOLYGON (((0 0, 1 0, 0 1, 0 0)))",
+            "GEOMETRYCOLLECTION (POLYGON ((0 0, 1 0, 0 1, 0 0)))",
+        ),
+        (
+            "GEOMETRYCOLLECTION (MULTIPOINT ((1 2), (3 4)), GEOMETRYCOLLECTION EMPTY)",
+            "GEOMETRYCOLLECTION (MULTIPOINT ((1 2), (3 4)), GEOMETRYCOLLECTION EMPTY)",
+        ),
+    ],
+)
+def test_st_forcecollection(eng, geom, expected):
+    eng = eng.create_or_skip()
+    # PostGIS WKB serialization collapses collections containing only empty members.
+    # Compare WKT inside each engine so the number and types of members are visible.
+    eng.assert_query_result(
+        f"SELECT ST_AsText(ST_ForceCollection({geom_or_null(geom)})) "
+        f"IS NOT DISTINCT FROM ST_AsText({geom_or_null(expected)}::geometry)",
+        True,
+    )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+@pytest.mark.parametrize("function", ["ST_ForceCollection", "ST_ShiftLongitude"])
+def test_collection_and_longitude_preserve_srid(eng, function):
+    eng = eng.create_or_skip()
+    eng.assert_query_result(
+        f"""
+        SELECT ST_SRID({function}(ST_SetSRID(ST_Point(-10, 5), srid)))
+        FROM (VALUES (4269), (4326)) AS t(srid) ORDER BY srid
+        """,
+        [("4269",), ("4326",)],
+    )
 
 
 @pytest.mark.parametrize(
@@ -2355,6 +2423,74 @@ def test_st_geohash_antimeridian_bbox_diverges_from_postgis(eng):
             f"SELECT ST_GeoHash(ST_SetSRID({geom_or_null(geom)}, 4326), 12)",
             "xbpbpbpbpbpb",
         )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+@pytest.mark.parametrize(
+    ("args", "cell", "center"),
+    [
+        ("NULL", None, None),
+        ("NULL, 1", None, None),
+        ("NULL, NULL", None, None),
+        ("NULL, -1", None, None),
+        (
+            "''",
+            "POLYGON ((-180 -90, -180 90, 180 90, 180 -90, -180 -90))",
+            "POINT (0 0)",
+        ),
+        ("'s'", "POLYGON ((0 0, 0 45, 45 45, 45 0, 0 0))", "POINT (22.5 22.5)"),
+        ("'S00t', 1", "POLYGON ((0 0, 0 45, 45 45, 45 0, 0 0))", "POINT (22.5 22.5)"),
+        (
+            "'9q', NULL",
+            "POLYGON ((-123.75 33.75, -123.75 39.375, -112.5 39.375, -112.5 33.75, -123.75 33.75))",
+            "POINT (-118.125 36.5625)",
+        ),
+        (
+            "'s00t', 0",
+            "POLYGON ((-180 -90, -180 90, 180 90, 180 -90, -180 -90))",
+            "POINT (0 0)",
+        ),
+        ("'s', 9", "POLYGON ((0 0, 0 45, 45 45, 45 0, 0 0))", "POINT (22.5 22.5)"),
+        ("'s', -1", "POLYGON ((0 0, 0 45, 45 45, 45 0, 0 0))", "POINT (22.5 22.5)"),
+        ("'sa', 1", "POLYGON ((0 0, 0 45, 45 45, 45 0, 0 0))", "POINT (22.5 22.5)"),
+    ],
+)
+def test_st_fromgeohash(eng, args, cell, center):
+    eng = eng.create_or_skip()
+    eng.assert_query_result(
+        f"SELECT ST_GeomFromGeoHash({args}), ST_PointFromGeoHash({args})",
+        (cell, center),
+    )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+@pytest.mark.parametrize(
+    ("geohash", "expected"),
+    [
+        ("zzzzzzzzzzzzzzzzzzzzzz", "POINT (180 90)"),
+        ("xbpbpbpbpbpbpbpbpbpbpb", "LINESTRING (180 0, 180 4.9960036108132044e-15)"),
+        ("upbpbpbpbpbpbpbpbpbpbp", "LINESTRING (0 90, 9.992007221626409e-15 90)"),
+    ],
+)
+def test_st_geomfromgeohash_collapsed_cell(eng, geohash, expected):
+    eng = eng.create_or_skip()
+    # WKB preserves the tiny difference between the endpoints of each line.
+    eng.assert_query_result(
+        f"""
+        SELECT ST_IsValid(cell) AND ST_AsBinary(cell) = ST_AsBinary({geom_or_null(expected)})
+        FROM (SELECT ST_GeomFromGeoHash('{geohash}') AS cell) AS t
+        """,
+        True,
+    )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+@pytest.mark.parametrize("function", ["ST_GeomFromGeoHash", "ST_PointFromGeoHash"])
+@pytest.mark.parametrize("args", ["'sa'", "'sa', 2", "'sa', NULL", "'sa', -1"])
+def test_st_fromgeohash_invalid_input(eng, function, args):
+    eng = eng.create_or_skip()
+    with pytest.raises(Exception, match="(?i)invalid.*character"):
+        eng.execute_and_collect(f"SELECT {function}({args})")
 
 
 @pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
@@ -3867,6 +4003,19 @@ def test_st_pointn(eng, geometry, n, expected):
     eng.assert_query_result(
         f"SELECT ST_PointN({geom_or_null(geometry)}, {val_or_null(n)})",
         expected,
+    )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+def test_st_pointn_index_column(eng):
+    eng = eng.create_or_skip()
+    eng.assert_query_result(
+        """
+        SELECT ST_PointN(ST_GeomFromText('LINESTRING (1 2, 3 4, 5 6)'), n)
+        FROM (VALUES (1, 2), (2, NULL), (3, -1), (4, 0), (5, 4)) AS t(id, n)
+        ORDER BY id
+        """,
+        [("POINT (3 4)",), (None,), ("POINT (5 6)",), (None,), (None,)],
     )
 
 

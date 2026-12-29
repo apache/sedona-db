@@ -295,7 +295,7 @@ fn parse_number<T: std::str::FromStr>(value: &str, param_name: &str) -> Result<T
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::ArrayRef;
+    use arrow_array::{ArrayRef, Float64Array};
     use datafusion_common::ScalarValue;
     use rstest::rstest;
     use sedona_expr::scalar_udf::SedonaScalarUDF;
@@ -337,6 +337,39 @@ mod tests {
         );
         let buffer_result = tester
             .invoke_wkb_array_scalar(input_wkt, input_dist)
+            .unwrap();
+        let envelope_result = envelope_tester.invoke_array(buffer_result).unwrap();
+        assert_array_equal(&envelope_result, &expected_envelope, &WKB_GEOMETRY);
+    }
+
+    #[rstest]
+    fn test_array_distance(#[values(WKB_GEOMETRY, WKB_VIEW_GEOMETRY)] sedona_type: SedonaType) {
+        let udf = SedonaScalarUDF::from_impl("st_buffer", st_buffer_impl());
+        let tester = ScalarUdfTester::new(
+            udf.into(),
+            vec![sedona_type.clone(), SedonaType::Arrow(DataType::Float64)],
+        );
+
+        // Check the envelope of the buffers
+        let envelope_udf = sedona_functions::st_envelope::st_envelope_udf();
+        let envelope_tester = ScalarUdfTester::new(envelope_udf.into(), vec![WKB_GEOMETRY]);
+
+        let input_wkt = vec![
+            Some("POINT (0 0)"),
+            Some("POINT (10 10)"),
+            Some("POINT (0 0)"),
+        ];
+        let input_dist: ArrayRef = Arc::new(Float64Array::from(vec![Some(1.0), Some(2.0), None]));
+        let expected_envelope: ArrayRef = create_array(
+            &[
+                Some("POLYGON((-1 -1, -1 1, 1 1, 1 -1, -1 -1))"),
+                Some("POLYGON((8 8, 8 12, 12 12, 12 8, 8 8))"),
+                None,
+            ],
+            &WKB_GEOMETRY,
+        );
+        let buffer_result = tester
+            .invoke_array_array(create_array(&input_wkt, &sedona_type), input_dist)
             .unwrap();
         let envelope_result = envelope_tester.invoke_array(buffer_result).unwrap();
         assert_array_equal(&envelope_result, &expected_envelope, &WKB_GEOMETRY);
