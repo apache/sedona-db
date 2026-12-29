@@ -720,5 +720,5 @@ def test_st_tessellategeog_preserves_ring_closure(eng):
                ST_Intersects(geog, ST_GeogPoint(10, 10))
         FROM (SELECT ST_TessellateGeog(ST_GeomFromText('{square}'), 100) AS geog)
         """,
-        [(True, True, False)],
+        [("true", "true", "false")],
     )
