@@ -116,6 +116,30 @@ pub(crate) struct GeoParquetMorselizer {
     pub options: TableGeoParquetOptions,
     pub metadata_cache: Option<Arc<FileMetadataCache>>,
     pub bounder_factory: WkbBounder2DFactory,
+    pub pruning_only: Option<PruningOnlyPredicate>,
+}
+
+/// A predicate that skips files and row groups but is never evaluated against rows
+///
+/// Its columns are declared as geometry by `schema`, not by the schema of the table, which may
+/// call them plain binary. A file prunes with it only if the file itself says that each of
+/// `columns` is WKB geometry with planar edges.
+#[derive(Debug, Clone)]
+pub(crate) struct PruningOnlyPredicate {
+    pub predicate: Arc<dyn PhysicalExpr>,
+    pub schema: SchemaRef,
+    pub columns: Vec<String>,
+}
+
+impl PruningOnlyPredicate {
+    fn applies_to(&self, metadata: &GeoParquetMetadata) -> bool {
+        self.columns.iter().all(|name| {
+            metadata.columns.get(name).is_some_and(|column| {
+                matches!(column.encoding, GeoParquetColumnEncoding::WKB)
+                    && column.edges.as_deref().unwrap_or("planar") == "planar"
+            })
+        })
+    }
 }
 
 impl fmt::Debug for GeoParquetMorselizer {
@@ -139,6 +163,7 @@ impl Morselizer for GeoParquetMorselizer {
             options: self.options.clone(),
             metadata_cache: self.metadata_cache.clone(),
             bounder_factory: self.bounder_factory.clone(),
+            pruning_only: self.pruning_only.clone(),
         }))
     }
 }
@@ -155,6 +180,48 @@ struct GeoParquetMetadataPlanner {
     options: TableGeoParquetOptions,
     metadata_cache: Option<Arc<FileMetadataCache>>,
     bounder_factory: WkbBounder2DFactory,
+    pruning_only: Option<PruningOnlyPredicate>,
+}
+
+impl GeoParquetMetadataPlanner {
+    /// Skip the row groups of `access_plan` that cannot match `predicate`
+    fn prune(
+        &self,
+        predicate: &Arc<dyn PhysicalExpr>,
+        schema: &SchemaRef,
+        metadata: &GeoParquetMetadata,
+        parquet_metadata: &ParquetMetaData,
+        access_plan: &mut ParquetAccessPlan,
+    ) -> Result<()> {
+        // Resolve dynamic filters (e.g., pushed down from a join) to their
+        // current value so that a filter updated before this file is opened
+        // can prune it.
+        let predicate = snapshot_physical_expr(Arc::clone(predicate))?;
+        let spatial_filter = SpatialFilterFactory::default()
+            .with_bounder_factory(self.bounder_factory.clone())
+            .try_from_expr(&predicate)?;
+        filter_access_plan_using_geoparquet_file_metadata(
+            schema,
+            access_plan,
+            &spatial_filter,
+            metadata,
+            &self.metrics,
+        )?;
+        filter_access_plan_using_geoparquet_covering(
+            schema,
+            access_plan,
+            &spatial_filter,
+            metadata,
+            parquet_metadata,
+            &self.metrics,
+        )?;
+        filter_access_plan_using_native_geostats(
+            access_plan,
+            &spatial_filter,
+            parquet_metadata,
+            &self.metrics,
+        )
+    }
 }
 
 impl fmt::Debug for GeoParquetMetadataPlanner {
@@ -173,47 +240,44 @@ impl MorselPlanner for GeoParquetMetadataPlanner {
         Ok(Some(MorselPlan::new().with_pending_planner(async move {
             let parquet_metadata = DFParquetMetadata::new(&self.object_store, &file.object_meta)
                 .with_metadata_size_hint(self.metadata_size_hint)
-                .with_file_metadata_cache(self.metadata_cache)
+                .with_file_metadata_cache(self.metadata_cache.clone())
                 .fetch_metadata()
                 .await?;
             let mut access_plan = ParquetAccessPlan::new_all(parquet_metadata.num_row_groups());
             let metadata = GeoParquetMetadata::try_from_parquet_metadata(
                 &parquet_metadata,
                 self.options.geometry_columns.inner(),
-            )?;
+            );
+            // A table without geometry columns can read a file whose metadata is malformed
+            let metadata = if storage_schema_contains_geo(&self.file_schema) {
+                metadata?
+            } else {
+                metadata.unwrap_or(None)
+            };
 
             if self.enable_pruning
-                && let (Some(predicate), Some(metadata)) =
-                    (self.predicate.as_ref(), metadata.as_ref())
+                && let Some(metadata) = metadata.as_ref()
             {
-                // Resolve dynamic filters (e.g., pushed down from a join) to their
-                // current value so that a filter updated before this file is opened
-                // can prune it.
-                let predicate = snapshot_physical_expr(Arc::clone(predicate))?;
-                let spatial_filter = SpatialFilterFactory::default()
-                    .with_bounder_factory(self.bounder_factory.clone())
-                    .try_from_expr(&predicate)?;
-                filter_access_plan_using_geoparquet_file_metadata(
-                    &self.file_schema,
-                    &mut access_plan,
-                    &spatial_filter,
-                    metadata,
-                    &self.metrics,
-                )?;
-                filter_access_plan_using_geoparquet_covering(
-                    &self.file_schema,
-                    &mut access_plan,
-                    &spatial_filter,
-                    metadata,
-                    &parquet_metadata,
-                    &self.metrics,
-                )?;
-                filter_access_plan_using_native_geostats(
-                    &mut access_plan,
-                    &spatial_filter,
-                    &parquet_metadata,
-                    &self.metrics,
-                )?;
+                if let Some(predicate) = self.predicate.as_ref() {
+                    self.prune(
+                        predicate,
+                        &self.file_schema,
+                        metadata,
+                        &parquet_metadata,
+                        &mut access_plan,
+                    )?;
+                }
+                if let Some(pruning) = self.pruning_only.as_ref()
+                    && pruning.applies_to(metadata)
+                {
+                    self.prune(
+                        &pruning.predicate,
+                        &pruning.schema,
+                        metadata,
+                        &parquet_metadata,
+                        &mut access_plan,
+                    )?;
+                }
             }
 
             let validation_columns = if self.options.validate {

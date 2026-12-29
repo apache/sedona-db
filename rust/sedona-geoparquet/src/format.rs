@@ -48,6 +48,7 @@ use datafusion_datasource_parquet::{CachedParquetFileReaderFactory, ParquetFileR
 use datafusion_execution::cache::cache_manager::FileMetadataCache;
 use datafusion_physical_expr::{
     LexRequirement, PhysicalExpr, expressions::Column, projection::ProjectionExprs,
+    utils::collect_columns,
 };
 use datafusion_physical_plan::{
     ExecutionPlan, filter_pushdown::FilterPushdownPropagation, metrics::ExecutionPlanMetricsSet,
@@ -62,7 +63,10 @@ use sedona_geometry::bounds::WkbBounder2DFactory;
 use sedona_schema::extension_type::ExtensionType;
 
 use crate::{
-    file_opener::{GeoParquetFileOpenerMetrics, GeoParquetMorselizer, storage_schema_contains_geo},
+    file_opener::{
+        GeoParquetFileOpenerMetrics, GeoParquetMorselizer, PruningOnlyPredicate,
+        storage_schema_contains_geo,
+    },
     metadata::{GeoParquetColumnEncoding, GeoParquetMetadata},
     options::TableGeoParquetOptions,
     writer::create_geoparquet_writer_physical_plan,
@@ -444,6 +448,7 @@ pub struct GeoParquetFileSource {
     /// This is typically obtained from `SedonaOptions::runtime.bounder_factory()`.
     bounder_factory: WkbBounder2DFactory,
     deferred_error: Option<Arc<DataFusionError>>,
+    pruning_only: Option<PruningOnlyPredicate>,
 }
 
 impl GeoParquetFileSource {
@@ -458,6 +463,7 @@ impl GeoParquetFileSource {
             metadata_cache: None,
             bounder_factory: WkbBounder2DFactory::default(),
             deferred_error: None,
+            pruning_only: None,
         }
     }
 
@@ -473,6 +479,29 @@ impl GeoParquetFileSource {
     /// Typically obtained from `SedonaOptions::runtime.bounder_factory()`.
     pub fn with_bounder_factory(mut self, factory: WkbBounder2DFactory) -> Self {
         self.bounder_factory = factory;
+        self
+    }
+
+    /// Skip files and row groups that cannot match `predicate`, without evaluating it on rows
+    ///
+    /// Use this when the table's schema does not type a geometry column as geometry, for example
+    /// when an engine reads it as plain binary and converts it above the scan. `schema` is the
+    /// table's file schema with the columns of `predicate` typed as geometry. A file whose
+    /// metadata doesn't describe each of those columns as WKB with planar edges is read in full.
+    pub fn with_pruning_only_predicate(
+        mut self,
+        predicate: Arc<dyn PhysicalExpr>,
+        schema: SchemaRef,
+    ) -> Self {
+        let columns = collect_columns(&predicate)
+            .into_iter()
+            .map(|column| column.name().to_string())
+            .collect();
+        self.pruning_only = Some(PruningOnlyPredicate {
+            predicate,
+            schema,
+            columns,
+        });
         self
     }
 
@@ -535,6 +564,7 @@ impl GeoParquetFileSource {
                 metadata_cache: None,
                 bounder_factory: WkbBounder2DFactory::default(),
                 deferred_error: None,
+                pruning_only: None,
             })
         } else {
             sedona_internal_err!("GeoParquetFileSource constructed from non-ParquetSource")
@@ -551,6 +581,7 @@ impl GeoParquetFileSource {
             metadata_cache: self.metadata_cache.clone(),
             bounder_factory: self.bounder_factory.clone(),
             deferred_error: self.deferred_error.clone(),
+            pruning_only: self.pruning_only.clone(),
         }
     }
 
@@ -564,6 +595,7 @@ impl GeoParquetFileSource {
             metadata_cache: self.metadata_cache.clone(),
             bounder_factory: self.bounder_factory.clone(),
             deferred_error: self.deferred_error.clone(),
+            pruning_only: self.pruning_only.clone(),
         }
     }
 
@@ -580,6 +612,7 @@ impl GeoParquetFileSource {
             metadata_cache: self.metadata_cache.clone(),
             bounder_factory: self.bounder_factory.clone(),
             deferred_error: self.deferred_error.clone(),
+            pruning_only: self.pruning_only.clone(),
         }
     }
 }
@@ -625,7 +658,7 @@ impl FileSource for GeoParquetFileSource {
         let inner = self
             .inner
             .create_morselizer(object_store.clone(), base_config, partition)?;
-        if !storage_schema_contains_geo(base_config.file_schema()) {
+        if !storage_schema_contains_geo(base_config.file_schema()) && self.pruning_only.is_none() {
             return Ok(inner);
         }
 
@@ -642,6 +675,7 @@ impl FileSource for GeoParquetFileSource {
             options: self.options.clone(),
             metadata_cache: self.metadata_cache.clone(),
             bounder_factory: self.bounder_factory.clone(),
+            pruning_only: self.pruning_only.clone(),
         }))
     }
 
@@ -666,6 +700,7 @@ impl FileSource for GeoParquetFileSource {
                 updated_inner.options = self.options.clone();
                 updated_inner.metadata_cache = self.metadata_cache.clone();
                 updated_inner.bounder_factory = self.bounder_factory.clone();
+                updated_inner.pruning_only = self.pruning_only.clone();
                 Ok(inner_result.with_updated_node(Arc::new(updated_inner)))
             }
             None => Ok(inner_result),
@@ -681,6 +716,7 @@ impl FileSource for GeoParquetFileSource {
         source.options = self.options.clone();
         source.metadata_cache = self.metadata_cache.clone();
         source.bounder_factory = self.bounder_factory.clone();
+        source.pruning_only = self.pruning_only.clone();
         source.deferred_error = self.deferred_error.clone();
         Arc::new(source)
     }
@@ -705,6 +741,7 @@ impl FileSource for GeoParquetFileSource {
                 updated_source.options = self.options.clone();
                 updated_source.metadata_cache = self.metadata_cache.clone();
                 updated_source.bounder_factory = self.bounder_factory.clone();
+                updated_source.pruning_only = self.pruning_only.clone();
                 Ok(Some(Arc::new(updated_source)))
             }
             None => Ok(None),
@@ -782,7 +819,7 @@ fn wrap_expr_columns(
 mod test {
     use std::ops::Deref;
 
-    use arrow_array::RecordBatch;
+    use arrow_array::{RecordBatch, create_array};
     use arrow_schema::{DataType, Field, Schema};
     use datafusion::datasource::file_format::FileFormat;
     use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
@@ -792,7 +829,8 @@ mod test {
         execution::SessionStateBuilder,
         prelude::{ParquetReadOptions, SessionContext, col},
     };
-    use datafusion_common::ScalarValue;
+    use datafusion_common::{ScalarValue, cast::as_int32_array, exec_err};
+    use datafusion_datasource::{PartitionedFile, file_groups::FileGroup};
     use datafusion_expr::{Expr, Operator, ScalarUDF, Signature, SimpleScalarUDF, Volatility};
     use datafusion_physical_expr::expressions::{
         BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal, lit,
@@ -800,12 +838,13 @@ mod test {
     use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
     use datafusion_physical_plan::{collect, display::DisplayableExecutionPlan};
 
+    use parquet::{arrow::ArrowWriter, file::metadata::KeyValue};
     use rstest::rstest;
     use sedona_geometry::types::Edges;
     use sedona_schema::crs::deserialize_crs;
     use sedona_schema::datatypes::{SedonaType, WKB_GEOMETRY};
     use sedona_schema::schema::SedonaSchema;
-    use sedona_testing::create::create_scalar;
+    use sedona_testing::create::{create_array, create_scalar};
     use sedona_testing::data::{geoarrow_data_dir, test_geoparquet};
 
     use super::*;
@@ -1111,6 +1150,135 @@ mod test {
         // Both scans share the file source's metrics: the 37 files of the
         // second scan are all pruned
         assert!(metrics.contains("files_ranges_spatial_pruned=74 total \u{2192} 37 matched"));
+    }
+
+    #[rstest]
+    // The file says the column is planar WKB: the first file cannot match and is skipped
+    #[case::geometry_statistics(true, None, vec![2])]
+    #[case::geo_metadata(false, Some(r#"{"version": "1.0.0", "primary_column": "geom", "columns": {"geom": {"encoding": "WKB", "geometry_types": [], "bbox": [0, 1, 0, 1]}}}"#), vec![2])]
+    // Otherwise the predicate says nothing about the file, which is read in full
+    #[case::spherical_edges(false, Some(r#"{"version": "1.0.0", "primary_column": "geom", "columns": {"geom": {"encoding": "WKB", "geometry_types": [], "edges": "spherical", "bbox": [0, 1, 0, 1]}}}"#), vec![1, 2])]
+    #[case::other_encoding(false, Some(r#"{"version": "1.1.0", "primary_column": "geom", "columns": {"geom": {"encoding": "point", "geometry_types": [], "bbox": [0, 1, 0, 1]}}}"#), vec![1, 2])]
+    #[case::other_column(false, Some(r#"{"version": "1.0.0", "primary_column": "other", "columns": {"other": {"encoding": "WKB", "geometry_types": [], "bbox": [0, 1, 0, 1]}}}"#), vec![1, 2])]
+    #[case::malformed_geo_metadata(false, Some("not json"), vec![1, 2])]
+    #[case::plain_binary(false, None, vec![1, 2])]
+    #[tokio::test]
+    async fn pruning_only_predicate(
+        #[case] geometry_type: bool,
+        #[case] geo_metadata: Option<&str>,
+        #[case] expected_ids: Vec<i32>,
+    ) {
+        // The table calls the column plain binary, whatever the files say
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("geom", DataType::Binary, true),
+        ]));
+        let geometry_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            WKB_GEOMETRY.to_storage_field("geom", true).unwrap(),
+        ]));
+
+        // Two files with one row each: a point at (0, 1) that is outside of the window, and
+        // an unannotated file that is always read
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Vec::new();
+        for (id, wkt, schema, geo_metadata) in [
+            (
+                1,
+                "POINT (0 1)",
+                if geometry_type {
+                    &geometry_schema
+                } else {
+                    &table_schema
+                },
+                geo_metadata,
+            ),
+            (2, "POINT (10 10)", &table_schema, None),
+        ] {
+            let path = dir.path().join(format!("{id}.parquet"));
+            let mut writer = ArrowWriter::try_new(
+                std::fs::File::create(&path).unwrap(),
+                Arc::clone(schema),
+                None,
+            )
+            .unwrap();
+            writer
+                .write(
+                    &RecordBatch::try_new(
+                        Arc::clone(schema),
+                        vec![
+                            create_array!(Int32, [Some(id)]),
+                            create_array(&[Some(wkt)], &WKB_GEOMETRY),
+                        ],
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            if let Some(value) = geo_metadata {
+                writer
+                    .append_key_value_metadata(KeyValue::new("geo".to_string(), value.to_string()));
+            }
+            writer.close().unwrap();
+            files.push(PartitionedFile::new(
+                path.to_str().unwrap(),
+                std::fs::metadata(&path).unwrap().len(),
+            ));
+        }
+
+        // The function fails if it is ever evaluated on rows
+        let udf: Arc<ScalarUDF> = Arc::new(
+            SimpleScalarUDF::new_with_signature(
+                "st_intersects",
+                Signature::any(2, Volatility::Immutable),
+                DataType::Boolean,
+                Arc::new(|_args| exec_err!("the predicate was evaluated")),
+            )
+            .into(),
+        );
+        let predicate = Arc::new(ScalarFunctionExpr::new(
+            "st_intersects",
+            udf,
+            vec![
+                Arc::new(Column::new("geom", 1)),
+                Arc::new(Literal::new_with_metadata(
+                    create_scalar(Some("POINT (10 10)"), &WKB_GEOMETRY),
+                    Some(
+                        WKB_GEOMETRY
+                            .to_storage_field("", true)
+                            .unwrap()
+                            .metadata()
+                            .into(),
+                    ),
+                )),
+            ],
+            Arc::new(Field::new("", DataType::Boolean, true)),
+            Arc::new(ConfigOptions::default()),
+        ));
+
+        // Row filters are on, so a predicate that is evaluated on rows would fail the scan
+        let mut options = TableGeoParquetOptions::default();
+        options.inner.global.pushdown_filters = true;
+        let source =
+            GeoParquetFileSource::new(TableSchema::from(Arc::clone(&table_schema)), options)
+                .with_pruning_only_predicate(predicate, geometry_schema);
+        let scan_conf =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                .with_file_group(FileGroup::new(files))
+                .with_projection_indices(Some(vec![0]))
+                .unwrap()
+                .build();
+        let batches = collect(
+            DataSourceExec::from_data_source(scan_conf),
+            SessionContext::new().task_ctx(),
+        )
+        .await
+        .unwrap();
+
+        let ids = batches
+            .iter()
+            .flat_map(|batch| as_int32_array(batch.column(0)).unwrap().values().to_vec())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, expected_ids);
     }
 
     #[tokio::test]
