@@ -64,7 +64,6 @@ Inside Docker, install the [Rust toolchain](https://rustup.rs/) and run
 ```shell
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
-export MATURIN_PEP517_ARGS="--features s2geography"
 dev/release/verify-release-candidate.sh
 ```
 
@@ -85,14 +84,17 @@ ulimit -n 65535
 export RUST_TEST_THREADS=4
 ```
 
-The Python geography tests require the `s2geography` build feature, which is also
-enabled in CI. For a local checkout, initialize its source submodules and set
-`MATURIN_PEP517_ARGS` before verification:
+The Python geography tests require the `s2geography` build feature. The verifier
+enables it for the `sedonadb` wheel, as CI does, without passing it to the
+`sedonadb-zarr` wheel. For a local checkout, initialize the source submodules
+before verification:
 
 ```shell
 git submodule update --init c/sedona-s2geography/s2geography c/sedona-s2geography/s2geometry
-export MATURIN_PEP517_ARGS="--features s2geography"
 ```
+
+To override the main Python wheel's build features, set `MATURIN_PEP517_ARGS`;
+include `s2geography` so that the geography tests remain enabled.
 
 Users with GDAL 3.13+ (which lacks pre-built bindings in the `gdal-sys` crate) can
 enable runtime binding generation:

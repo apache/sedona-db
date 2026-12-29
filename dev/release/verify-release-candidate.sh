@@ -263,8 +263,10 @@ test_python() {
   rm -rf "${SEDONADB_TMPDIR}/python"
 
   pip install "sedonadb-expr/[test]" -v
-  pip install "sedonadb/[test]" -v
-  pip install "sedonadb-zarr/[test]" -v
+  MATURIN_PEP517_ARGS="${MATURIN_PEP517_ARGS:---features s2geography}" pip install "sedonadb/[test]" -v
+  # Both native packages name their extension _lib; use a separate Cargo target
+  # directory so a cached wheel cannot pick up the other package's library.
+  env -u MATURIN_PEP517_ARGS CARGO_TARGET_DIR="${SEDONADB_TMPDIR}/target-zarr" pip install "sedonadb-zarr/[test]" -v
   pip install "sedonadb-geopandas/[test]" -v
 
   show_info "Testing Python packages"
