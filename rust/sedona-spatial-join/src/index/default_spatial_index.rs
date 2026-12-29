@@ -815,9 +815,9 @@ impl SpatialIndex for DefaultSpatialIndex {
         }
         let boxes = rtree.boxes_at_level(level).ok()?;
         Some(reduce_envelopes(
-            boxes
-                .chunks_exact(4)
-                .map(|b| BoundingBox::xy((b[0] as f64, b[2] as f64), (b[1] as f64, b[3] as f64))),
+            boxes.as_chunks().0.iter().map(|&[xmin, ymin, xmax, ymax]| {
+                BoundingBox::xy((xmin as f64, xmax as f64), (ymin as f64, ymax as f64))
+            }),
             max_count,
         ))
     }
