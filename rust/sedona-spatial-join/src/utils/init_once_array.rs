@@ -14,24 +14,38 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+use std::sync::atomic::{AtomicPtr, Ordering};
+
 use datafusion_common::{Result, utils::proxy::VecAllocExt};
-use once_cell::sync::OnceCell;
+use parking_lot::Mutex;
+
+/// Number of cold-initialization locks. Slots keep their compact pointer-sized
+/// representation; only an uncached slot takes its stripe's lock while `f` runs.
+const LOCK_STRIPES: usize = 64;
 
 /// A thread-safe array of lazily initialized values.
 ///
-/// Reads of initialized slots are lock-free. Each slot coordinates its own
-/// initialization so that concurrent probes prepare a geometry only once.
+/// Reads of initialized slots are lock-free. Each slot holds a single pointer, and
+/// concurrent misses coordinate through a small striped set of locks so that only
+/// one caller prepares a geometry for a given slot.
 #[derive(Debug)]
 pub struct InitOnceArray<T: Send + Sync> {
-    // Keep empty slots independent of the size of a prepared geometry.
-    slots: Vec<OnceCell<Box<T>>>,
+    ptrs: Vec<AtomicPtr<T>>,
+    locks: Vec<Mutex<()>>,
 }
 
 impl<T: Send + Sync> InitOnceArray<T> {
     /// Create a new array with the specified number of empty slots.
     pub fn new(size: usize) -> Self {
-        let slots = (0..size).map(|_| OnceCell::new()).collect();
-        Self { slots }
+        let ptrs = (0..size)
+            .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+            .collect();
+        let locks = (0..LOCK_STRIPES).map(|_| Mutex::new(())).collect();
+        Self { ptrs, locks }
+    }
+
+    fn stripe(&self, index: usize) -> parking_lot::MutexGuard<'_, ()> {
+        self.locks[index & (LOCK_STRIPES - 1)].lock()
     }
 
     /// Atomically set a value at the given index if the slot is currently empty.
@@ -45,10 +59,18 @@ impl<T: Send + Sync> InitOnceArray<T> {
     /// # Panics
     /// Panics if index is out of bounds (internal API, bounds checking is caller's responsibility).
     pub fn set_if_null(&self, index: usize, value: Box<T>) -> (&T, bool) {
-        match self.slots[index].try_insert(value) {
-            Ok(value) => (value, true),
-            Err((existing, _)) => (existing, false),
+        if let Some(existing) = self.get(index) {
+            return (existing, false);
         }
+
+        let _guard = self.stripe(index);
+        if let Some(existing) = self.get(index) {
+            return (existing, false);
+        }
+        let new_ptr = Box::into_raw(value);
+        self.ptrs[index].store(new_ptr, Ordering::Release);
+        // SAFETY: the slot now owns `new_ptr` and never moves or frees it while `self` lives.
+        (unsafe { &*new_ptr }, true)
     }
 
     /// Get the value at the given index, if present.
@@ -58,40 +80,66 @@ impl<T: Send + Sync> InitOnceArray<T> {
     /// # Panics
     /// Panics if index is out of bounds
     pub fn get(&self, index: usize) -> Option<&T> {
-        self.slots[index].get().map(Box::as_ref)
+        let ptr = self.ptrs[index].load(Ordering::Acquire);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: a non-null slot is initialized and remains valid while `self` lives.
+            Some(unsafe { &*ptr })
+        }
     }
 
     /// Get the value at the given index, initializing it if necessary.
     ///
     /// Only the caller that successfully initializes the slot returns true.
     /// If initialization fails, another caller can retry. The initializer
-    /// must not recursively initialize the same slot.
+    /// must not recursively call back into this array.
     ///
     /// # Panics
     /// Panics if index is out of bounds
     pub fn get_or_create(&self, index: usize, f: impl FnOnce() -> Result<T>) -> Result<(&T, bool)> {
-        let mut created = false;
-        let value = self.slots[index].get_or_try_init(|| {
-            created = true;
-            f().map(Box::new)
-        })?;
-        Ok((value, created))
+        if let Some(value) = self.get(index) {
+            return Ok((value, false));
+        }
+
+        let _guard = self.stripe(index);
+        if let Some(value) = self.get(index) {
+            return Ok((value, false));
+        }
+        let new_ptr = Box::into_raw(Box::new(f()?));
+        self.ptrs[index].store(new_ptr, Ordering::Release);
+        // SAFETY: the slot now owns `new_ptr` and never moves or frees it while `self` lives.
+        Ok((unsafe { &*new_ptr }, true))
     }
 
     /// Get the allocated size of the array. This does not include the size of the objects
     /// pointed by the elements in the array.
     pub fn allocated_size(&self) -> usize {
-        self.slots.allocated_size()
+        self.ptrs.allocated_size() + self.locks.allocated_size()
     }
 
     /// Get the size of the array.
     pub fn len(&self) -> usize {
-        self.slots.len()
+        self.ptrs.len()
     }
 
     /// Check if the array is empty.
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.ptrs.is_empty()
+    }
+}
+
+impl<T: Send + Sync> Drop for InitOnceArray<T> {
+    fn drop(&mut self) {
+        for ptr in &self.ptrs {
+            let ptr = ptr.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                // SAFETY: initialized slots were allocated with `Box::into_raw` above.
+                unsafe {
+                    let _ = Box::from_raw(ptr);
+                }
+            }
+        }
     }
 }
 
