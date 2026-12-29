@@ -40,14 +40,31 @@ MacOS users can use [Homebrew](https://brew.sh) to install the required dependen
 brew install geos proj openssl abseil
 ```
 
-Linux users (e.g., `docker run --rm -it condaforge/mambaforge`) can use `conda` to
-install the required dependencies:
+Linux users can use `conda` to install the required dependencies. To do this in
+Docker from the repository root, start a container with the checkout mounted:
+
+```shell
+git submodule update --init c/sedona-s2geography/s2geography c/sedona-s2geography/s2geometry
+docker run --rm -it -v "$PWD:/work" -w /work condaforge/mambaforge bash
+```
+
+Then, on Linux or inside the container, run:
 
 ```shell
 conda create -y --name verify-sedona-db
+source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate verify-sedona-db
-conda install -y compilers curl gnupg geos proj openssl libabseil cmake make pkg-config "gdal<3.13"
+conda install -y python=3.13 compilers curl gnupg geos proj openssl libabseil cmake make pkg-config "gdal<3.13"
 export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$CONDA_PREFIX/lib"
+```
+
+Inside Docker, install the [Rust toolchain](https://rustup.rs/) and run
+`dev/release/verify-release-candidate.sh` from `/work`:
+
+```shell
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+dev/release/verify-release-candidate.sh
 ```
 
 Note that GDAL 3.13 and greater is supported by SedonaDB; however, for the purposes of verifying a release candidate it is simpler to use an earlier version.
@@ -59,13 +76,25 @@ number of parallel jobs to avoid running out of memory:
 export CARGO_BUILD_JOBS=4
 ```
 
-Verifiers may opt in to additional features normally tested in CI with dedicated tooling.
-For example, to verify with specific Python build-time features, the `MATURIN_PEP517_ARGS`
-environment variable may be set.
+If the spatial join tests report `Too many open files` on Linux, raise the
+open-file limit and reduce test parallelism before verifying:
 
 ```shell
-export MATURIN_PEP517_ARGS="--features s2geography"
+ulimit -n 65535
+export RUST_TEST_THREADS=4
 ```
+
+The Python geography tests require the `s2geography` build feature. The verifier
+enables it for the `sedonadb` wheel, as CI does, without passing it to the
+`sedonadb-zarr` wheel. For a local checkout, initialize the source submodules
+before verification:
+
+```shell
+git submodule update --init c/sedona-s2geography/s2geography c/sedona-s2geography/s2geometry
+```
+
+To override the main Python wheel's build features, set `MATURIN_PEP517_ARGS`;
+include `s2geography` so that the geography tests remain enabled.
 
 Users with GDAL 3.13+ (which lacks pre-built bindings in the `gdal-sys` crate) can
 enable runtime binding generation:
@@ -113,9 +142,11 @@ repository (i.e., <https://github.com/apache/sedona-db>). This step must be done
 a committer.
 
 ```shell
-git pull upstream main
-git checkout -b branch-0.6.0
-git push upstream -u branch-0.6.0:branch-0.6.0
+git fetch upstream main
+git switch main
+git pull --ff-only upstream main
+git switch -c branch-0.6.0
+git push -u upstream branch-0.6.0
 ```
 
 This push should cause two CI runs to begin:
@@ -180,9 +211,9 @@ The following may be used as a template:
 
 Hello,
 
-I would like to propose the following release candidate (rc0) of Apache SedonaDB [0] version 0.6.0. This is a release consisting of 138 resolved GitHub issues from 17 contributors [1].
+I would like to propose the following release candidate (rc0) of Apache SedonaDB [0] version 0.6.0. This release consists of <issue count> resolved GitHub issues from <contributor count> contributors [1].
 
-This release candidate is based on commit: 69f89a9a0cced55a3792eb6dfe1f76e9dd01033c [2]
+This release candidate is based on commit: <release branch commit SHA> [2]
 
 The source release rc0 is hosted at [3].
 
@@ -195,11 +226,11 @@ The vote will be open for at least 72 hours.
 [ ] -1 Do not release this as Apache SedonaDB 0.6.0 because...
 
 [0] https://github.com/apache/sedona-db
-[1] https://github.com/apache/sedona-db/milestone/1?closed=1
+[1] https://github.com/apache/sedona-db/milestone/<0.6.0 milestone number>?closed=1
 [2] https://github.com/apache/sedona-db/tree/apache-sedona-db-0.6.0-rc0
 [3] https://dist.apache.org/repos/dist/dev/sedona/apache-sedona-db-0.6.0-rc0
-[4] https://github.com/apache/arrow-nanoarrow/blob/main/dev/release/README.md
-[5] https://github.com/apache/sedona/pull/2540
+[4] https://github.com/apache/sedona-db/blob/main/dev/release/README.md
+[5] https://github.com/apache/sedona/pull/<0.6.0 blog post PR number>
 ```
 
 Ensure the links point to the correct assets/blog post pull request, the issue count has been updated
@@ -228,7 +259,7 @@ git push upstream apache-sedona-db-0.6.0
 The prerelease located at <https://github.com/apache/sedona-db/releases/tag/apache-sedona-db-0.6.0-rc0>
 can now be edited to point to the official release tag and the GitHub release published
 from the UI. The release notes may be automatically generated by selecting the
-previous dev tag (e.g., `apache-sedona-db-0.5.0.dev`) as the previous release.
+development tag for this release (`apache-sedona-db-0.6.0.dev`) as the previous tag.
 
 ### Publish Python package
 
@@ -244,8 +275,9 @@ mkdir wheels
 
 # Download assets from the latest `branch-x.x.x` branch run,
 # remove the pyodide wheels (which will be rejected by PyPI)
+gh run list -R apache/sedona-db --workflow python-wheels.yml --branch branch-0.6.0 --limit 5
 pushd wheels
-gh run download 15963020465
+gh run download -R apache/sedona-db <python-wheels run ID>
 popd
 ```
 
@@ -328,7 +360,7 @@ Website:
 http://sedona.apache.org/sedonadb
 
 Release notes:
-https://sedona.apache.org/latest/blog/2025/12/01/sedonadb-020-release/
+<link to the 0.6.0 release blog post>
 
 Download link:
 https://www.apache.org/dyn/closer.cgi/sedona/apache-sedona-db-0.6.0
