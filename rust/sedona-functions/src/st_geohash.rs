@@ -1109,7 +1109,7 @@ mod tests {
         precision: i64,
     ) -> Result<Vec<Option<String>>> {
         use arrow_array::cast::as_string_array;
-        use sedona_testing::create::create_array_item_crs;
+        use sedona_testing::create::{create_array_item_crs, with_null_rows};
 
         let tester = ScalarUdfTester::new(
             st_geohash_udf().into(),
@@ -1119,6 +1119,9 @@ mod tests {
             ],
         );
         let array = create_array_item_crs(wkts, crses.iter().copied(), &WKB_GEOMETRY);
+        // A null item is still a valid struct row whose CRS must be checked.
+        // create_array_item_crs() otherwise copies item nulls to the parent.
+        let array = with_null_rows(&array, vec![true; wkts.len()]);
         let out = tester.invoke_array_scalar(array, ScalarValue::Int64(Some(precision)))?;
         let out = as_string_array(&out);
         Ok((0..Array::len(out))
