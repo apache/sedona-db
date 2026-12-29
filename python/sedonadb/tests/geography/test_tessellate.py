@@ -707,3 +707,18 @@ def test_st_segmentize_invalid_seg_length(eng, max_segment_length):
         eng.execute_and_collect(
             f"SELECT ST_Segmentize(ST_GeogFromText('LINESTRING (0 0, 1 1)'), {max_segment_length})"
         )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB])
+def test_st_tessellategeog_preserves_ring_closure(eng):
+    eng = eng.create_or_skip()
+    square = "POLYGON ((0.7 0.7, 0.9 0.7, 0.9 0.9, 0.7 0.9, 0.7 0.7))"
+    eng.assert_query_result(
+        f"""
+        SELECT ST_IsClosed(ST_ExteriorRing(ST_GeomFromWKB(ST_AsBinary(geog)))),
+               ST_Intersects(geog, ST_GeogPoint(0.8, 0.8)),
+               ST_Intersects(geog, ST_GeogPoint(10, 10))
+        FROM (SELECT ST_TessellateGeog(ST_GeomFromText('{square}'), 100) AS geog)
+        """,
+        [(True, True, False)],
+    )
