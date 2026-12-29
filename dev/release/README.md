@@ -75,6 +75,14 @@ number of parallel jobs to avoid running out of memory:
 export CARGO_BUILD_JOBS=4
 ```
 
+If the spatial join tests report `Too many open files` on Linux, raise the
+open-file limit and reduce test parallelism before verifying:
+
+```shell
+ulimit -n 65535
+export RUST_TEST_THREADS=4
+```
+
 Verifiers may opt in to additional features normally tested in CI with dedicated tooling.
 For example, to verify with specific Python build-time features, the `MATURIN_PEP517_ARGS`
 environment variable may be set.
