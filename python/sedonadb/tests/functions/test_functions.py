@@ -3243,6 +3243,11 @@ def test_st_isempty(eng, geom, expected):
         ("MULTIPOLYGON EMPTY", False),
         ("GEOMETRYCOLLECTION EMPTY", False),
         ("GEOMETRYCOLLECTION (LINESTRING EMPTY)", False),
+        ("MULTILINESTRING (EMPTY, (0 0, 0 1, 1 1, 0 0))", False),
+        ("LINESTRING Z (0 0 0, 0 1 1, 1 1 2, 0 0 3)", False),
+        ("LINESTRING Z (0 0 3, 0 1 1, 1 1 2, 0 0 3)", True),
+        ("LINESTRING ZM (0 0 3 1, 0 1 1 2, 1 1 2 3, 0 0 3 4)", True),
+        ("LINESTRING M (0 0 1, 0 1 2, 1 1 3, 0 0 4)", True),
     ],
 )
 def test_st_isclosed(eng, geom, expected):

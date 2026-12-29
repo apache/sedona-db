@@ -28,6 +28,7 @@ kernels:
 ## Description
 
 Returns `true` if the LineString's start and end points are the same. For MultiLineStrings, all elements must be closed.
+Z values are compared as well, M values are not.
 
 ## Examples
 
