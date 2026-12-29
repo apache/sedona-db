@@ -146,21 +146,26 @@ impl SedonaScalarKernel for STLineFromMultiPoint {
         );
 
         executor.execute_wkb_void(|maybe_wkb| {
-            if let Some(wkb) = maybe_wkb
-                && let geo_traits::GeometryType::MultiPoint(points) = wkb.as_type()
-            {
+            if let Some(wkb) = maybe_wkb {
                 // Empty members have no vertex. Count before writing the LineString header.
                 let (count, dims) = count_points_and_output_dims(wkb);
+                // Empty geometries of every type are equivalent in SedonaDB.
+                if count != 0 && !matches!(wkb.as_type(), geo_traits::GeometryType::MultiPoint(_)) {
+                    builder.append_null();
+                    return Ok(());
+                }
                 if count == 1 {
                     return exec_err!("ST_LineFromMultiPoint requires zero or at least two points");
                 }
 
                 write_wkb_linestring_header(&mut builder, dims, count)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                for point in points.points() {
-                    if let Some(coord) = point.coord() {
-                        write_coord_in_dims(&mut builder, coord, dims)
-                            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                if let geo_traits::GeometryType::MultiPoint(points) = wkb.as_type() {
+                    for point in points.points() {
+                        if let Some(coord) = point.coord() {
+                            write_coord_in_dims(&mut builder, coord, dims)
+                                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                        }
                     }
                 }
                 builder.append_value([]);
@@ -444,8 +449,10 @@ mod tests {
 
     #[rstest]
     fn linefrommultipoint_array(#[values(WKB_GEOMETRY, WKB_GEOGRAPHY)] sedona_type: SedonaType) {
-        let tester =
-            ScalarUdfTester::new(st_linefrommultipoint_udf().into(), vec![sedona_type.clone()]);
+        let tester = ScalarUdfTester::new(
+            st_linefrommultipoint_udf().into(),
+            vec![sedona_type.clone()],
+        );
         tester.assert_return_type(sedona_type.clone());
         let input = create_array(
             &[
@@ -482,8 +489,10 @@ mod tests {
         #[values(WKB_GEOMETRY_ITEM_CRS.clone(), WKB_GEOGRAPHY_ITEM_CRS.clone())]
         sedona_type: SedonaType,
     ) {
-        let tester =
-            ScalarUdfTester::new(st_linefrommultipoint_udf().into(), vec![sedona_type.clone()]);
+        let tester = ScalarUdfTester::new(
+            st_linefrommultipoint_udf().into(),
+            vec![sedona_type.clone()],
+        );
         tester.assert_return_type(sedona_type);
         let result = tester
             .invoke_scalar("MULTIPOINT (10 40, 40 30, 20 20, 30 10)")
