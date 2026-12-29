@@ -264,7 +264,9 @@ impl Accumulator for ItemCrsAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         // The input is an item_crs struct array; extract the item and crs columns
         let struct_array = as_struct_array(&values[0])?;
-        let item_array = struct_array.column(0).clone();
+        // A null row can still have an item, so propagate the nulls to the items
+        let (_, columns) = struct_array.flatten();
+        let item_array = columns[0].clone();
         let crs_array = as_string_view_array(struct_array.column(1))?;
 
         // Check and track CRS values
@@ -590,10 +592,15 @@ pub fn parse_item_crs_arg_type_strip_crs(
     }
 }
 
-/// Separate an argument into the item and its crs (if applicable). This
-/// operates on the result of parse_item_crs_arg_type(). Parent struct nulls are
-/// propagated to the item so that consumers can safely operate on it alone.
-/// CRS values are retained even for null items, as for type-level CRS inputs.
+/// Return the item and CRS columns with parent struct nulls applied to both.
+/// A valid struct with a null item still retains its CRS.
+pub fn flatten_item_crs_columns(struct_array: &StructArray) -> (ArrayRef, ArrayRef) {
+    let (_, columns) = struct_array.flatten();
+    (columns[0].clone(), columns[1].clone())
+}
+
+/// Separate an argument into the item and its CRS (if applicable). This
+/// operates on the result of parse_item_crs_arg_type().
 pub fn parse_item_crs_arg(
     item_type: &SedonaType,
     crs_type: &Option<SedonaType>,
@@ -603,17 +610,14 @@ pub fn parse_item_crs_arg(
         return match arg {
             ColumnarValue::Array(array) => {
                 let struct_array = as_struct_array(array)?;
-                let (_, columns) = struct_array.flatten();
-                Ok((
-                    ColumnarValue::Array(columns[0].clone()),
-                    Some(ColumnarValue::Array(struct_array.column(1).clone())),
-                ))
+                let (item, crs) = flatten_item_crs_columns(struct_array);
+                Ok((ColumnarValue::Array(item), Some(ColumnarValue::Array(crs))))
             }
             ColumnarValue::Scalar(scalar_value) => {
                 if let ScalarValue::Struct(struct_array) = scalar_value {
-                    let (_, columns) = struct_array.flatten();
-                    let item_scalar = ScalarValue::try_from_array(&columns[0], 0)?;
-                    let crs_scalar = ScalarValue::try_from_array(struct_array.column(1), 0)?;
+                    let (item, crs) = flatten_item_crs_columns(struct_array);
+                    let item_scalar = ScalarValue::try_from_array(&item, 0)?;
+                    let crs_scalar = ScalarValue::try_from_array(&crs, 0)?;
                     Ok((
                         ColumnarValue::Scalar(item_scalar),
                         Some(ColumnarValue::Scalar(crs_scalar)),
@@ -747,6 +751,12 @@ mod test {
             Some(NullBuffer::from(vec![true, false, true, false])),
         );
         let expected = create_array(&[Some("POINT (0 1)"), None, None, None], &item_type);
+        let expected_crs = Arc::new(arrow_array::StringViewArray::from(vec![
+            Some("EPSG:4326"),
+            None,
+            None,
+            None,
+        ])) as ArrayRef;
         let (parsed_type, crs_type) =
             parse_item_crs_arg_type(&SedonaType::new_item_crs(&item_type).unwrap()).unwrap();
         assert_eq!(parsed_type, item_type);
@@ -767,7 +777,7 @@ mod test {
             );
             assert_array_equal(
                 &crs.unwrap().into_array(sliced.len()).unwrap(),
-                sliced.column(1),
+                &expected_crs.slice(start, sliced.len()),
                 crs_type.as_ref().unwrap(),
             );
         }
@@ -786,7 +796,7 @@ mod test {
             assert_eq!(item, ScalarValue::try_from_array(&expected, row).unwrap());
             assert_eq!(
                 crs,
-                ScalarValue::try_from_array(input.column(1), row).unwrap()
+                ScalarValue::try_from_array(&expected_crs, row).unwrap()
             );
         }
     }

@@ -26,7 +26,10 @@ use datafusion_common::{
 };
 use datafusion_expr::{ColumnarValue, Volatility};
 use sedona_common::sedona_internal_err;
-use sedona_expr::scalar_udf::{SedonaScalarKernel, SedonaScalarUDF};
+use sedona_expr::{
+    item_crs::flatten_item_crs_columns,
+    scalar_udf::{SedonaScalarKernel, SedonaScalarUDF},
+};
 use sedona_geometry::{ewkb_factory::write_ewkb_geometry, wkb_factory::WKB_MIN_PROBABLE_BYTES};
 use sedona_schema::{crs::deserialize_crs, datatypes::SedonaType, matchers::ArgMatcher};
 
@@ -128,10 +131,10 @@ impl SedonaScalarKernel for STAsEWKBItemCrs {
         let crs_array_ref = match &args[0] {
             ColumnarValue::Array(array) => {
                 let struct_array = as_struct_array(array)?;
-                struct_array.column(1).clone()
+                flatten_item_crs_columns(struct_array).1
             }
             ColumnarValue::Scalar(ScalarValue::Struct(struct_array)) => {
-                struct_array.column(1).clone()
+                flatten_item_crs_columns(struct_array).1
             }
             _ => return sedona_internal_err!("Unexpected item_crs type"),
         };

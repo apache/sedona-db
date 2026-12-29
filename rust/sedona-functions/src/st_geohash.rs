@@ -31,7 +31,7 @@ use datafusion_expr::{ColumnarValue, Volatility};
 use geo_traits::{CoordTrait, GeometryTrait, GeometryType, PointTrait};
 use sedona_common::{option::SedonaOptions, sedona_internal_datafusion_err, sedona_internal_err};
 use sedona_expr::{
-    item_crs::parse_item_crs_arg_type,
+    item_crs::{flatten_item_crs_columns, parse_item_crs_arg_type},
     scalar_udf::{SedonaScalarKernel, SedonaScalarUDF},
 };
 use sedona_geometry::{
@@ -355,15 +355,17 @@ impl SedonaScalarKernel for STGeoHashItemCrs {
         };
 
         let (item_type, _) = parse_item_crs_arg_type(&arg_types[0])?;
-        let crs_array = as_string_view_array(struct_array.column(1))?;
+        let (item_column, crs_column) = flatten_item_crs_columns(struct_array);
+        let crs_array = as_string_view_array(&crs_column)?;
 
         // Rebuild the arguments against the unwrapped item so the geometry path
         // below is the same one the type-level kernel takes. A scalar argument
         // stays scalar, so that `WkbExecutor` still sizes the batch from
-        // whichever argument is an array.
+        // whichever argument is an array. The item and CRS columns already
+        // include the parent struct's nulls.
         let item_arg = match &args[0] {
-            ColumnarValue::Array(_) => ColumnarValue::Array(struct_array.column(0).clone()),
-            _ => ColumnarValue::Scalar(ScalarValue::try_from_array(struct_array.column(0), 0)?),
+            ColumnarValue::Array(_) => ColumnarValue::Array(item_column.clone()),
+            _ => ColumnarValue::Scalar(ScalarValue::try_from_array(&item_column, 0)?),
         };
         let mut item_arg_types = vec![item_type.clone()];
         let mut item_args = vec![item_arg];
@@ -390,9 +392,7 @@ impl SedonaScalarKernel for STGeoHashItemCrs {
         let mut crs_iter = crs_array.iter();
         let mut next_wrap = move || match scalar_wrap {
             Some(wrap) => Ok(wrap),
-            // Every row is validated, including one whose geometry is null, so
-            // that a column fails the same way regardless of where its nulls
-            // happen to fall.
+            // Validate CRSes on valid structs even when their item is null.
             None => checker.wrap_for(crs_iter.next().flatten()),
         };
 
@@ -1108,7 +1108,7 @@ mod tests {
         precision: i64,
     ) -> Result<Vec<Option<String>>> {
         use arrow_array::cast::as_string_array;
-        use sedona_testing::create::create_array_item_crs;
+        use sedona_testing::create::{create_array_item_crs, with_null_rows};
 
         let tester = ScalarUdfTester::new(
             st_geohash_udf().into(),
@@ -1118,6 +1118,9 @@ mod tests {
             ],
         );
         let array = create_array_item_crs(wkts, crses.iter().copied(), &WKB_GEOMETRY);
+        // A null item is still a valid struct row whose CRS must be checked.
+        // create_array_item_crs() otherwise copies item nulls to the parent.
+        let array = with_null_rows(&array, vec![true; wkts.len()]);
         let out = tester.invoke_array_scalar(array, ScalarValue::Int64(Some(precision)))?;
         let out = as_string_array(&out);
         Ok((0..Array::len(out))
