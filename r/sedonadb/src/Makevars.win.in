@@ -65,11 +65,11 @@ S2_WINDOWS_ABSL_LIBS = -L$(CMAKE_PREFIX_PATH)/lib \
 S2_LINK_GROUP_START = -Wl,--start-group
 S2_LINK_GROUP_END = -Wl,--end-group
 S2_LINK_LIBS = $(if $(findstring s2geography,$(FEATURE_FLAGS)),$(S2_LINK_GROUP_START) $(S2_NATIVE_LIBS) $(S2_WINDOWS_ABSL_LIBS) $(S2_LINK_GROUP_END))
-PKG_LIBS = -L$(LIBDIR) -lsedonadbr $(S2_LINK_LIBS) -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdll -lsynchronization -lole32 @PKG_LIBS@
+PKG_LIBS = @LINK_FLAGS@ -L$(LIBDIR) -lsedonadbr $(S2_LINK_LIBS) -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdll -lsynchronization -lole32 @PKG_LIBS@
 
-# Rtools doesn't have the linker in the location that cargo expects, so we need
-# to overwrite it via configuration.
-CARGO_LINKER = x86_64-w64-mingw32.static.posix-gcc.exe
+# The linker that cargo uses for proc macros and build scripts. This and the
+# linker flags at the head of PKG_LIBS are filled in by configure.win.
+CARGO_LINKER = @CARGO_LINKER@
 
 # It seems pkg-config requires this envvar to be explicitly set in case of cross-compilation.
 #
@@ -94,6 +94,10 @@ TARGET_ENV = $(subst -,_,$(TARGET))
 # On arm64, bindgen passes the Rust target to clang as is, but clang does not
 # accept "gnullvm". BINDGEN_EXTRA_CLANG_ARGS_<target> below specifies the
 # equivalent clang target.
+#
+# Full DWARF debuginfo in the dev profile pushes sedonadb.dll past the 2 GiB
+# Windows PE image limit, causing LoadLibrary to fail during
+# devtools::load_all(). Default dev debuginfo to 0 unless overridden.
 
 OBJCOPY = objcopy
 BLOSC_PTHREAD_SYMBOLS = pthread_create pthread_cond_init pthread_cond_destroy \
@@ -147,6 +151,7 @@ $(STATLIB):
 	  export CC_$(TARGET_ENV)="$(CC)" && \
 	  export CFLAGS_$(TARGET_ENV)="$(CFLAGS_TWEAKED)" && \
 	  export BINDGEN_EXTRA_CLANG_ARGS_aarch64_pc_windows_gnullvm="--target=aarch64-pc-windows-gnu" && \
+	  export CARGO_PROFILE_DEV_DEBUG="$${CARGO_PROFILE_DEV_DEBUG:-0}" && \
 	  export RUSTFLAGS="$(RUSTFLAGS)" && \
 	  cargo build --target $(TARGET) --lib --profile $(PROFILE) $(FEATURE_FLAGS) --manifest-path ./rust/Cargo.toml --target-dir $(TARGET_DIR)
 

@@ -22,6 +22,9 @@ use std::{
 use regex::Regex;
 
 fn main() {
+    println!("cargo:rerun-if-changed=CMakeLists.txt");
+    println!("cargo:rerun-if-changed=write_linker_flags.cmake");
+
     // Run cmake. The cmake crate translates the Rust environment into a plausible
     // cmake one, although it's not perfect. Early observations are that
     // MACOS_DEPLOYMENT_TARGET isn't passed through properly but this can probably
