@@ -318,10 +318,13 @@ fn write_canonical(value: &Value, out: &mut String) {
     }
 }
 
-/// Decode a chunk's encoded `bytes` with the standard Zarr v3 `codecs`
-/// (`bytes`, `transpose`, `gzip`, `zstd`, `numcodecs.zlib`, `blosc`, `crc32c`,
-/// `sharding_indexed`) into the band's buffer: `shape` elements of
-/// `data_type` in C order, little-endian like every band buffer.
+/// Decode a chunk's encoded `bytes` with Zarr v3 `codecs` into the band's
+/// buffer: `shape` elements of `data_type` in C order, little-endian like
+/// every band buffer.
+///
+/// The codecs are [those of `zarrs`](https://docs.rs/zarrs/latest/zarrs/#codecs).
+/// One that needs a Cargo feature of `zarrs` works only if this crate's
+/// `Cargo.toml` enables that feature.
 ///
 /// `fill_value` is the little-endian value of one element, zero when
 /// `None`; codecs that leave elements unwritten (`sharding_indexed` with a
@@ -596,6 +599,7 @@ mod tests {
             r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"zstd","configuration":{"level":3,"checksum":false}}]"#,
             r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"gzip","configuration":{"level":5}}]"#,
             r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"numcodecs.zlib","configuration":{"level":5}}]"#,
+            r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"numcodecs.shuffle","configuration":{"elementsize":2}},{"name":"numcodecs.zlib","configuration":{"level":5}}]"#,
             r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"blosc","configuration":{"cname":"lz4","clevel":5,"shuffle":"shuffle","typesize":2,"blocksize":0}}]"#,
             r#"[{"name":"bytes","configuration":{"endian":"little"}},"crc32c"]"#,
             r#"[{"name":"transpose","configuration":{"order":[1,0]}},{"name":"bytes","configuration":{"endian":"little"}},{"name":"numcodecs.zlib","configuration":{"level":1}}]"#,
