@@ -582,7 +582,7 @@ mod test {
         let array = with_null_rows(
             &create_array_item_crs(
                 &[Some("POINT (0 1)"), Some("POINT (2 3)")],
-                [Some("EPSG:4326"), Some("EPSG:4326")],
+                [Some("EPSG:4326"), Some("not-a-crs")],
                 &WKB_GEOMETRY,
             ),
             vec![true, false],
