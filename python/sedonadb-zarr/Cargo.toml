@@ -30,7 +30,5 @@ doc = false
 [dependencies]
 arrow-array = { workspace = true, features = ["ffi"] }
 pyo3 = { workspace = true }
-sedona-raster = { workspace = true }
 sedona-raster-zarr = { workspace = true }
-sedona-schema = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }

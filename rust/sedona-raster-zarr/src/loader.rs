@@ -41,9 +41,7 @@ use arrow_schema::{ArrowError, Schema, SchemaRef};
 use futures::StreamExt;
 use sedona_common::sedona_internal_datafusion_err;
 use sedona_raster::builder::{RasterBuilder, StartBandArgs};
-use sedona_raster::chunk::{
-    BandChunk, Codec, codecs_json, decode_chunk, parse_codecs, zarr_codecs,
-};
+use sedona_raster::chunk::{BandChunk, codecs_json, parse_codecs, zarr_codecs};
 use sedona_raster::geo_transform::geotransform_from_bbox_and_spatial_shape;
 use sedona_raster::traits::is_spatial_dim_pair;
 use sedona_raster::view_entries::{ViewEntries, ViewEntry};
@@ -51,7 +49,10 @@ use sedona_schema::datatypes::SedonaType;
 use sedona_schema::raster::BandDataType;
 #[cfg(test)]
 use zarrs::array::ArrayBytes;
-use zarrs::array::{Array, ArrayMetadata, ArrayMetadataOptions, ArrayShardedExt};
+use zarrs::array::{
+    Array, ArrayMetadata, ArrayMetadataOptions, ArrayShardedExt, AsyncArrayShardedReadableExt,
+    AsyncArrayShardedReadableExtCache,
+};
 use zarrs::config::MetadataConvertVersion;
 use zarrs::group::Group;
 use zarrs::node::NodeMetadata;
@@ -482,9 +483,8 @@ impl TileLayout {
                 .get("codecs")
                 .ok_or_else(|| invalid("its sharding codec lists no inner codecs".to_string()))?
                 .to_string();
-            let sharding = codecs.remove(0);
             codecs = parse_codecs(&inner).map_err(|e| invalid(e.to_string()))?;
-            Some(read_shard_ranges(&array, &sharding, inner_grid, inner_shape).await?)
+            Some(read_shard_ranges(&array, inner_grid, inner_shape).await?)
         } else {
             None
         };
@@ -498,12 +498,9 @@ impl TileLayout {
 }
 
 /// Every inner chunk's byte range within its shard, one shard index read
-/// per shard ([`SHARD_INDEX_CONCURRENCY`] at a time). The index is decoded
-/// here rather than through zarrs, which adds an empty inner chunk's
-/// `u64::MAX` offset and size without checking.
+/// per shard ([`SHARD_INDEX_CONCURRENCY`] at a time).
 async fn read_shard_ranges(
     array: &Array<dyn AsyncReadableListableStorageTraits>,
-    sharding: &Codec,
     inner_grid: &[u64],
     inner_shape: &[u64],
 ) -> Result<ShardRanges, ArrowError> {
@@ -519,79 +516,15 @@ async fn read_shard_ranges(
         .map(|(shard, &inner)| shard.get() / inner)
         .collect();
 
-    // The index is `per_shard` x 2 little-endian u64s (offset, size),
-    // encoded with `index_codecs`: `bytes` and optionally `crc32c`, which
-    // keep its size fixed.
-    let index_codecs = match sharding.configuration.get("index_codecs") {
-        Some(value) => parse_codecs(&value.to_string()).map_err(|e| invalid(e.to_string()))?,
-        None => {
-            return Err(invalid(
-                "its sharding codec has no index_codecs".to_string(),
-            ));
-        }
-    };
-    let mut index_size: u64 = per_shard.iter().product::<u64>() * 16;
-    for codec in &index_codecs {
-        match codec.name.as_str() {
-            "bytes" => {}
-            "crc32c" => index_size += 4,
-            other => {
-                return Err(invalid(format!(
-                    "shard index codec '{other}' is not supported (only bytes and crc32c)"
-                )));
-            }
-        }
-    }
-    let index_codecs = codecs_json(&index_codecs);
-    let index_range = match sharding
-        .configuration
-        .get("index_location")
-        .and_then(|v| v.as_str())
-    {
-        None | Some("end") => ByteRange::Suffix(index_size),
-        Some("start") => ByteRange::FromStart(0, Some(index_size)),
-        Some(other) => return Err(invalid(format!("unknown shard index_location '{other}'"))),
-    };
-    let mut index_shape: Vec<i64> = per_shard.iter().map(|&n| n as i64).collect();
-    index_shape.push(2);
-
-    let storage = array.storage();
     let shard_count: usize = shard_grid.iter().map(|&n| n as usize).product();
     let total: usize = inner_grid.iter().map(|&n| n as usize).product();
     let reads = (0..shard_count).map(|linear_shard| {
         let shard = unravel(linear_shard as u64, &shard_grid);
-        let key = array.chunk_key(&shard);
-        let (storage, index_codecs, index_shape, per_shard) = (
-            Arc::clone(&storage),
-            &index_codecs,
-            &index_shape,
-            &per_shard,
-        );
-        let invalid = &invalid;
+        let (per_shard, invalid) = (&per_shard, &invalid);
         async move {
-            let encoded = storage
-                .get_partial(&key, index_range)
-                .await
-                .map_err(|e| invalid(format!("cannot read shard {shard:?}'s index: {e}")))?;
-            // A shard never written holds only fill.
-            let Some(encoded) = encoded else {
-                return Ok(Vec::new());
-            };
-            let index = decode_chunk(
-                index_codecs,
-                &encoded,
-                index_shape,
-                BandDataType::UInt64,
-                None,
-            )
-            .map_err(|e| invalid(format!("shard {shard:?} has a bad index: {e}")))?;
-            let entries: Vec<u64> = index
-                .as_slice()
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|b| u64::from_le_bytes(*b))
-                .collect();
+            // A cache of its own: zarrs locks the cache while it reads an
+            // index, so shards sharing one would be read one at a time.
+            let index = AsyncArrayShardedReadableExtCache::new(array);
             let mut out = Vec::new();
             let mut local = vec![0u64; shard.len()];
             loop {
@@ -602,21 +535,26 @@ async fn read_shard_ranges(
                     .map(|((&s, &n), &l)| s * n + l)
                     .collect();
                 if inner.iter().zip(inner_grid).all(|(&i, &n)| i < n) {
-                    let entry = row_major_index(&local, per_shard);
-                    let (offset, size) = (entries[2 * entry], entries[2 * entry + 1]);
-                    let range = if offset == u64::MAX && size == u64::MAX {
-                        None
-                    } else if offset
-                        .checked_add(size)
-                        .is_none_or(|end| end > i64::MAX as u64)
-                    {
-                        return Err(invalid(format!(
-                            "shard {shard:?} indexes inner chunk {inner:?} at offset {offset} \
-                             size {size}, past any object"
-                        )));
-                    } else {
-                        Some((offset, size))
-                    };
+                    // `None` for an inner chunk the shard leaves out, and for
+                    // every one of a shard never written.
+                    let range = array
+                        .async_subchunk_byte_range(&index, &inner)
+                        .await
+                        .map_err(|e| invalid(format!("cannot read shard {shard:?}'s index: {e}")))?
+                        .map(|range| match range {
+                            ByteRange::FromStart(offset, Some(size))
+                                if offset
+                                    .checked_add(size)
+                                    .is_some_and(|end| end <= i64::MAX as u64) =>
+                            {
+                                Ok((offset, size))
+                            }
+                            other => Err(invalid(format!(
+                                "shard {shard:?} indexes inner chunk {inner:?} at {other}, past \
+                                 any object"
+                            ))),
+                        })
+                        .transpose()?;
                     out.push((row_major_index(&inner, inner_grid), range));
                 }
                 if !advance_chunk_indices(&mut local, per_shard) {
@@ -1709,6 +1647,20 @@ mod tests {
             .build(store.clone(), "/sharded")
             .unwrap();
         sharded.store_metadata().unwrap();
+        // The same with each shard's index at its start.
+        let index_first = ArrayBuilder::new(vec![4u64, 6], vec![4u64, 4], data_type::uint8(), 99u8)
+            .dimension_names(Some(["y", "x"]))
+            .array_to_bytes_codec(
+                zarrs::array::codec::ShardingCodecBuilder::new(
+                    vec![std::num::NonZeroU64::new(2).unwrap(); 2],
+                    &data_type::uint8(),
+                )
+                .index_location(zarrs::array::codec::ShardingIndexLocation::Start)
+                .build_arc(),
+            )
+            .build(store.clone(), "/index_first")
+            .unwrap();
+        index_first.store_metadata().unwrap();
         // Sharded with gzip over the whole shard: rows are whole 4 x 4
         // shards (grid 1 x 2).
         let wrapped = ArrayBuilder::new(vec![4u64, 6], vec![4u64, 4], data_type::uint8(), 99u8)
@@ -1741,6 +1693,9 @@ mod tests {
         sharded
             .store_array_subset(&region, written.clone())
             .unwrap();
+        index_first
+            .store_array_subset(&region, written.clone())
+            .unwrap();
         wrapped
             .store_array_subset(&region, written.clone())
             .unwrap();
@@ -1760,6 +1715,7 @@ mod tests {
         );
         for (name, chunk_shape, sharded) in [
             ("sharded", [2usize, 2], true),
+            ("index_first", [2, 2], true),
             ("wrapped", [4, 4], false),
             ("plain", [3, 4], false),
         ] {
