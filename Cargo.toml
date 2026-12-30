@@ -121,11 +121,11 @@ geo-types = "0.7.17"
 geojson = "1.0.0"
 geos = { version = "11.1.1", features = ["geo", "v3_12_0"] }
 glam = "0.34.1"
-libmimalloc-sys = { version = "0.1", default-features = false }
+libmimalloc-sys = { version = "3.7", default-features = false }
 log = "^0.4"
 libloading = "0.9"
 lru = "0.19"
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 object_store = { version = "0.13.2", default-features = false }
 once_cell = "1.20"
