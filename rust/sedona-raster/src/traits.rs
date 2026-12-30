@@ -409,13 +409,16 @@ pub trait BandRef {
     }
 
     /// The band's chunk reference — where its encoded bytes live. None for
-    /// in-memory bands, whose `data` buffer is authoritative.
+    /// in-memory bands, whose `data` buffer is authoritative, and for a chunk
+    /// its writer left out: a band with standard `codecs`, a `fill_value` and
+    /// no `data`, which loads as all fill.
     fn chunk(&self) -> Option<BandChunk<'_>> {
         None
     }
 
     /// One pixel of `data_type`, little-endian, that a missing chunk holds.
-    /// None falls back to `nodata`.
+    /// With None, inner chunks missing from a shard read as zero, and a
+    /// missing chunk is an error. Independent of `nodata`.
     fn fill_value(&self) -> Option<&[u8]> {
         None
     }

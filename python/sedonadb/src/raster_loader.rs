@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use pyo3::{
     pyclass, pyfunction, pymethods,
-    types::{PyAnyMethods, PyBytes, PyBytesMethods, PyList, PyListMethods},
+    types::{PyAnyMethods, PyBytes, PyBytesMethods, PyDict, PyList, PyListMethods},
     Py, PyAny, Python,
 };
 use sedona_raster::{
@@ -211,11 +211,19 @@ pub struct PyRasterLoadRequest {
 
 #[pymethods]
 impl PyRasterLoadRequest {
-    /// The first codec's configuration, as a `dict`.
+    /// The first codec's configuration, as a `dict`: empty when the codec is
+    /// a bare name or has none.
     #[getter]
     fn codec_configuration<'py>(&self, py: Python<'py>) -> pyo3::PyResult<pyo3::Bound<'py, PyAny>> {
         let codecs = py.import("json")?.call_method1("loads", (&self.codecs,))?;
-        codecs.get_item(0)?.get_item("configuration")
+        let codec = codecs.get_item(0)?;
+        if codec.is_instance_of::<PyDict>() {
+            let configuration = codec.call_method1("get", ("configuration",))?;
+            if !configuration.is_none() {
+                return Ok(configuration);
+            }
+        }
+        Ok(PyDict::new(py).into_any())
     }
 
     fn __repr__(&self) -> String {

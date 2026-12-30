@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 use arrow_schema::{DataType, Field};
-use datafusion_common::error::Result;
+use datafusion_common::{error::Result, plan_err};
 use sedona_common::{sedona_internal_datafusion_err, sedona_internal_err};
 use serde_json::Value;
 use std::fmt::{Debug, Display};
@@ -202,8 +202,10 @@ impl SedonaType {
             if extension.storage_type == *RASTER_DATATYPE {
                 Ok(RASTER)
             } else {
-                sedona_internal_err!(
-                    "Extension type sedona.raster has unexpected storage type: {}",
+                plan_err!(
+                    "This raster column does not have the raster layout this version of SedonaDB \
+                     reads. It was probably written by another version: read it with that version, \
+                     or create it again from its source. Its storage type is {}",
                     extension.storage_type
                 )
             }
@@ -875,6 +877,14 @@ mod tests {
                 .message()
                 .contains("Unsupported edges value")
         );
+    }
+
+    #[test]
+    fn raster_of_another_layout_asks_for_it_to_be_created_again() {
+        let other = ExtensionType::new("sedona.raster", DataType::Binary, None);
+        let err = SedonaType::from_extension_type(other).unwrap_err();
+        assert!(!err.to_string().contains("internal error"), "{err}");
+        assert!(err.message().contains("create it again"), "{err}");
     }
 
     /// An extension name this crate has no built-in support for -- a

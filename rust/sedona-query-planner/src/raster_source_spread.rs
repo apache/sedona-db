@@ -47,7 +47,7 @@ use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
 use sedona_common::sedona_internal_datafusion_err;
 use sedona_raster::array::RasterStructArray;
-use sedona_raster::chunk::{BandChunk, parse_codecs};
+use sedona_raster::chunk::BandChunk;
 
 /// The spread of a loading node's `input` by raster source: the plan to
 /// hash (`input` itself, or what the planner's own repartitioning below the
@@ -189,16 +189,15 @@ impl RasterSourceKeyExpr {
         let mut out = Vec::with_capacity(rasters.len());
         let mut without_source = 0u64;
         // Raster rows arrive in runs (a join emits a raster's matches
-        // together), so reuse the previous hash when the pointer repeats
-        // rather than parsing its codecs again.
-        let mut last: Option<((BandChunk, Option<&str>), u64)> = None;
+        // together), so reuse the previous hash when the chunk repeats.
+        let mut last: Option<(BandChunk, u64)> = None;
         for i in 0..rasters.len() {
             let key = match rasters.first_outdb_band_chunk(i) {
-                Some(pointer) => match last {
-                    Some((prev, hash)) if prev == pointer => Some(hash),
+                Some((chunk, _)) => match last {
+                    Some((prev, hash)) if prev == chunk => Some(hash),
                     _ => {
-                        let hash = source_hash(pointer.0, pointer.1);
-                        last = Some((pointer, hash));
+                        let hash = source_hash(chunk);
+                        last = Some((chunk, hash));
                         Some(hash)
                     }
                 },
@@ -225,21 +224,12 @@ impl RasterSourceKeyExpr {
     }
 }
 
-/// Hash of what a band reads: its chunk's location and, from its codecs, a
-/// `chunk` configuration naming a chunk inside the object (unparsable
-/// codecs are left for the loader to reject; they key on the location).
-fn source_hash(chunk: BandChunk, codecs: Option<&str>) -> u64 {
+/// Hash of what a band reads: its chunk's location.
+fn source_hash(chunk: BandChunk) -> u64 {
     let mut hasher = DefaultHasher::new();
     chunk.uri.hash(&mut hasher);
     chunk.offset.hash(&mut hasher);
     chunk.size.hash(&mut hasher);
-    if let Some(Ok(codecs)) = codecs.map(parse_codecs) {
-        for codec in codecs {
-            if let Some(position) = codec.configuration.get("chunk") {
-                position.to_string().hash(&mut hasher);
-            }
-        }
-    }
     hasher.finish()
 }
 
@@ -418,15 +408,10 @@ mod tests {
 
     #[test]
     fn raster_source_key_groups_rows_by_file_and_spreads_rows_without_one() {
-        // Rows 0-3 and 6-11 are OutDb, rows 4-5 InDb (row 5 loaded from
+        // Rows 0-3 and 6-9 are OutDb, rows 4-5 InDb (row 5 loaded from
         // a.tif, which it keeps as provenance); then a null raster and a
         // raster without bands.
         let gdal = |band: i64| Some(gdal_codecs(band));
-        let zarr = |chunk: &str| {
-            Some(format!(
-                r#"[{{"configuration":{{"array":"t","chunk":{chunk}}},"name":"sedona.zarr"}}]"#
-            ))
-        };
         let whole = |uri| Some(BandChunk::whole_object(uri));
         let range = |offset| {
             Some(BandChunk {
@@ -435,7 +420,7 @@ mod tests {
                 ..BandChunk::whole_object("s3://b/r.bin")
             })
         };
-        let mut b = RasterBuilder::new(14);
+        let mut b = RasterBuilder::new(12);
         for (chunk, codecs, loaded) in [
             (whole("s3://b/a.tif"), gdal(1), false),
             (whole("s3://b/a.tif"), gdal(2), false),
@@ -443,11 +428,9 @@ mod tests {
             (whole("s3://b/a.tif"), gdal(1), false),
             (None, None, true),
             (whole("s3://b/a.tif"), gdal(1), true),
-            (whole("s3://b/x.zarr"), zarr("[0,0]"), false),
-            (whole("s3://b/x.zarr"), zarr("[0,1]"), false),
             (range(0), None, false),
             (range(8), None, false),
-            (whole("s3://b/x.zarr"), zarr("[0,0]"), false),
+            (range(0), None, false),
             (whole("s3://b/a.tif"), Some("not json".to_string()), false),
         ] {
             b.start_raster_nd(&[0.0, 1.0, 0.0, 0.0, 0.0, -1.0], &["y", "x"], &[2, 2], None)
@@ -475,7 +458,7 @@ mod tests {
         let batch = RecordBatch::try_new(Arc::new(schema.clone()), vec![rasters]).unwrap();
         let key = RasterSourceKeyExpr::new(col("rast", &schema).unwrap());
         assert!(key.is_volatile_node());
-        let keys = key.evaluate(&batch).unwrap().into_array(14).unwrap();
+        let keys = key.evaluate(&batch).unwrap().into_array(12).unwrap();
         let keys = keys
             .as_any()
             .downcast_ref::<UInt64Array>()
@@ -487,16 +470,14 @@ mod tests {
         assert_eq!(keys[0], keys[1]);
         assert_eq!(keys[0], keys[3]);
         assert_ne!(keys[0], keys[2]);
-        // A codec's `chunk` configuration and a byte range each name a
-        // different source within one object.
+        // Each byte range of one object is its own source.
         assert_ne!(keys[6], keys[7]);
-        assert_eq!(keys[6], keys[10]);
-        assert_ne!(keys[8], keys[9]);
-        // Codecs that do not parse key on the location alone.
-        assert_eq!(keys[0], keys[11]);
+        assert_eq!(keys[6], keys[8]);
+        // Codecs that do not parse are left for the loader to reject.
+        assert_eq!(keys[0], keys[9]);
         // Rows with nothing to load draw consecutive counter values, one
         // batch at a time, even when they carry a chunk.
-        let mut fallback = vec![keys[4], keys[5], keys[12], keys[13]];
+        let mut fallback = vec![keys[4], keys[5], keys[10], keys[11]];
         fallback.sort();
         assert_eq!(fallback, (fallback[0]..fallback[0] + 4).collect::<Vec<_>>());
         // A sliced batch reads its own rows, and an empty one yields no keys.

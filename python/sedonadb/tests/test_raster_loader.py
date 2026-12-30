@@ -96,6 +96,24 @@ def test_py_raster_loader_registration(tmp_path):
     assert req.data_type.name == "uint8"
 
 
+def test_codec_without_a_configuration_reaches_the_loader_as_an_empty_dict(tmp_path):
+    path = tmp_path / "chunk.bin"
+    path.write_bytes(b"encoded chunk")
+    for codecs in (
+        '["test_codec"]',
+        '[{"name":"test_codec"}]',
+        '[{"configuration":null,"name":"test_codec"}]',
+    ):
+        loader = MockRasterLoader(name="test_codec")
+        sd = sedonadb.connect()
+        sd.register(loader)
+        raster = Raster.lazy(path.as_uri(), (4, 4), "uint8", codecs=codecs)
+        df = sd.create_data_frame(pa.table({"raster": raster._array}))
+        df.select(raster=df.raster.funcs.rs_ensureloaded()).to_arrow_table()
+        ((req, _),) = loader._load_calls
+        assert req.codec_configuration == {}
+
+
 def test_rs_ensureloaded_input_is_partitioned_by_raster_source(tmp_path):
     """A small catalog's rows are hash-partitioned by raster source under the
     split that feeds rs_ensureloaded, so loading is not confined to the

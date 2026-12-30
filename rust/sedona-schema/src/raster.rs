@@ -83,9 +83,13 @@ impl RasterSchema {
     ///   bytes to produce the band's buffer (e.g.
     ///   `[{"name":"sedona.gdal","configuration":{"band":1}}]`).
     /// - `chunk` is the one chunk reference (see [`Self::chunk_type`]). A null
-    ///   `chunk` means the band is in-memory and `data` is authoritative.
+    ///   `chunk` means the band is in-memory and `data` is authoritative, or,
+    ///   when the band has standard `codecs`, a `fill_value` and no `data`,
+    ///   that the writer left the chunk out and it loads as all fill.
     /// - `fill_value` is one pixel of `data_type`, little-endian, that a
-    ///   missing chunk holds. Null falls back to `nodata`.
+    ///   missing chunk holds. When null, inner chunks missing from a shard
+    ///   read as zero, and a missing chunk is an error. Independent of
+    ///   `nodata`.
     ///
     /// `data` is the decoded buffer. A band with a `chunk` may also carry
     /// `data` after loading; that `data` is a cache of the decoded chunk.
