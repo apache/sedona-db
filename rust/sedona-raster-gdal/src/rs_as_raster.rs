@@ -48,8 +48,8 @@ use sedona_schema::datatypes::{RASTER, SedonaType};
 use sedona_schema::matchers::ArgMatcher;
 use sedona_schema::raster::BandDataType;
 
-use crate::gdal_common::{band_data_type_to_gdal, with_gdal};
-use crate::gdal_dataset_provider::{configure_thread_local_options, thread_local_provider};
+use crate::gdal_common::{band_data_type_to_gdal, raster_ref_to_gdal_empty, with_gdal};
+use crate::gdal_dataset_provider::configure_thread_local_options;
 use crate::utils::Grid;
 
 pub fn rs_as_raster_udf() -> SedonaScalarUDF {
@@ -490,11 +490,10 @@ fn as_raster(
         .set_geo_transform(&out_transform)
         .context("Failed to set geotransform")?;
 
-    let provider = thread_local_provider(gdal).context("Failed to init GDAL provider")?;
-    let ref_raster_ds = provider
-        .raster_ref_to_gdal(reference_raster)
+    // Only the reference's CRS is needed, not its bands.
+    let ref_raster_ds = raster_ref_to_gdal_empty(gdal, reference_raster)
         .context("Failed to create GDAL dataset")?;
-    if let Ok(srs) = ref_raster_ds.as_dataset().spatial_ref() {
+    if let Ok(srs) = ref_raster_ds.spatial_ref() {
         out_dataset
             .set_spatial_ref(&srs)
             .context("Failed to set spatial reference")?;

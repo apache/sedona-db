@@ -33,7 +33,7 @@ kernels:
 - `skewX`, `skewY`: geotransform skew terms
 - `srid`: raster SRID if available, otherwise `0`
 - `numSampleDimensions`: band count
-- `tileWidth`, `tileHeight`: GDAL block size derived tile dimensions
+- `tileWidth`, `tileHeight`: GDAL block size derived tile dimensions, or the raster's own dimensions when a band is a single stored tile or chunk of its file
 
 For rasters with no bands, `tileWidth` and `tileHeight` are `0`.
 

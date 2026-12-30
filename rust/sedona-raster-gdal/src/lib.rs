@@ -45,6 +45,7 @@ mod rs_reproject_match;
 mod rs_resample;
 mod rs_tile;
 mod rs_zonal_stats;
+mod tiff_tiles;
 mod utils;
 
 // Re-export main dataset conversion functions
@@ -54,7 +55,7 @@ pub use gdal_common::{
     GdalBandLayout, GdalBandPlan, band_data_type_to_gdal, bytes_to_f64, gdal_to_band_data_type,
     gdal_type_byte_size, nodata_bytes_to_f64,
 };
-pub use raster_loader::{GDAL_FORMAT, GdalLoader};
+pub use raster_loader::GdalLoader;
 pub use rs_as_geotiff::rs_as_geotiff_udf;
 pub use rs_as_raster::rs_as_raster_udf;
 pub use rs_clip::rs_clip_udf;

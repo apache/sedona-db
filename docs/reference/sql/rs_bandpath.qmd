@@ -28,7 +28,9 @@ kernels:
 ## Description
 
 Primarily used with out-db rasters, where only raster path and geo-referencing
-metadata are stored in the database.
+metadata are stored in the database. Returns NULL for a band whose pixels are
+stored in the raster, and for a band that names no file, such as a chunk its
+Zarr store leaves out.
 
 ## Examples
 
