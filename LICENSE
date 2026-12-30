@@ -383,6 +383,8 @@ c/sedona-libgpuspatial/libgpuspatial/test/relate_linestring_test.cu (contains te
 c/sedona-libgpuspatial/libgpuspatial/test/relate_point_test.cu (contains test cases from https://github.com/locationtech/jts)
 c/sedona-libgpuspatial/libgpuspatial/test/relate_polygon_test.cu (contains test cases from https://github.com/locationtech/jts)
 
+License text for the files listed above:
+
 Copyright (c) 2016 Vivid Solutions.
 Copyright (c) 2022, 2024 Martin Davis.
 Copyright (c) 2007, Eclipse Foundation, Inc. and its licensors.
