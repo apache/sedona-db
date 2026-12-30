@@ -14,6 +14,11 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+
+// Some test inputs in this file are from the test suite of the JTS Topology Suite
+// (https://github.com/locationtech/jts), used under the Eclipse Distribution
+// License 1.0. See the LICENSE file at the root of this repository.
+
 #define GPUSPATIAL_RELATE_TEST
 #include "test_common.hpp"
 

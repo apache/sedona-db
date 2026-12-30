@@ -14,6 +14,11 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+
+// Some test inputs in this file are from the test suite of the JTS Topology Suite
+// (https://github.com/locationtech/jts), used under the Eclipse Distribution
+// License 1.0. See the LICENSE file at the root of this repository.
+
 #define GPUSPATIAL_RELATE_TEST
 #include "test_common.hpp"
 
@@ -188,14 +193,16 @@ TEST(RelateGeometryCollectionTest, GeometryCollectionChildPolygonInPass2) {
   TestRelateGC(poly, gc, {Predicate::kIntersects});
 }
 
-TEST(RelateGeometryCollectionTest, GeosGeometryCollectionTestSuite) {
+TEST(RelateGeometryCollectionTest, JtsGeometryCollectionTestSuite) {
   struct TestCase {
     std::string name;
     std::string wkt_a;
     std::string wkt_b;
   };
 
-  // Test cases adapted from GEOS RelateNGGC test suite and GeometryCollection edge cases
+  // Test cases from the JTS RelateNGGCTest unit tests, named after the JTS test method.
+  // The testAdjPolygons cases use the wktAdjacentPolys constant of that class. The last
+  // four cases (testGCContained... and testTwoGCs...) are our own edge cases.
   std::vector<TestCase> cases = {
       {"testMP_GLP_GEOS1027",
        "MULTIPOLYGON (((0 0, 3 0, 3 3, 0 3, 0 0)))",
@@ -260,7 +267,7 @@ TEST(RelateGeometryCollectionTest, GeosGeometryCollectionTestSuite) {
       {"testPolygonContainingLineInBoundary",
        "POLYGON ((0 0, 0 10, 10 10, 10 0, 0 0))",
        "GEOMETRYCOLLECTION (POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0)), LINESTRING (0 2, 0 5))"},
-      {"testPolygonContainingBentLineInBoundary",
+      {"testPolygonContainingLineInBoundaryAndInterior",
        "POLYGON ((0 0, 0 10, 10 10, 10 0, 0 0))",
        "GEOMETRYCOLLECTION (POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0)), LINESTRING (0 2, 0 5, 5 5))"},
       {"testGCContainedPolygonWithDistantPoint",
