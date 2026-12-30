@@ -18,8 +18,8 @@
 //! End-to-end fixture test: build a small Zarr group on disk with the
 //! `zarrs` crate, then read it back through `read_all` and
 //! verify the resulting raster `StructArray`. The loader always emits
-//! OutDb-style rows (empty `data`, populated `outdb_uri`), so these
-//! tests assert on metadata and chunk-anchor URIs rather than pixel
+//! OutDb-style rows (empty `data`, populated `chunk` and `codecs`), so
+//! these tests assert on metadata and band pointers rather than pixel
 //! bytes. Pixel-byte coverage lives in the loader's unit tests against
 //! `retrieve_chunk_bytes`.
 
@@ -178,7 +178,7 @@ async fn discovers_child_arrays_from_consolidated_metadata() {
 }
 
 #[tokio::test]
-async fn round_trip_emits_one_row_per_chunk_position_with_outdb_anchors() {
+async fn round_trip_emits_one_native_chunk_row_per_chunk_position() {
     let tmp = build_fixture();
     let uri = format!("file://{}", tmp.path().display());
     let arr = read_all(&uri, None).await.unwrap();
@@ -206,14 +206,16 @@ async fn round_trip_emits_one_row_per_chunk_position_with_outdb_anchors() {
         !pressure.is_indb(),
         "loader emits OutDb rows — is_indb() must be false"
     );
-    assert_eq!(pressure.outdb_format(), Some("zarr"));
-    let anchor = pressure.outdb_uri().expect("outdb_uri set");
-    // Anchor is the group URI verbatim plus a fragment carrying array
-    // path + chunk indices. No `zarr://` prefix.
-    assert!(anchor.starts_with("file://"), "got: {anchor}");
-    assert!(!anchor.starts_with("zarr://"), "got: {anchor}");
-    assert!(anchor.contains("#array=pressure"), "got: {anchor}");
-    assert!(anchor.contains("&chunk=0,0,0"), "got: {anchor}");
+    // A native chunk reference: `chunk.uri` is the chunk's object, the
+    // whole of it, decoded with the array's own codecs and fill value.
+    let chunk = pressure.chunk().unwrap();
+    assert_eq!(chunk.uri, Some(format!("{uri}/pressure/c/0/0/0").as_str()));
+    assert_eq!((chunk.offset, chunk.size), (None, None));
+    assert_eq!(
+        pressure.codecs(),
+        Some(r#"[{"configuration":{"endian":"little"},"name":"bytes"}]"#)
+    );
+    assert_eq!(pressure.fill_value(), Some([0u8].as_slice()));
 
     // Last row corresponds to chunk (t=1, y=1, x=1). Anchor + transform
     // both reflect the translation.
@@ -222,9 +224,10 @@ async fn round_trip_emits_one_row_per_chunk_position_with_outdb_anchors() {
     assert_eq!(last_transform[0], 100.0 + 2.0); // x_off = 2
     assert_eq!(last_transform[3], 200.0 - 2.0); // y_off = 2, sy = -1
     let temp = last.band(1).unwrap();
-    let anchor = temp.outdb_uri().expect("outdb_uri set");
-    assert!(anchor.contains("#array=temperature"), "got: {anchor}");
-    assert!(anchor.contains("&chunk=1,1,1"), "got: {anchor}");
+    assert_eq!(
+        temp.chunk().unwrap().uri,
+        Some(format!("{uri}/temperature/c/1/1/1").as_str())
+    );
 }
 
 #[tokio::test]
@@ -408,10 +411,13 @@ async fn falls_back_to_array_dimensions_attribute() {
     assert_eq!(rasters.len(), 2);
     let r0 = rasters.get(0).unwrap();
     let band = r0.band(0).unwrap();
-    // Anchor URI populated even though the array used the v2 dim-name
+    // Chunk populated even though the array used the v2 dim-name
     // fallback — proves the fallback feeds the rest of the pipeline.
-    assert_eq!(band.outdb_format(), Some("zarr"));
-    assert!(band.outdb_uri().unwrap().contains("#array=temperature"));
+    assert_eq!(
+        band.chunk().unwrap().uri,
+        Some(format!("{uri}/temperature/c/0/0").as_str())
+    );
+    assert!(band.codecs().is_some());
 }
 
 #[tokio::test]

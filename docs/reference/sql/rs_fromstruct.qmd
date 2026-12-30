@@ -1,0 +1,51 @@
+---
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+title: RS_FromStruct
+description: >
+  Turns a plain struct with the stored raster shape into a raster. This is how
+  a raster column stored in a table format with no raster type, such as Parquet
+  or Iceberg, becomes a raster again.
+kernels:
+  - returns: raster
+    args:
+    - name: struct
+      type: struct
+      description: >
+        A struct with the fields RS_AsStruct writes. Fields are matched by name,
+        strings and binaries may be any Arrow string or binary type, and extra
+        nullable fields (such as a footprint) are ignored.
+---
+
+## Description
+
+The struct's shape is checked when the query is planned: a struct missing a
+field, or with a field of the wrong type, is an error that names the field.
+Each row is checked when it is read, so a row that breaks a rule a table
+cannot enforce (a null transform, a band chunk with neither a uri nor inline
+bytes) is an error that names the row.
+
+A band stored inline with the `bytes` codec, as RS_AsStruct stores a raster's
+in-memory bands, is in memory again without a copy. Any other band is decoded
+from its chunk when a function needs its pixels.
+
+## Examples
+
+```sql
+SELECT RS_Width(RS_FromStruct(RS_AsStruct(RS_Example())));
+```

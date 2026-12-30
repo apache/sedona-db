@@ -1,0 +1,42 @@
+---
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+title: RS_AsStruct
+description: >
+  Returns a raster as the plain struct a table stores it as, for writing to a
+  table format with no raster type, such as Parquet or Iceberg. RS_FromStruct
+  turns the struct back into a raster.
+kernels:
+  - returns: struct
+    args: [raster]
+---
+
+## Description
+
+The struct has the raster's fields except each band's decoded pixel buffer,
+which is never stored. A band whose pixels exist only in memory, such as the
+output of a raster function, stores them inline in its chunk with the `bytes`
+codec. A band that points at an object keeps its chunk as it is. The band's
+`data_type` is stored as a 32-bit signed integer, since table formats such as
+Iceberg have no unsigned integers.
+
+## Examples
+
+```sql
+SELECT RS_AsStruct(RS_Example());
+```

@@ -38,7 +38,6 @@ async-trait = { workspace = true }
 datafusion-common = { workspace = true }
 futures = { workspace = true }
 log = { workspace = true }
-lru = { workspace = true }
 object_store = { workspace = true, features = ["aws", "fs", "http"] }
 sedona-common = { workspace = true }
 sedona-raster = { workspace = true }
@@ -51,7 +50,6 @@ zarrs_object_store = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }
-criterion = { workspace = true }
 datafusion-execution = { workspace = true }
 object_store = { workspace = true, features = ["aws", "http"] }
 sedona-testing = { workspace = true }
@@ -61,11 +59,3 @@ tower-http = { workspace = true, features = ["fs"] }
 # Test fixtures write Zarr groups to a temp dir; the loader itself
 # reads everything through object_store, so this is dev-only.
 zarrs_filesystem = { workspace = true }
-
-[[bench]]
-name = "zarr_loader"
-harness = false
-
-[[bench]]
-name = "zarr_io_concurrency"
-harness = false

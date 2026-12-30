@@ -28,6 +28,7 @@ pub mod fetch_limits;
 pub mod geo_transform;
 pub mod io_budget;
 pub mod raster_loader;
+pub mod raster_struct;
 pub mod size;
 pub mod traits;
 pub mod view_entries;
