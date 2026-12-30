@@ -202,8 +202,9 @@
 
 ------------------------------------------------------------------------------------
 This product bundles various third-party components under other open source licenses.
-This section summarizes those components and their licenses. See licenses/
-for text of these licenses.
+This section summarizes those components and their licenses. The text of each license
+other than the Apache License 2.0 is in the header of the listed file, unless it is
+reproduced in this section or the entry says where it is.
 
 Apache 2.0 License
 --------------------------------------
@@ -213,35 +214,160 @@ c/sedona-geoarrow-c/src/nanoarrow (vendored from https://github.com/apache/arrow
 c/sedona-s2geography/s2geography (submodule from https://github.com/paleolimbot/s2geography)
 c/sedona-s2geography/s2geometry (submodule from https://github.com/google/s2geometry)
 rust/sedona-geo-generic-alg (ported and contains copied code from https://github.com/georust/geo)
+c/sedona-proj/src/proj.rs (ported and contains copied code from https://github.com/georust/proj)
+rust/sedona-geoparquet/src/metadata.rs (ported and contains copied code from https://github.com/geoarrow/geoarrow-rs)
+rust/sedona-spatial-join/src/utils/join_utils.rs (contains copied code from https://github.com/apache/datafusion)
+rust/sedona-spatial-join/src/utils/once_fut.rs (contains copied code from https://github.com/apache/datafusion)
+rust/sedona-query-planner/src/spatial_join_physical_planner.rs (contains copied code from https://github.com/apache/datafusion)
+sedona-cli (ported and contains copied code from https://github.com/apache/datafusion)
+python/sedonadb/src/runtime.rs (contains copied code from https://github.com/apache/datafusion-python)
 c/sedona-libgpuspatial/libgpuspatial/cmake/thirdparty/get_nanoarrow.cmake (vendored from https://github.com/rapidsai/cudf)
+c/sedona-libgpuspatial/libgpuspatial/cmake/thirdparty/get_geoarrow.cmake (adapted from get_nanoarrow.cmake, vendored from https://github.com/rapidsai/cudf)
 c/sedona-libgpuspatial/libgpuspatial/cmake/thirdparty/get_rmm.cmake (vendored from https://github.com/rapidsai/cudf)
 c/sedona-libgpuspatial/libgpuspatial/cmake/RAPIDS.cmake (vendored from https://github.com/rapidsai/rapids-cmake)
 c/sedona-libgpuspatial/libgpuspatial/cmake/rapids_config.cmake (vendored from https://github.com/rapidsai/rapids-logger)
-c/sedona-libgpuspatial/libgpuspatial/include/gpuspatial/utils/floating_point.h (ported and contains copied code from https://github.com/rapidsai/cuspatial)
+c/sedona-libgpuspatial/libgpuspatial/include/gpuspatial/utils/floating_point.hpp (ported and contains copied code from https://github.com/rapidsai/cuspatial)
+c/sedona-libgpuspatial/libgpuspatial/include/gpuspatial/geom/polygon.hpp (contains copied code from https://github.com/rapidsai/cuspatial)
+c/sedona-libgpuspatial/libgpuspatial/include/gpuspatial/utils/logger.hpp (ported and contains copied code from https://github.com/rapidsai/rmm)
+c/sedona-libgpuspatial/libgpuspatial/src/rt/shaders/ray_params.cuh (contains copied code from https://github.com/mmp/pbrt-v4)
 
 
 
 MIT License
 --------------------------------------
 
-c/sedona-tg/src/tg (vendored from https://github.com/tidwall/tg)
-c/sedona-libgpuspatial/libgpuspatial/include/gpuspatial/utils/doubledouble.h (ported and contains copied code from https://github.com/WarrenWeckesser/doubledouble)
-c/sedona-libgpuspatial/libgpuspatial/include/gpuspatial/utils/morton_code.h (ported and contains copied code from https://github.com/ToruNiina/lbvh)
-c/sedona-libgpuspatial/libgpuspatial/test/geoarrow_geos (vendored from https://github.com/geoarrow/geoarrow-c-geos)
+c/sedona-tg/src/tg (vendored from https://github.com/tidwall/tg; license text below)
+c/sedona-gdal/src (ported and contains copied code from https://github.com/georust/gdal; license text below)
+rust/sedona-raster/src/geo_transform.rs (ported and contains copied code from https://github.com/georust/gdal; license text below)
+c/sedona-libgpuspatial/libgpuspatial/include/gpuspatial/utils/doubledouble.hpp (ported and contains copied code from https://github.com/WarrenWeckesser/doubledouble, which includes code derived from https://github.com/sukop/doubledouble and from the Boost math library under the further notices in the file header)
+c/sedona-libgpuspatial/libgpuspatial/include/gpuspatial/utils/morton_code.hpp (ported and contains copied code from https://github.com/ToruNiina/lbvh)
+c/sedona-s2geography/s2geography/cmake/modules/Finds2.cmake (in the s2geography submodule)
+docs/overrides/partials (contains copied code from https://github.com/squidfunk/mkdocs-material; license text in docs/overrides/partials/header.html)
+r/sedonadb/R/dataframe.R (contains copied code from https://github.com/r-lib/cli; license text below)
+
+License text for c/sedona-tg/src/tg:
+
+Copyright (c) 2023 Joshua J Baker
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+License text for c/sedona-gdal/src and rust/sedona-raster/src/geo_transform.rs:
+
+The MIT License (MIT)
+
+Copyright (c) 2014 Alex Morega
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+License text for the code from https://github.com/r-lib/cli in r/sedonadb/R/dataframe.R:
+
+MIT License
+
+Copyright (c) 2025 cli authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 
 Zlib License
 --------------------------------------
 
-c/sedona-libgpuspatial/libgpuspatial/include/gpuspatial/utils/thread_pool.h (ported and contains copied code from https://github.com/progschj/ThreadPool)
+c/sedona-libgpuspatial/libgpuspatial/include/gpuspatial/utils/thread_pool.hpp (ported and contains copied code from https://github.com/progschj/ThreadPool)
 
 
 POSTGRESQL LICENSE
 --------------------------------------
 
-c/sedona-libgpuspatial/libgpuspatial/include/gpuspatial/relate/relate.cuh (contains copied code from https://github.com/heterodb/pg-strom)
+c/sedona-libgpuspatial/libgpuspatial/include/gpuspatial/relate/relate.hpp (contains copied code from https://github.com/heterodb/pg-strom)
 
 
-NVIDIA SAMPLE CODE LICENSE
+Public Domain
 --------------------------------------
+
+r/sedonadb/R/zzz.R (contains copied code from https://github.com/r-lib/vctrs, released under the Unlicense, https://unlicense.org)
+r/sedonadb/inst/files (Natural Earth data, https://www.naturalearthdata.com, copied or converted from https://github.com/geoarrow/geoarrow-data)
+c/sedona-libgpuspatial/libgpuspatial/test/data/countries/natural-earth_countries_geo.parquet (Natural Earth data, https://www.naturalearthdata.com, copied from https://github.com/geoarrow/geoarrow-data)
+
+
+BSD 3-Clause License
+--------------------------------------
+
+License text for the file listed below:
+
+Copyright (c) 2013-2025, NVIDIA CORPORATION. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+* Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+* Neither the name of NVIDIA CORPORATION nor the names of its
+contributors may be used to endorse or promote products derived
+from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 c/sedona-libgpuspatial/libgpuspatial/cmake/nvcuda_compile_module.cmake (contains copied code from https://github.com/NVIDIA/OptiX_Apps)
