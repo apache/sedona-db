@@ -27,6 +27,7 @@ pub fn default_file_format_factories() -> Vec<Arc<dyn FileFormatFactory>> {
     vec![
         Arc::new(GdalRasterFileFormatFactory::new("tif")),
         Arc::new(GdalRasterFileFormatFactory::new("tiff")),
+        Arc::new(GdalRasterFileFormatFactory::new("mrf")),
     ]
 }
 
@@ -54,11 +55,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_file_formats_include_tiff_extensions() {
+    fn default_file_formats_include_tiff_and_mrf_extensions() {
         let extensions: Vec<_> = default_file_format_factories()
             .into_iter()
             .map(|factory| factory.get_ext())
             .collect();
-        assert_eq!(extensions, ["tif", "tiff"]);
+        assert_eq!(extensions, ["tif", "tiff", "mrf"]);
     }
 }

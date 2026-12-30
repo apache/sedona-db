@@ -19,6 +19,18 @@
 
 # Release Notes
 
+## SedonaDB 0.7.0
+
+### Breaking Changes
+
+Raster support is experimental, and this release changes how a raster points at pixels stored outside it. These have no deprecation period:
+
+* **Saved rasters:** a band's `outdb_uri` and `outdb_format` are replaced by `codecs`, `chunk` and `fill_value`. Raster columns saved by an earlier version can't be read; create them again from their source.
+* **`Raster.lazy(format=...)`:** formats such as `"tif"` and `"gdal"` no longer work. Leave `format` out to read band 1 through GDAL, or pass `codecs`, for example `codecs='[{"name":"sedona.gdal","configuration":{"band":2}}]'`.
+* **`RasterLoader`:** `supports_format()` and `load()` are no longer called. Return the codec's name from `name()`, and implement `decode(request, data)`, which gets one band's encoded bytes. SedonaDB now does the reading.
+* **`ZarrExtension(io_concurrency=...)`:** removed. Use `SET sedona.raster.fetch_concurrency = 32`, which applies to every raster read in the session.
+* **Files read through GDAL (`RS_FromPath`):** SedonaDB now reads the whole file and passes its bytes to GDAL. Files that need another file beside them, and paths that are not a plain file or object URL, can no longer be loaded: VRTs with relative sources, ENVI files, NetCDF subdatasets, `/vsizip/` and `/vsicurl/` paths, and URLs with a query string, such as signed URLs.
+
 ## SedonaDB 0.4.1
 
 ### Highlights

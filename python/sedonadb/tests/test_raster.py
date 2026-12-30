@@ -202,7 +202,9 @@ def test_raster_accessors(con):
     assert b.name is None
     assert b.shape == (32, 64)
     assert b.source_shape == (32, 64)
-    assert b.outdb_uri is None
+    assert b.chunk is None
+    assert b.codecs is None
+    assert b.fill_value is None
     assert b.data_type == "uint8"
     assert b.source_data_size == 32 * 64 * 1  # uint8 = 1 byte
     assert b.data_size == 32 * 64 * 1
@@ -310,7 +312,12 @@ def test_raster_lazy():
     b = r.bands[0]
     assert b.source_shape == (512, 1024)
     assert b.data_type == "float32"
-    assert b.outdb_uri == "s3://bucket/path/to/data.zarr"
+    assert b.chunk["uri"] == "s3://bucket/path/to/data.zarr"
+    assert b.chunk["offset"] is None and b.chunk["size"] is None
+    # Without codecs, a lazy raster reads band 1 through GDAL.
+    assert b.codecs == '[{"configuration":{"band":1},"name":"sedona.gdal"}]'
+    with pytest.warns(DeprecationWarning, match="outdb_uri"):
+        assert b.outdb_uri == "s3://bucket/path/to/data.zarr"
     assert b.source_data_size == 512 * 1024 * 4  # float32 = 4 bytes
     assert b.data_size == 512 * 1024 * 4
 
@@ -327,7 +334,6 @@ def test_raster_lazy_with_crs():
         uri="s3://bucket/path/to/data.zarr",
         shape=(256, 256),
         dtype="uint8",
-        format="zarr",
         crs="EPSG:4326",
     )
 
@@ -360,14 +366,15 @@ def test_raster_lazy_nd():
         uri="s3://bucket/cube.zarr",
         shape=(12, 256, 512),
         dtype="float32",
-        format="zarr",
+        codecs='[{"configuration":{"array":"t"},"name":"sedona.zarr"}]',
         dim_names=["time", "y", "x"],
     )
 
     b = r.bands[0]
     assert b.source_shape == (12, 256, 512)
     assert b.data_type == "float32"
-    assert b.outdb_uri == "s3://bucket/cube.zarr"
+    assert b.chunk["uri"] == "s3://bucket/cube.zarr"
+    assert b.codecs == '[{"configuration":{"array":"t"},"name":"sedona.zarr"}]'
     # Lazy rasters carry no pixel bytes until loaded.
     assert len(b.source_data) == 0
     # The trailing two axes are the spatial (y, x) pair.

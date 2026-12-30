@@ -56,6 +56,8 @@ class Read:
 
         - `"parquet"`: Parquet and GeoParquet files
         - `"fgb"`, `"gpkg"`, `"shp"`: Spatial formats via pyogrio/GDAL
+        - `"mrf"`: The stored tiles of a Meta Raster Format file, one raster per row,
+          with the option `{"tile": True}`
         - Custom formats via `ExternalFormatSpec` objects registered at runtime
 
         Args:
