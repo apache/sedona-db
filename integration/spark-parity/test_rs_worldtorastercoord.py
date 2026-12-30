@@ -54,12 +54,6 @@ def test_rs_worldtorastercoord(x, y, tmp_path):
     compare(sql, sedona, spark)
 
 
-@pytest.mark.xfail(
-    reason="outside the grid the engines round differently: (90, 505) sits -5 "
-    "columns and -5/3 rows from the origin, and SedonaDB truncates the "
-    "fraction toward zero (POINT (-4 0)) where Sedona Spark floors it "
-    "(POINT (-4 -1)) — the columns agree, the rows differ"
-)
 def test_rs_worldtorastercoord_outside(tmp_path):
     """A point outside the grid extrapolates to the same pixel POINT on
     both engines."""

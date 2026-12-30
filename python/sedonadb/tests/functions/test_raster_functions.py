@@ -212,9 +212,9 @@ def test_rs_value_default_band_requires_single_band(con):
 @pytest.mark.parametrize(
     ("fn", "expected"),
     [
-        ("RS_WorldToRasterCoordX", -1),
-        ("RS_WorldToRasterCoordY", -27),
-        ("RS_WorldToRasterCoord", "POINT (-1 -27)"),
+        ("RS_WorldToRasterCoordX", -2),
+        ("RS_WorldToRasterCoordY", -28),
+        ("RS_WorldToRasterCoord", "POINT (-2 -28)"),
     ],
 )
 def test_rs_worldtorastercoord(fn, expected, coord):
