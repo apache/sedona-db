@@ -330,7 +330,8 @@ impl RasterBuilder {
     ///
     /// `chunk` is where an out-db band's encoded bytes live and `codecs` is
     /// how to decode them. A null `chunk` means the band is in-memory — the
-    /// band's `data` buffer is authoritative.
+    /// band's `data` buffer is authoritative — or, with standard `codecs`, a
+    /// `fill_value` and no `data`, a chunk left out that loads as all fill.
     ///
     /// `view` is a per-axis window of offsets/steps over `source_shape`.
     /// `None` is the canonical identity view — the whole source buffer in C

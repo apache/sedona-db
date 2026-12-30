@@ -119,7 +119,8 @@ class RasterLoader:
                   `None`
                 - `codec_name`: The name of the band's first codec, this
                   loader's
-                - `codec_configuration`: That codec's configuration, a `dict`
+                - `codec_configuration`: That codec's configuration, a `dict`,
+                  empty when it has none
                 - `codecs`: The band's codecs as a JSON list
                 - `dim_names`: Dimension names
                 - `source_shape`: The shape of the source array
