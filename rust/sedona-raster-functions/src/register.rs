@@ -38,6 +38,7 @@ pub fn default_function_set() -> FunctionSet {
 
     register_scalar_udfs!(
         function_set,
+        crate::rs_as_struct::rs_as_struct_udf,
         crate::rs_band_accessors::rs_bandpixeltype_udf,
         crate::rs_band_accessors::rs_bandnodatavalue_udf,
         crate::rs_bandisnodata::rs_bandisnodata_udf,
@@ -51,6 +52,7 @@ pub fn default_function_set() -> FunctionSet {
         crate::rs_dimensions::rs_shape_udf,
         crate::rs_envelope::rs_envelope_udf,
         crate::rs_example::rs_example_udf,
+        crate::rs_from_struct::rs_from_struct_udf,
         crate::rs_georeference::rs_georeference_udf,
         crate::rs_isempty::rs_isempty_udf,
         crate::rs_make_empty_raster::rs_make_empty_raster_udf,

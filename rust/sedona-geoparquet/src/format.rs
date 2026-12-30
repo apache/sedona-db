@@ -47,7 +47,8 @@ use datafusion_datasource_parquet::metadata::DFParquetMetadata;
 use datafusion_datasource_parquet::{CachedParquetFileReaderFactory, ParquetFileReaderFactory};
 use datafusion_execution::cache::cache_manager::FileMetadataCache;
 use datafusion_physical_expr::{
-    LexRequirement, PhysicalExpr, expressions::Column, projection::ProjectionExprs,
+    LexRequirement, PhysicalExpr, ScalarFunctionExpr, expressions::Column,
+    projection::ProjectionExprs,
 };
 use datafusion_physical_plan::{
     ExecutionPlan, filter_pushdown::FilterPushdownPropagation, metrics::ExecutionPlanMetricsSet,
@@ -693,6 +694,15 @@ impl FileSource for GeoParquetFileSource {
             return sedona_internal_err!("Error constructing GeoParquetFileSource: {err}");
         }
 
+        // Rasters are loaded in batches bounded by bytes, which are planned for the
+        // node that loads them. A scan that loads its own rasters would load a whole
+        // batch of rows at once, so leave the projection above it.
+        for projection_expr in projection.iter() {
+            if loads_rasters(&projection_expr.expr)? {
+                return Ok(None);
+            }
+        }
+
         let inner_result = self.inner.try_pushdown_projection(projection)?;
 
         match inner_result {
@@ -729,6 +739,14 @@ impl FileSource for GeoParquetFileSource {
     fn file_type(&self) -> &str {
         self.inner.file_type()
     }
+}
+
+/// Whether an expression calls `RS_EnsureLoaded`
+fn loads_rasters(expr: &Arc<dyn PhysicalExpr>) -> Result<bool> {
+    expr.exists(|e| {
+        Ok(e.downcast_ref::<ScalarFunctionExpr>()
+            .is_some_and(|f| f.fun().name() == "rs_ensureloaded"))
+    })
 }
 
 /// Wrap Column expressions in a projection with MetadataPreservingColumn.

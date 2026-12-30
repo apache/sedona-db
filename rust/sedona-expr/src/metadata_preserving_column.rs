@@ -78,6 +78,11 @@ impl MetadataPreservingColumn {
         }
     }
 
+    /// Like [`new`](Self::new), for an expression that computes the column
+    pub fn from_expr(inner: Arc<dyn PhysicalExpr>, field: FieldRef) -> Self {
+        Self { inner, field }
+    }
+
     /// Access the wrapped expression
     pub fn inner(&self) -> &Arc<dyn PhysicalExpr> {
         &self.inner

@@ -41,7 +41,9 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use sedona_raster::band_builder::MAX_BAND_DATA_LEN;
 use sedona_raster::chunk::{BandChunk, ZARR_CODEC, decode_chunk, parse_codecs};
-use sedona_raster::chunk_codec::{ChunkCodec, ChunkIo, ChunkLoadRequest, FetchedChunk, READ_AHEAD};
+use sedona_raster::chunk_codec::{
+    ChunkCodec, ChunkIo, ChunkLoadRequest, FetchedChunk, READ_AHEAD, is_not_found,
+};
 use sedona_raster::raster_loader::RasterLoadResult;
 use sedona_raster::view_entries::ViewEntries;
 use sedona_schema::raster::BandDataType;
@@ -50,7 +52,6 @@ use zarrs::config::MetadataConvertVersion;
 use zarrs::storage::store::MemoryStore;
 
 use crate::dtype::zarr_to_band_data_type;
-use crate::raster_loader::native_subset;
 
 /// The names a band's chunk `uri` may end in: an array's metadata object in
 /// Zarr v3 and v2.
@@ -119,10 +120,24 @@ fn split_metadata_uri<'a>(
         })
 }
 
-/// Whether a fetch failed because the object does not exist.
-fn is_not_found(e: &ArrowError) -> bool {
-    matches!(e, ArrowError::ExternalError(e)
-        if matches!(e.downcast_ref::<object_store::Error>(), Some(object_store::Error::NotFound { .. })))
+/// Return a rectangular, unit-stride subset in source-axis order. Views with
+/// permutation, stride, reversal, or broadcast retain the full-source fallback.
+fn native_subset(view: &ViewEntries) -> Option<(Vec<u64>, Vec<u64>)> {
+    let mut start = Vec::with_capacity(view.len());
+    let mut shape = Vec::with_capacity(view.len());
+    for (axis, entry) in view.iter().enumerate() {
+        if entry.source_axis != axis as i64 || entry.step != 1 {
+            return None;
+        }
+        // An empty axis selects no coordinates, so its view start is unconstrained.
+        start.push(if entry.steps == 0 {
+            0
+        } else {
+            u64::try_from(entry.start).ok()?
+        });
+        shape.push(u64::try_from(entry.steps).ok()?);
+    }
+    Some((start, shape))
 }
 
 /// One chunk of the array under the band's region.

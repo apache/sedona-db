@@ -31,8 +31,11 @@ use datafusion::{
 };
 use datafusion_common::{exec_err, plan_err, Result};
 
-use crate::object_storage::{
-    ensure_object_store_registered_with_options, register_table_options_extension_from_scheme,
+use crate::{
+    object_storage::{
+        ensure_object_store_registered_with_options, register_table_options_extension_from_scheme,
+    },
+    raster_table::with_raster_columns,
 };
 use sedona_datasource::{format::ExternalFileFormat, provider::external_table};
 
@@ -85,14 +88,15 @@ pub(crate) async fn read_provider(
     // deserialization belongs to the selected factory, not this generic path.
     let file_format = format.factory.create(&state, &factory_options)?;
     if let Some(external) = file_format.downcast_ref::<ExternalFileFormat>() {
-        return external_table(
+        let table = external_table(
             external.spec().clone(),
             context,
             table_paths,
             false,
             partitioning,
         )
-        .await;
+        .await?;
+        return with_raster_columns(table);
     }
 
     let session_config = context.copied_config();
@@ -123,7 +127,7 @@ pub(crate) async fn read_provider(
         .with_listing_options(listing_options)
         .infer_schema(&state)
         .await?;
-    Ok(Arc::new(ListingTable::try_new(config)?))
+    with_raster_columns(Arc::new(ListingTable::try_new(config)?))
 }
 
 fn sql_style_options(options: &HashMap<String, String>) -> HashMap<String, String> {

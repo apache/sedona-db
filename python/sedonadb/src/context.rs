@@ -27,6 +27,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use sedona::context::{SedonaContext, SedonaDataFrame};
 use sedona::context_builder::SedonaContextBuilder;
+use sedona::raster_table::with_raster_columns;
 use sedona_common::{FfiOptions, SedonaOptions};
 use sedona_datasource::format::ExternalFormatFactory;
 use sedona_extension::runtime::RuntimeHandle;
@@ -144,6 +145,7 @@ impl InternalContext {
             use_async_execution,
             self.runtime.clone(),
         )?;
+        let provider = with_raster_columns(provider)?;
         let df = if let Some(table_reference) = table_reference {
             let plan =
                 LogicalPlanBuilder::scan(table_reference, provider_as_source(provider), None)?
@@ -441,7 +443,7 @@ impl InternalContext {
             let wrapper = component
                 .call_method0("__sedonadb_raster_loader__")?
                 .extract::<PyRasterLoaderWrapper>()?;
-            self.inner.register_raster_loader(wrapper.inner);
+            self.inner.register_chunk_codec(wrapper.inner);
             return Ok(());
         } else if component.hasattr("__sedonadb_catalog_list__")? {
             let foreign = Arc::new(import_sedona_ffi_catalog_list(
@@ -485,7 +487,7 @@ impl InternalContext {
             }
             return Ok(());
         } else if let Ok(py_raster_loader) = component.extract::<PyRasterLoaderWrapper>() {
-            self.inner.register_raster_loader(py_raster_loader.inner);
+            self.inner.register_chunk_codec(py_raster_loader.inner);
             return Ok(());
         }
 
