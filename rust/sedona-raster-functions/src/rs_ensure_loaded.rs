@@ -609,7 +609,12 @@ where
             let (chunk, codecs) = loadable_chunk(band.as_ref()).map_err(|e| {
                 exec_datafusion_err!("RS_EnsureLoaded: band ({raster_idx},{band_idx}) {e}")
             })?;
-            let key = ChunkKey::for_chunk(&chunk.as_ref(), &codecs, band.data_type());
+            let key = ChunkKey::for_chunk(
+                &chunk.as_ref(),
+                &codecs,
+                band.data_type(),
+                band.fill_value(),
+            );
             let dim_names = source_order_dim_names(&band.dim_names(), band.view());
             if let Some(cached) = key.as_ref().and_then(|key| cache.get(key)) {
                 // A stale entry whose layout no longer matches the band's
@@ -1018,6 +1023,49 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(band_bytes_and_ptr(&out, 0).0, vec![9u8; 6]);
+    }
+
+    #[tokio::test]
+    async fn ensure_loaded_fills_a_missing_object_with_each_rows_own_fill_value() {
+        // Rows naming one missing object load once each when their fill
+        // values differ, both within a batch and from the cache.
+        let uri = "file:///sedona-db-no-such-store.zarr/c/0/0";
+        let input = |fills: &[u8]| -> ArrayRef {
+            let mut b = RasterBuilder::new(fills.len());
+            for fill in fills {
+                b.start_raster_nd(&[0.0, 1.0, 0.0, 0.0, 0.0, -1.0], &["y", "x"], &[2, 3], None)
+                    .unwrap();
+                b.start_band(StartBandArgs {
+                    chunk: Some(BandChunk::whole_object(uri)),
+                    codecs: Some(r#"[{"configuration":{"endian":"little"},"name":"bytes"}]"#),
+                    fill_value: Some(&[*fill]),
+                    ..StartBandArgs::new(&["y", "x"], &[2, 3], BandDataType::UInt8)
+                })
+                .unwrap();
+                b.band_data_writer().append_value([0u8; 0]);
+                b.finish_band().unwrap();
+                b.finish_raster().unwrap();
+            }
+            Arc::new(b.finish().unwrap())
+        };
+        let io = ChunkIo::new(
+            Arc::new(DefaultObjectStoreRegistry::new()),
+            FetchLimits::default(),
+        );
+        let cache = InMemoryChunkCache::new(1 << 20);
+        for fills in [&[7u8, 9][..], &[9, 5]] {
+            let out = ensure_loaded(
+                &input(fills),
+                |_| Ok(Arc::new(StandardCodecs) as Arc<dyn ChunkCodec>),
+                &io,
+                &cache,
+            )
+            .await
+            .unwrap();
+            for (row, fill) in fills.iter().enumerate() {
+                assert_eq!(band_bytes_and_ptr(&out, row).0, vec![*fill; 6]);
+            }
+        }
     }
 
     #[tokio::test]
