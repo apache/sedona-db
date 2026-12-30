@@ -421,8 +421,8 @@ pub fn decode_chunk(
     // (one per partition), and zarrs' default fans a sharded decode out
     // across every CPU, oversubscribing them.
     let options = CodecOptions::default().with_concurrent_target(1);
-    // zarrs panics on some corrupt input (a shard index entry whose offset
-    // plus size overflows) instead of returning an error:
+    // A panic on corrupt input becomes an error, as a shard index entry
+    // whose offset plus size overflows needed before zarrs 0.23.15:
     // https://github.com/zarrs/zarrs/issues/559
     let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         chain.decode(
@@ -689,7 +689,7 @@ mod tests {
     fn decode_chunk_errors_on_a_corrupt_shard_index() {
         // Two one-element inner chunks; the index (at the end, no checksum)
         // says the first starts at u64::MAX - 1 and is 5 bytes long, so its
-        // end overflows. zarrs panics on this; decode_chunk must not.
+        // end overflows.
         let codecs = r#"[{"name":"sharding_indexed","configuration":{"chunk_shape":[1],"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"index_codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"index_location":"end"}}]"#;
         let mut shard = Vec::new();
         for value in [u64::MAX - 1, 5, u64::MAX, u64::MAX] {
@@ -698,7 +698,7 @@ mod tests {
         let err = decode_chunk(codecs, &shard, &[2], BandDataType::UInt8, None)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("corrupt"), "{err}");
+        assert!(err.contains("shard index"), "{err}");
     }
 
     #[test]
