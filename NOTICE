@@ -3,3 +3,14 @@ Copyright 2025 The Apache Software Foundation
 
 This product includes software developed at
 The Apache Software Foundation (http://www.apache.org/).
+
+--------------------------------------------------------------------------------
+
+This product bundles the S2 Geometry Library (https://github.com/google/s2geometry)
+in c/sedona-s2geography/s2geometry. Its NOTICE file contains:
+
+S2 Geometry Library
+Copyright 2017 Google Inc.  All Rights Reserved.
+
+This product includes software developed at
+Google (https://www.google.com/).
