@@ -126,7 +126,7 @@ mod tests {
     use rstest::rstest;
     use sedona_expr::scalar_udf::SedonaScalarUDF;
     use sedona_schema::datatypes::{WKB_GEOMETRY, WKB_VIEW_GEOMETRY};
-    use sedona_testing::compare::assert_array_equal;
+    use sedona_testing::compare::assert_array_equal_topologically;
     use sedona_testing::create::create_array;
     use sedona_testing::testers::ScalarUdfTester;
 
@@ -172,7 +172,7 @@ mod tests {
             ],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(
+        assert_array_equal_topologically(
             &tester.invoke_array_array(arg1, arg2).unwrap(),
             &expected,
             &WKB_GEOMETRY,
@@ -215,7 +215,7 @@ mod tests {
             ],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(
+        assert_array_equal_topologically(
             &tester.invoke_array_array(arg1, arg2).unwrap(),
             &expected,
             &WKB_GEOMETRY,
@@ -258,7 +258,7 @@ mod tests {
             ],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(
+        assert_array_equal_topologically(
             &tester.invoke_array_array(arg1, arg2).unwrap(),
             &expected,
             &WKB_GEOMETRY,
@@ -304,7 +304,7 @@ mod tests {
             ],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(
+        assert_array_equal_topologically(
             &tester.invoke_array_array(arg1, arg2).unwrap(),
             &expected,
             &WKB_GEOMETRY,

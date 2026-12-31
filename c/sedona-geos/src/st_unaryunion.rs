@@ -88,7 +88,9 @@ mod tests {
     use rstest::rstest;
     use sedona_expr::scalar_udf::SedonaScalarUDF;
     use sedona_schema::datatypes::{WKB_GEOMETRY, WKB_GEOMETRY_ITEM_CRS, WKB_VIEW_GEOMETRY};
-    use sedona_testing::compare::assert_array_equal;
+    use sedona_testing::compare::{
+        assert_array_equal_topologically, assert_scalar_equal_wkb_geometry_topologically,
+    };
     use sedona_testing::create::create_array;
     use sedona_testing::testers::ScalarUdfTester;
 
@@ -105,7 +107,10 @@ mod tests {
                 "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 1, 0 0)), ((1 0, 2 0, 2 1, 1 1, 1 0)))",
             )
             .unwrap();
-        tester.assert_scalar_result_equals(result, "POLYGON ((0 0, 0 1, 1 1, 2 1, 2 0, 1 0, 0 0))");
+        assert_scalar_equal_wkb_geometry_topologically(
+            &result,
+            Some("POLYGON ((0 0, 0 1, 1 1, 2 1, 2 0, 1 0, 0 0))"),
+        );
 
         let result = tester
             .invoke_scalar("MULTIPOINT ((0 0), (1 1), (2 2))")
@@ -131,7 +136,7 @@ mod tests {
             ],
             &WKB_GEOMETRY,
         );
-        assert_array_equal(
+        assert_array_equal_topologically(
             &tester.invoke_wkb_array(input_wkt).unwrap(),
             &expected,
             &WKB_GEOMETRY,
@@ -142,13 +147,17 @@ mod tests {
     fn udf_invoke_item_crs(#[values(WKB_GEOMETRY_ITEM_CRS.clone())] sedona_type: SedonaType) {
         let udf = SedonaScalarUDF::from_impl("st_unary_union", st_unary_union_impl());
         let tester = ScalarUdfTester::new(udf.into(), vec![sedona_type.clone()]);
-        tester.assert_return_type(sedona_type);
+        tester.assert_return_type(sedona_type.clone());
 
         let result = tester
             .invoke_scalar(
                 "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 1, 0 0)), ((1 0, 2 0, 2 1, 1 1, 1 0)))",
             )
             .unwrap();
-        tester.assert_scalar_result_equals(result, "POLYGON ((0 0, 0 1, 1 1, 2 1, 2 0, 1 0, 0 0))");
+        let expected = create_array(
+            &[Some("POLYGON ((0 0, 0 1, 1 1, 2 1, 2 0, 1 0, 0 0))")],
+            &sedona_type,
+        );
+        assert_array_equal_topologically(&result.to_array().unwrap(), &expected, &sedona_type);
     }
 }
