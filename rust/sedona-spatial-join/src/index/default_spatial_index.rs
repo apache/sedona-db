@@ -625,11 +625,16 @@ impl SpatialIndex for DefaultSpatialIndex {
         }
 
         // Convert results to build_batch_positions using existing data_id_to_batch_pos mapping
-        for &(result_idx, dist) in &final_results {
+        for &(result_idx, _) in &final_results {
             if (result_idx as usize) < self.inner.data_id_to_batch_pos.len() {
                 build_batch_positions.push(self.inner.data_id_to_batch_pos[result_idx as usize]);
 
                 if let Some(dists) = distances.as_mut() {
+                    // Recompute with the same formula as the tie-breaker pass so the merger's
+                    // exact tie comparisons see one distance definition on every path.
+                    let dist = geometry_accessor
+                        .distance(&probe_geom, result_idx as usize, use_spheroid)
+                        .unwrap_or(f64::NAN);
                     dists.push(dist);
                 }
             }
@@ -1010,7 +1015,8 @@ where
         queue.clear();
         top_k.clear();
 
-        let mut results: Vec<(u32, f64)> = Vec::with_capacity(k);
+        // k can be much larger than the tree; cap the reservation to the item count.
+        let mut results: Vec<(u32, f64)> = Vec::with_capacity(k.min(rtree.num_items() as usize));
         let mut cutoff = f64::INFINITY;
 
         queue.push(KnnHeapEntry::node(root_index, 0.0));
@@ -1769,6 +1775,15 @@ mod tests {
             knn_search_rtree(&single, 5, |_| 0.0, |idx, _| Some(idx as f64 + 1.5)),
             vec![(0, 1.5)]
         );
+        assert_eq!(
+            knn_search_rtree(
+                &single,
+                usize::MAX,
+                |_| 0.0,
+                |idx, _| { Some(idx as f64 + 1.5) }
+            ),
+            vec![(0, 1.5)]
+        );
         assert!(knn_search_rtree(&single, 1, |_| 0.0, |_, _| None).is_empty());
         assert!(knn_search_rtree(&single, 1, |_| 0.0, |_, _| Some(f64::NAN)).is_empty());
 
@@ -2272,6 +2287,82 @@ mod tests {
         assert_eq!(positions.len(), 2);
         assert_eq!(distances.len(), 2);
         assert_eq!(distances[0], distances[1]);
+    }
+
+    #[tokio::test]
+    async fn test_knn_query_reports_geometry_distance_and_caps_large_k() {
+        let options = SpatialJoinOptions {
+            execution_mode: ExecutionMode::PrepareBuild,
+            ..Default::default()
+        };
+        let spatial_predicate = SpatialPredicate::KNearestNeighbors(KNNPredicate::new(
+            Arc::new(Column::new("geom", 0)),
+            Arc::new(Column::new("geom", 1)),
+            2,
+            false,
+            JoinSide::Left,
+        ));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "geom",
+            DataType::Binary,
+            true,
+        )]));
+        let builder = DefaultSpatialIndexBuilder::new(
+            schema.clone(),
+            spatial_predicate,
+            options,
+            JoinType::Inner,
+            1,
+            SpatialJoinBuildMetrics::default(),
+        )
+        .unwrap();
+
+        let wkt_items = [
+            "POLYGON ((10000000 10000000, 10000010 10000000, 10000010 10000010, 10000000 10000010, 10000000 10000000))",
+            "LINESTRING (20000000 10000000, 20000000 20000000)",
+        ];
+        let geom_batch = create_array(&[Some(wkt_items[0]), Some(wkt_items[1])], &WKB_GEOMETRY);
+        let indexed_batch = EvaluatedBatch {
+            batch: RecordBatch::new_empty(schema.clone()),
+            geom_array: EvaluatedGeometryArray::try_new(geom_batch, &WKB_GEOMETRY).unwrap(),
+        };
+        let index = build_index(builder, indexed_batch, schema).await;
+
+        let query_wkt = "POINT (0 0)";
+        let query_geom = create_array(&[Some(query_wkt)], &WKB_GEOMETRY);
+        let query_array = EvaluatedGeometryArray::try_new(query_geom, &WKB_GEOMETRY).unwrap();
+        let query_wkb = query_array.wkbs()[0].as_ref().unwrap();
+
+        let mut positions = Vec::new();
+        let mut distances = Vec::new();
+        let result = index
+            .query_knn(
+                query_wkb,
+                2,
+                false,
+                false,
+                &mut positions,
+                Some(&mut distances),
+            )
+            .unwrap();
+
+        assert_eq!(result.count, 2);
+        assert_eq!(positions.len(), 2);
+        assert_eq!(distances.len(), 2);
+
+        let probe: Geometry<f64> = wkt::TryFromWkt::try_from_wkt_str(query_wkt).unwrap();
+        for (&(_, row_idx), &dist) in positions.iter().zip(&distances) {
+            let item: Geometry<f64> =
+                wkt::TryFromWkt::try_from_wkt_str(wkt_items[row_idx as usize]).unwrap();
+            assert_eq!(dist, Euclidean.distance(&probe, &item));
+        }
+
+        let mut huge_positions = Vec::new();
+        let huge_result = index
+            .query_knn(query_wkb, u32::MAX, false, false, &mut huge_positions, None)
+            .unwrap();
+        assert_eq!(huge_result.count, 2);
+        assert_eq!(huge_positions.len(), 2);
     }
 
     #[tokio::test]
