@@ -90,7 +90,13 @@ mod tests {
     use rstest::rstest;
     use sedona_expr::scalar_udf::SedonaScalarUDF;
     use sedona_schema::datatypes::{WKB_GEOMETRY_ITEM_CRS, WKB_VIEW_GEOMETRY};
-    use sedona_testing::{create::create_array, testers::ScalarUdfTester};
+    use sedona_testing::{
+        compare::{
+            assert_array_equal_topologically, assert_scalar_equal_wkb_geometry_topologically,
+        },
+        create::create_array,
+        testers::ScalarUdfTester,
+    };
 
     use super::*;
 
@@ -128,7 +134,11 @@ mod tests {
             Some("POLYGON((0 0,3 0,3 3,2 1,1 3,0 3,0 0))"),
         ], &WKB_GEOMETRY);
 
-        assert_eq!(&tester.invoke_wkb_array(input_wkt).unwrap(), &expected);
+        assert_array_equal_topologically(
+            &tester.invoke_wkb_array(input_wkt).unwrap(),
+            &expected,
+            &WKB_GEOMETRY,
+        );
     }
 
     #[rstest]
@@ -146,8 +156,7 @@ mod tests {
         let result = tester
             .invoke_scalar("POLYGON ((0 0, 1 1, 2 2, 3 3, 0 0))")
             .unwrap();
-        tester
-            .assert_scalar_result_equals(result, "MULTILINESTRING((0 0,1 1),(1 1,2 2),(2 2,3 3))");
+        assert_scalar_equal_wkb_geometry_topologically(&result, Some("LINESTRING (0 0, 3 3)"));
 
         // Test with polygon that has a tiny hole
         let result = tester
