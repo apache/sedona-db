@@ -34,7 +34,10 @@ use arrow_array::RecordBatch;
 use arrow_schema::{DataType, FieldRef, Schema};
 use datafusion_common::Result;
 use datafusion_expr::ColumnarValue;
-use datafusion_physical_expr::{PhysicalExpr, expressions::Column};
+use datafusion_physical_expr::{
+    PhysicalExpr,
+    expressions::{Column, Literal},
+};
 use sedona_common::sedona_internal_err;
 
 /// A wrapper around [`Column`] that preserves field metadata in `return_field()`.
@@ -121,6 +124,17 @@ impl PhysicalExpr for MetadataPreservingColumn {
         if children.len() != 1 {
             return sedona_internal_err!("MetadataPreservingColumn expects exactly one child");
         }
+
+        // The Parquet reader replaces a column that is constant (or missing) in a file with a
+        // literal. Expression simplification would then fold this wrapper into a literal without
+        // metadata, so return a literal that has it.
+        if let Some(literal) = children[0].downcast_ref::<Literal>() {
+            return Ok(Arc::new(Literal::new_with_metadata(
+                literal.value().clone(),
+                Some(self.field.metadata().into()),
+            )));
+        }
+
         Ok(Arc::new(Self {
             inner: children[0].clone(),
             field: self.field.clone(),
@@ -137,6 +151,7 @@ mod tests {
     use super::*;
     use arrow_array::StringArray;
     use arrow_schema::{DataType, Field};
+    use datafusion_common::ScalarValue;
     use std::collections::HashMap;
 
     #[test]
@@ -188,6 +203,28 @@ mod tests {
             }
             _ => panic!("Expected Array"),
         }
+    }
+
+    #[test]
+    fn test_metadata_preserving_column_literal() {
+        let metadata = HashMap::from([(
+            "ARROW:extension:name".to_string(),
+            "geoarrow.wkb".to_string(),
+        )]);
+        let field: FieldRef = Arc::new(
+            Field::new("geometry", DataType::Binary, true).with_metadata(metadata.clone()),
+        );
+        let wrapper = Arc::new(MetadataPreservingColumn::new(
+            Column::new("geometry", 0),
+            field,
+        ));
+
+        let null = Arc::new(Literal::new(ScalarValue::Binary(None)));
+        let replaced = wrapper.with_new_children(vec![null]).unwrap();
+
+        assert!(replaced.is::<Literal>());
+        let returned_field = replaced.return_field(&Schema::empty()).unwrap();
+        assert_eq!(returned_field.metadata(), &metadata);
     }
 
     #[test]

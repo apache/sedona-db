@@ -430,10 +430,14 @@ fn as_raster(
             return exec_err!("Reference raster has zero scale");
         }
 
-        let start_col = checked_floor_to_i64((env.MinX - ulx) / scale_x, "start_col")?;
-        let end_col_excl = checked_ceil_to_i64((env.MaxX - ulx) / scale_x, "end_col_excl")?;
-        let start_row = checked_floor_to_i64((env.MaxY - uly) / scale_y, "start_row")?;
-        let end_row_excl = checked_ceil_to_i64((env.MinY - uly) / scale_y, "end_row_excl")?;
+        // Which envelope edge comes first in pixel space depends on the sign of
+        // the scale, so order the edges after converting them.
+        let (col_a, col_b) = ((env.MinX - ulx) / scale_x, (env.MaxX - ulx) / scale_x);
+        let (row_a, row_b) = ((env.MinY - uly) / scale_y, (env.MaxY - uly) / scale_y);
+        let start_col = checked_floor_to_i64(col_a.min(col_b), "start_col")?;
+        let end_col_excl = checked_ceil_to_i64(col_a.max(col_b), "end_col_excl")?;
+        let start_row = checked_floor_to_i64(row_a.min(row_b), "start_row")?;
+        let end_row_excl = checked_ceil_to_i64(row_a.max(row_b), "end_row_excl")?;
 
         let width = usize::try_from((end_col_excl - start_col).max(0)).map_err(|_| {
             datafusion_common::DataFusionError::Execution(
@@ -745,6 +749,75 @@ mod tests {
             Ok::<_, datafusion_common::DataFusionError>(())
         })
         .unwrap();
+    }
+
+    /// Rasterize `wkt` with burn value 1 over the geometry extent of a 4x3
+    /// reference raster, returning the output grid and its pixel values.
+    fn rasterize_geometry_extent(transform: [f64; 6], wkt: &str) -> (Grid, Vec<f64>) {
+        let raster_array = RasterSpec::d2(4, 3)
+            .transform(transform)
+            .band_values(&[0u8; 12])
+            .build();
+        let rasterized = with_gdal(|gdal| {
+            let raster_struct = RasterStructArray::try_new(&raster_array).unwrap();
+            as_raster(
+                gdal,
+                &make_wkb(wkt),
+                &raster_struct.get(0).unwrap(),
+                BandDataType::Float64,
+                false,
+                1.0,
+                Some(0.0),
+                true,
+            )
+        })
+        .unwrap();
+        let values = rasterized
+            .data
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|bytes| bytes_to_f64(bytes, &BandDataType::Float64).unwrap())
+            .collect();
+        (rasterized.grid, values)
+    }
+
+    #[test]
+    fn test_rs_as_raster_use_geometry_extent_south_up() {
+        let (grid, values) = rasterize_geometry_extent(
+            [10.0, 2.0, 0.0, 14.0, 0.0, 2.0],
+            "POLYGON((12 16, 16 16, 16 18, 12 18, 12 16))",
+        );
+
+        assert_eq!((grid.width, grid.height), (2, 1));
+        assert_eq!(grid.transform, [12.0, 2.0, 0.0, 16.0, 0.0, 2.0]);
+        assert_eq!(values, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn test_rs_as_raster_use_geometry_extent_negative_scale_x() {
+        let (grid, values) = rasterize_geometry_extent(
+            [18.0, -2.0, 0.0, 20.0, 0.0, -2.0],
+            "POLYGON((12 16, 16 16, 16 18, 12 18, 12 16))",
+        );
+
+        assert_eq!((grid.width, grid.height), (2, 1));
+        assert_eq!(grid.transform, [16.0, -2.0, 0.0, 18.0, 0.0, -2.0]);
+        assert_eq!(values, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn test_rs_as_raster_use_geometry_extent_south_up_partial_cover() {
+        // An L shape: both columns for y in 16..18, only x in 12..14 for y in
+        // 18..20. Row 0 is the southern row because the grid is south-up.
+        let (grid, values) = rasterize_geometry_extent(
+            [10.0, 2.0, 0.0, 14.0, 0.0, 2.0],
+            "POLYGON((12 16, 16 16, 16 18, 14 18, 14 20, 12 20, 12 16))",
+        );
+
+        assert_eq!((grid.width, grid.height), (2, 2));
+        assert_eq!(grid.transform, [12.0, 2.0, 0.0, 16.0, 0.0, 2.0]);
+        assert_eq!(values, [1.0, 1.0, 1.0, 0.0]);
     }
 
     #[test]

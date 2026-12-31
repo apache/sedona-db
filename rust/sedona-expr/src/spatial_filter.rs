@@ -396,6 +396,7 @@ impl SpatialFilterFactory {
             arg0,
             arg1,
             arg_distance,
+            ..
         }) = parse_distance_predicate(expr)
         else {
             return Ok(None);

@@ -41,8 +41,7 @@ use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr, expressions::Bi
 ///    - `distance >= st_distance(geom1, geom2)` - Threshold is greater than or equal to distance
 ///    - `distance > st_distance(geom1, geom2)` - Threshold is strictly greater than distance
 ///
-/// All forms are logically equivalent but may appear differently in SQL queries. The parser
-/// normalizes them into this common structure for uniform processing.
+/// The parser normalizes all forms into this common structure for uniform processing.
 pub struct ParsedDistancePredicate {
     /// The first geometry argument in the distance predicate
     pub arg0: Arc<dyn PhysicalExpr>,
@@ -50,6 +49,9 @@ pub struct ParsedDistancePredicate {
     pub arg1: Arc<dyn PhysicalExpr>,
     /// The distance threshold argument (as a physical expression)
     pub arg_distance: Arc<dyn PhysicalExpr>,
+    /// Whether the comparison is strict (`<` or `>`), so that geometries exactly at the
+    /// distance don't match
+    pub is_strict: bool,
 }
 
 /// Parses a physical expression to extract distance predicate components.
@@ -95,6 +97,7 @@ pub fn parse_distance_predicate(expr: &Arc<dyn PhysicalExpr>) -> Option<ParsedDi
                 arg0: Arc::clone(&args[0]),
                 arg1: Arc::clone(&args[1]),
                 arg_distance: Arc::clone(distance_bound_expr),
+                is_strict: matches!(binary_expr.op(), Operator::Lt | Operator::Gt),
             })
         } else {
             None
@@ -110,6 +113,7 @@ pub fn parse_distance_predicate(expr: &Arc<dyn PhysicalExpr>) -> Option<ParsedDi
             arg0: Arc::clone(&args[0]),
             arg1: Arc::clone(&args[1]),
             arg_distance: Arc::clone(&args[2]),
+            is_strict: false,
         })
     } else {
         None

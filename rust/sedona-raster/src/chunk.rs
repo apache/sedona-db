@@ -28,9 +28,11 @@
 //! the caller fetches the chunk's bytes first.
 
 use std::fmt;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use arrow_buffer::Buffer;
+use lru::LruCache;
 use sedona_schema::raster::BandDataType;
 use serde_json::{Map, Value};
 
@@ -40,6 +42,34 @@ use zarrs::array::{
 use zarrs::metadata::v3::MetadataV3;
 
 use crate::error::RasterError;
+
+/// Codec name for bands read through GDAL. `chunk.uri` is the file; the
+/// configuration carries `band` (1-based, default 1).
+pub const GDAL_CODEC: &str = "sedona.gdal";
+
+/// The `codecs` JSON of a band read through GDAL: band `band` (1-based) of
+/// its chunk's file. The one spelling every producer writes, so equal bands
+/// get equal cache keys.
+pub fn gdal_codecs(band: i64) -> String {
+    let mut configuration = Map::new();
+    configuration.insert("band".to_string(), Value::from(band));
+    Codec::new(GDAL_CODEC, configuration).to_list_json()
+}
+
+/// Codec name for a band that is a whole Zarr v3 array: `chunk.uri` is
+/// the array's `zarr.json`, and decoding it reads the array's chunks under
+/// the band's view. A band holding one Zarr chunk carries the chunk's byte
+/// range and the array's own codecs instead.
+pub const ZARR_CODEC: &str = "sedona.zarr";
+
+/// The `codecs` JSON of a band that is a whole Zarr v3 array. The one
+/// spelling every producer writes, so equal bands get equal cache keys.
+pub fn zarr_codecs() -> String {
+    Codec::new(ZARR_CODEC, Map::new()).to_list_json()
+}
+
+/// Prefix of a [`BandChunk::checksum`] that holds the object's etag.
+pub const ETAG_CHECKSUM_PREFIX: &str = "ETAG:";
 
 /// A band's one chunk reference: the fields of Iceberg V4's `file` type,
 /// borrowed from the band row. `content_type` is not exposed: it is always
@@ -53,7 +83,12 @@ pub struct BandChunk<'a> {
     pub offset: Option<i64>,
     /// Byte range length.
     pub size: Option<i64>,
-    /// `ETAG:<etag>` when the producer already has one.
+    /// `ETAG:<etag>` when the producer already has one. Fetches send the
+    /// etag as `If-Match`, and stores compare it as an exact string, so
+    /// write it exactly as the store's GET or HEAD returns it, quotes
+    /// included (a listing's etag may differ in form). A local file's etag
+    /// is derived from its inode, modification time and size, so a copy of
+    /// the file no longer matches it.
     pub checksum: Option<&'a str>,
     /// The chunk's encoded bytes, used instead of fetching `uri`.
     pub inline: Option<&'a [u8]>,
@@ -656,10 +691,13 @@ fn hydrate_zarrs_codec_value(entry: &mut Value, explicit: bool) {
     }
 }
 
-/// Decode a chunk's encoded `bytes` with the standard Zarr v3 `codecs`
-/// (`bytes`, `transpose`, `gzip`, `zstd`, `numcodecs.zlib`, `blosc`, `crc32c`,
-/// `sharding_indexed`) into the band's buffer: `shape` elements of
-/// `data_type` in C order, little-endian like every band buffer.
+/// Decode a chunk's encoded `bytes` with Zarr v3 `codecs` into the band's
+/// buffer: `shape` elements of `data_type` in C order, little-endian like
+/// every band buffer.
+///
+/// The codecs are [those of `zarrs`](https://docs.rs/zarrs/latest/zarrs/#codecs).
+/// One that needs a Cargo feature of `zarrs` works only if this crate's
+/// `Cargo.toml` enables that feature.
 ///
 /// `fill_value` is the little-endian value of one element, zero when
 /// `None`; codecs that leave elements unwritten (`sharding_indexed` with a
@@ -674,9 +712,7 @@ pub fn decode_chunk(
     fill_value: Option<&[u8]>,
 ) -> Result<Buffer, RasterError> {
     let invalid = |msg: String| RasterError::Invalid(msg);
-    let metadata = parse_and_hydrate_metadata(codecs, false)?;
-    let chain = CodecChain::from_metadata(&metadata)
-        .map_err(|e| invalid(format!("cannot decode codecs '{codecs}': {e}")))?;
+    let chain = get_or_parse_codec_chain(codecs)?;
     let shape = shape
         .iter()
         .map(|&d| {
@@ -739,6 +775,40 @@ pub fn decode_chunk(
         ))
     })?;
     Ok(Buffer::from_vec(decoded.into_owned()))
+}
+
+const CODEC_CHAIN_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+const MAX_CACHED_CODECS_LEN: usize = 4096;
+
+static CODEC_CHAIN_CACHE: LazyLock<Mutex<LruCache<String, Arc<CodecChain>>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(CODEC_CHAIN_CACHE_CAPACITY)));
+
+fn get_or_parse_codec_chain(codecs: &str) -> Result<Arc<CodecChain>, RasterError> {
+    if codecs.len() <= MAX_CACHED_CODECS_LEN
+        && let Some(chain) = CODEC_CHAIN_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(codecs)
+            .cloned()
+    {
+        return Ok(chain);
+    }
+
+    let chain = Arc::new(parse_codec_chain(codecs)?);
+    if codecs.len() <= MAX_CACHED_CODECS_LEN {
+        let mut cache = CODEC_CHAIN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cache.get(codecs).cloned() {
+            return Ok(existing);
+        }
+        cache.put(codecs.to_string(), Arc::clone(&chain));
+    }
+    Ok(chain)
+}
+
+fn parse_codec_chain(codecs: &str) -> Result<CodecChain, RasterError> {
+    let metadata = parse_and_hydrate_metadata(codecs, false)?;
+    CodecChain::from_metadata(&metadata)
+        .map_err(|e| RasterError::Invalid(format!("cannot decode codecs '{codecs}': {e}")))
 }
 
 fn zarr_data_type(data_type: BandDataType) -> DataType {
@@ -842,6 +912,19 @@ mod tests {
     }
 
     #[test]
+    fn gdal_codecs_is_the_one_spelling() {
+        assert_eq!(
+            gdal_codecs(2),
+            r#"[{"configuration":{"band":2},"name":"sedona.gdal"}]"#
+        );
+    }
+
+    #[test]
+    fn zarr_codecs_is_the_one_spelling() {
+        assert_eq!(zarr_codecs(), r#"["sedona.zarr"]"#);
+    }
+
+    #[test]
     fn parse_container_codec_rejects_pipelines() {
         assert!(parse_container_codec(r#"["bytes","zstd"]"#).is_err());
         assert!(parse_container_codec("[]").is_err());
@@ -918,6 +1001,7 @@ mod tests {
             r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"zstd","configuration":{"level":3,"checksum":false}}]"#,
             r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"gzip","configuration":{"level":5}}]"#,
             r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"numcodecs.zlib","configuration":{"level":5}}]"#,
+            r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"numcodecs.shuffle","configuration":{"elementsize":2}},{"name":"numcodecs.zlib","configuration":{"level":5}}]"#,
             r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"blosc","configuration":{"cname":"lz4","clevel":5,"shuffle":"shuffle","typesize":2,"blocksize":0}}]"#,
             r#"[{"name":"bytes","configuration":{"endian":"little"}},"crc32c"]"#,
             r#"[{"name":"transpose","configuration":{"order":[1,0]}},{"name":"bytes","configuration":{"endian":"little"}},{"name":"numcodecs.zlib","configuration":{"level":1}}]"#,
@@ -1432,5 +1516,35 @@ mod tests {
         ] {
             assert!(explicit_codecs_json(bad).is_err(), "{bad} should fail");
         }
+    }
+
+    #[test]
+    fn codec_chain_cache_reuses_arc_across_threads_and_skips_errors_and_oversized_keys() {
+        let key = r#"[{"name":"bytes","configuration":{"endian":"little"}},"crc32c"]"#;
+        let first = get_or_parse_codec_chain(key).unwrap();
+        let second = get_or_parse_codec_chain(key).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Concurrent lookups on a fresh key share one Arc<CodecChain>.
+        let concurrent_key = r#"[{"name":"bytes","configuration":{"endian":"little"}},{"name":"gzip","configuration":{"level":5}}]"#;
+        let handles: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(move || get_or_parse_codec_chain(concurrent_key).unwrap()))
+            .collect();
+        let chains: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for chain in &chains[1..] {
+            assert!(Arc::ptr_eq(&chains[0], chain));
+        }
+
+        // Errors are not cached.
+        assert!(get_or_parse_codec_chain("not json").is_err());
+
+        // Oversized valid codec JSON still parses and decodes, bypassing cache.
+        let padded = format!(
+            "{}[{{\"name\":\"bytes\",\"configuration\":{{\"endian\":\"little\"}}}}]",
+            " ".repeat(MAX_CACHED_CODECS_LEN + 1)
+        );
+        let a = get_or_parse_codec_chain(&padded).unwrap();
+        let b = get_or_parse_codec_chain(&padded).unwrap();
+        assert!(!Arc::ptr_eq(&a, &b));
     }
 }

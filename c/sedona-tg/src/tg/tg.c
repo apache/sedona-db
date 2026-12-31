@@ -3639,6 +3639,9 @@ static bool line_covers_point_iter(struct tg_segment seg,
 /// Tests whether a line fully contains a point
 /// @see LineFuncs
 bool tg_line_covers_point(const struct tg_line *line, struct tg_point point) {
+    if (!tg_rect_covers_point(tg_line_rect(line), point)) {
+        return false;
+    }
     struct line_covers_point_iter_ctx ctx = {
         .point = point,
     };
@@ -4475,18 +4478,11 @@ bool tg_poly_touches_poly(const struct tg_poly *a, const struct tg_poly *b) {
         for (int i = 0; i < nholes; i++) {
             const struct tg_ring *hole = tg_poly_hole_at(poly, i);
             if (tg_ring_contains_ring(hole, ring, true)) {
-                // Yes, now check if any exterior points are on the other
-                // hole boundary.
-                int npoints = tg_ring_num_points(ring);
-                for (int j = 0; j < npoints; j++) {
-                    struct tg_point point = tg_ring_point_at(ring, j);
-                    if (tg_line_covers_point((struct tg_line*)hole, point)) {
-                        // Touching
-                        return true;
-                    }
-                }
-                // Not touching and full enclosed in a hole.
-                return false;
+                // Yes, now check if the exterior touches the hole boundary.
+                // A hole point may also fall in the interior of an exterior
+                // segment, so checking the exterior points is not enough.
+                return ring_line_boundary_intersects(hole,
+                    (const struct tg_line*)ring);
             }
         }
     }
@@ -4518,10 +4514,15 @@ bool tg_poly_touches_poly(const struct tg_poly *a, const struct tg_poly *b) {
             atouches = touches;
         }
     }
-    if (atouches > 0 || btouches > 0) {
-        return !(atouches == ansegs && btouches == bnsegs);
+    if (atouches == 0 && btouches == 0) {
+        return false;
     }
-    return false;
+    if (atouches == ansegs && btouches == bnsegs) {
+        // Every segment touches the other ring. The rings are either equal, or
+        // lie next to each other like two triangles that share an edge.
+        return !tg_ring_contains_ring(aext, bext, true);
+    }
+    return true;
 }
 
 struct tg_poly *tg_poly_move(const struct tg_poly *poly, double delta_x,
@@ -6167,6 +6168,35 @@ static bool point_covers_geom(struct tg_point point,
 
 static bool line_covers_geom(struct tg_line *line,
     const struct tg_geom *geom);
+static bool line_contains_geom(struct tg_line *line,
+    const struct tg_geom *geom);
+
+struct line_collection_ctx {
+    struct tg_line *line;
+    bool require_interior;
+    bool matched;
+};
+
+static bool line_collection_iter(const struct tg_geom *child, void *udata) {
+    struct line_collection_ctx *ctx = udata;
+    if (tg_geom_is_empty(child)) return true;
+    if (!line_covers_geom(ctx->line, child)) return false;
+    if (!ctx->matched) {
+        ctx->matched = !ctx->require_interior ||
+            line_contains_geom(ctx->line, child);
+    }
+    return true;
+}
+
+static bool line_covers_collection(struct tg_line *line,
+    const struct tg_geom *geom, bool require_interior)
+{
+    // Visit each non-null leaf once. An all-empty collection never matches.
+    struct line_collection_ctx ctx = {
+        .line = line, .require_interior = require_interior,
+    };
+    return geom_foreach(geom, true, line_collection_iter, &ctx) && ctx.matched;
+}
 
 static bool line_covers_base_geom(struct tg_line *line,
     const struct tg_geom *geom)
@@ -6183,13 +6213,7 @@ static bool line_covers_base_geom(struct tg_line *line,
         case TG_MULTILINESTRING:
         case TG_MULTIPOLYGON:
         case TG_GEOMETRYCOLLECTION:
-            if (!geom->multi || geom->multi->ngeoms == 0) return false;
-            for (int i = 0; i < geom->multi->ngeoms; i++) {
-                if (!line_covers_geom(line, geom->multi->geoms[i])) {
-                    return false;
-                }
-            }
-            return true;
+            return line_covers_collection(line, geom, false);
         }
     }
     return false;
@@ -6467,9 +6491,6 @@ static bool poly_contains_geom(struct tg_poly *poly,
     return false;
 }
 
-static bool line_contains_geom(struct tg_line *line,
-    const struct tg_geom *geom);
-
 static bool line_contains_base_geom(struct tg_line *line,
     const struct tg_geom *geom)
 {
@@ -6484,19 +6505,9 @@ static bool line_contains_base_geom(struct tg_line *line,
         case TG_MULTIPOINT:
         case TG_MULTILINESTRING:
         case TG_MULTIPOLYGON:
-        case TG_GEOMETRYCOLLECTION: {
-            bool contains = false;
-            if (geom->multi && geom->multi->ngeoms > 0) {
-                contains = true;
-                for (int i = 0; i < geom->multi->ngeoms; i++) {
-                    if (!line_contains_geom(line, geom->multi->geoms[i])) {
-                        contains = false;
-                        break;
-                    }
-                }
-            }
-            return contains;
-        }}
+        case TG_GEOMETRYCOLLECTION:
+            return line_covers_collection(line, geom, true);
+        }
     }
     return false;
 }

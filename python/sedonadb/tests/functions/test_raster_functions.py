@@ -935,8 +935,10 @@ def test_rs_summarystats_of_rs_frompath_many_rows(con, sedona_testing):
             assert got["m"].iloc[i] == means[path], i
 
 
-@pytest.mark.parametrize("io_concurrency", [1, 4])
-def test_rs_frompath_and_loads_under_a_small_io_budget(sedona_testing, io_concurrency):
+@pytest.mark.parametrize("gdal_open_concurrency", [1, 4])
+def test_rs_frompath_and_loads_under_a_small_io_budget(
+    sedona_testing, gdal_open_concurrency
+):
     # RS_FromPath's opens and the pixel loads after them share the session's
     # I/O budget. At a budget of 1 they take turns; the results must match
     # the default budget's. A connection of its own, so the setting does not
@@ -950,7 +952,9 @@ def test_rs_frompath_and_loads_under_a_small_io_budget(sedona_testing, io_concur
         FROM frompath_budget ORDER BY id
     """
     expected = con.sql(query).to_pandas()
-    con.sql(f"SET sedona.raster.io_concurrency = {io_concurrency}").execute()
+    con.sql(
+        f"SET sedona.raster.gdal_open_concurrency = {gdal_open_concurrency}"
+    ).execute()
     got = con.sql(query).to_pandas()
     pd.testing.assert_frame_equal(got, expected)
 

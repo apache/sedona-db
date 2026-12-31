@@ -53,7 +53,8 @@ impl<T: Send + Sync> InitOnceArray<T> {
     /// Panics if index is out of bounds (internal API, bounds checking is caller's responsibility).
     pub fn set_if_null(&self, index: usize, value: Box<T>) -> (&T, bool) {
         let new_ptr = Box::into_raw(value);
-        let result = self.ptrs[index].compare_exchange_weak(
+        // A strong compare_exchange guarantees that Err contains a non-null pointer.
+        let result = self.ptrs[index].compare_exchange(
             std::ptr::null_mut(),
             new_ptr,
             Ordering::AcqRel,

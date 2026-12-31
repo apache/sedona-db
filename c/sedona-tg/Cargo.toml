@@ -37,6 +37,7 @@ rstest = { workspace = true }
 sedona-testing = { workspace = true, features = ["criterion"] }
 wkb = { workspace = true }
 geo = { workspace = true }
+geo-traits = { workspace = true }
 
 [dependencies]
 arrow-schema = { workspace = true }
@@ -45,6 +46,7 @@ datafusion-common = { workspace = true }
 datafusion-expr = { workspace = true }
 sedona-expr = { workspace = true }
 sedona-functions = { workspace = true }
+sedona-geometry = { workspace = true }
 sedona-schema = { workspace = true }
 thiserror = { workspace = true }
 

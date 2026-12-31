@@ -26,6 +26,7 @@
 //!
 //! Supported stores are local files, S3, and HTTP(S).
 
+mod chunk_codec;
 mod coords;
 mod dtype;
 mod geozarr;
@@ -33,6 +34,7 @@ mod loader;
 mod raster_loader;
 mod source_uri;
 
+pub use chunk_codec::ZarrCodec;
 pub use loader::ZarrChunkReader;
 pub use raster_loader::{
     DEFAULT_ARRAY_HANDLE_CAPACITY, DEFAULT_ARRAY_HANDLE_TTL, DEFAULT_LOAD_CONCURRENCY, HandleStats,

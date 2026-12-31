@@ -133,6 +133,12 @@ if(NOT MSVC)
   set(CMAKE_ECHO_FLAGS ${CMAKE_CXX_FLAGS})
   set(CMAKE_ECHO_LINK_FLAGS ${CMAKE_CXX_LINK_FLAGS})
   set(CMAKE_ECHO_IMPLICIT_LINK_DIRECTORIES ${CMAKE_CXX_IMPLICIT_LINK_DIRECTORIES})
+  # Match C++ implicit link libraries so CMake does not emit compiler/CRT runtime
+  # libraries (e.g., -lmingw32, -lgcc, -lmingwex) into linker_flags.txt. The
+  # C++ standard library is appended explicitly below, and emitting -lmingwex
+  # ahead of other static libraries (like Rtools' libpoppler.a) causes DllMain
+  # multiple-definition errors when linking a Windows DLL.
+  set(CMAKE_ECHO_IMPLICIT_LINK_LIBRARIES ${CMAKE_CXX_IMPLICIT_LINK_LIBRARIES})
 
   # Pass the resolved flags as arguments instead of embedding them in a quoted
   # shell command. The extra sh -c quoting breaks under Windows/Rtools.

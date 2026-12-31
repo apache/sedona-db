@@ -18,10 +18,11 @@ use core::fmt;
 use std::{mem::transmute, sync::Arc};
 
 use arrow::compute::{concat as arrow_concat, interleave as arrow_interleave};
-use arrow_array::{Array, ArrayRef, Float64Array, RecordBatch};
+use arrow_array::{Array, ArrayRef, Float64Array, RecordBatch, types::Float64Type};
 use arrow_schema::DataType;
 use datafusion_common::{
-    JoinSide, Result, ScalarValue, exec_datafusion_err, utils::proxy::VecAllocExt,
+    JoinSide, Result, ScalarValue, cast::as_float64_array, exec_datafusion_err,
+    utils::proxy::VecAllocExt,
 };
 use datafusion_expr::ColumnarValue;
 use datafusion_physical_expr::PhysicalExpr;
@@ -565,7 +566,12 @@ impl DistanceOperandEvaluator {
         };
 
         let maybe_distance = if should_expand {
-            Some(self.inner.distance.evaluate(batch)?)
+            let distance = self.inner.distance.evaluate(batch)?;
+            if self.inner.is_strict {
+                Some(strict_distance(&distance)?)
+            } else {
+                Some(distance)
+            }
         } else {
             None
         };
@@ -576,6 +582,21 @@ impl DistanceOperandEvaluator {
             self.evaluated_array_factory.as_ref(),
             maybe_distance.as_ref(),
         )
+    }
+}
+
+/// The refiners keep the pairs within the distance, including those exactly at it. To leave
+/// those out, use the largest distance below it: `x < d` is `x <= d.next_down()`.
+fn strict_distance(distance: &ColumnarValue) -> Result<ColumnarValue> {
+    match distance.cast_to(&DataType::Float64, None)? {
+        ColumnarValue::Scalar(ScalarValue::Float64(distance)) => Ok(ColumnarValue::Scalar(
+            ScalarValue::Float64(distance.map(f64::next_down)),
+        )),
+        ColumnarValue::Array(array) => {
+            let distances = as_float64_array(&array)?.unary::<_, Float64Type>(f64::next_down);
+            Ok(ColumnarValue::Array(Arc::new(distances)))
+        }
+        _ => sedona_internal_err!("Distance columnar value is not a Float64"),
     }
 }
 
