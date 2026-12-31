@@ -66,6 +66,25 @@ pub fn assert_value_equal(actual: &ColumnarValue, expected: &ColumnarValue) {
 /// For WKB and item-level CRS arrays, report the first differing row and
 /// both geometries as WKT. Compare WKB bytes exactly, including the encoding.
 pub fn assert_array_equal(actual: &ArrayRef, expected: &ArrayRef, sedona_type: &SedonaType) {
+    assert_array_equal_impl(actual, expected, sedona_type, false);
+}
+
+/// Compare geometry values topologically while checking storage, nulls, and item CRS.
+#[cfg(feature = "geo")]
+pub fn assert_array_equal_topologically(
+    actual: &ArrayRef,
+    expected: &ArrayRef,
+    sedona_type: &SedonaType,
+) {
+    assert_array_equal_impl(actual, expected, sedona_type, true);
+}
+
+fn assert_array_equal_impl(
+    actual: &ArrayRef,
+    expected: &ArrayRef,
+    sedona_type: &SedonaType,
+    compare_topologically: bool,
+) {
     for (label, array) in [("actual", actual), ("expected", expected)] {
         assert_eq!(
             array.data_type(),
@@ -86,14 +105,17 @@ pub fn assert_array_equal(actual: &ArrayRef, expected: &ArrayRef, sedona_type: &
         SedonaType::Wkb(_, _) => assert_wkb_sequences_equal(
             as_binary_array(actual).expect("actual Array must use Binary storage"),
             as_binary_array(expected).expect("expected Array must use Binary storage"),
+            compare_topologically,
         ),
         SedonaType::WkbLarge(_, _) => assert_wkb_sequences_equal(
             as_large_binary_array(actual).expect("actual Array must use LargeBinary storage"),
             as_large_binary_array(expected).expect("expected Array must use LargeBinary storage"),
+            compare_topologically,
         ),
         SedonaType::WkbView(_, _) => assert_wkb_sequences_equal(
             as_binary_view_array(actual).expect("actual Array must use BinaryView storage"),
             as_binary_view_array(expected).expect("expected Array must use BinaryView storage"),
+            compare_topologically,
         ),
         SedonaType::Arrow(DataType::Struct(fields)) if sedona_type.is_item_crs() => {
             let item_type = SedonaType::from_storage_field(&fields[0]).expect("invalid item type");
@@ -110,7 +132,7 @@ pub fn assert_array_equal(actual: &ArrayRef, expected: &ArrayRef, sedona_type: &
             }
             let (_, actual) = actual.flatten();
             let (_, expected) = expected.flatten();
-            assert_array_equal(&actual[0], &expected[0], &item_type);
+            assert_array_equal_impl(&actual[0], &expected[0], &item_type, compare_topologically);
             assert_eq!(&actual[1], &expected[1], "CRS values differ");
         }
         _ if actual.data_type() == RASTER.storage_type() => {
@@ -251,8 +273,11 @@ fn assert_arrow_scalar_equal(actual: &ScalarValue, expected: &ScalarValue) {
     }
 }
 
-fn assert_wkb_sequences_equal<'a, 'b, TActual, TExpected>(actual: TActual, expected: TExpected)
-where
+fn assert_wkb_sequences_equal<'a, 'b, TActual, TExpected>(
+    actual: TActual,
+    expected: TExpected,
+    compare_topologically: bool,
+) where
     TActual: IntoIterator<Item = Option<&'a [u8]>>,
     TExpected: IntoIterator<Item = Option<&'b [u8]>>,
 {
@@ -264,7 +289,7 @@ where
             expected_item,
             &actual_label,
             &expected_label,
-            false,
+            compare_topologically,
         );
     }
 }
@@ -460,7 +485,11 @@ mod tests {
         let big_endian = [
             0, 0, 0, 0, 1, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0,
         ];
-        assert_wkb_sequences_equal([Some(POINT.as_slice())], [Some(big_endian.as_slice())]);
+        assert_wkb_sequences_equal(
+            [Some(POINT.as_slice())],
+            [Some(big_endian.as_slice())],
+            false,
+        );
     }
 
     #[test]
@@ -621,7 +650,7 @@ actual is Utf8(\"foofy\"), expected Utf8(\"not foofy\")")]
     #[test]
     fn sequences_equal() {
         let sequence: Vec<Option<&[u8]>> = vec![Some(&POINT), None, Some(&[])];
-        assert_wkb_sequences_equal(sequence.clone(), sequence);
+        assert_wkb_sequences_equal(sequence.clone(), sequence, false);
     }
 
     #[test]
@@ -630,7 +659,7 @@ actual Array element #0 is POINT(1 2), expected Array element #0 is null")]
     fn sequences_with_difference() {
         let lhs: Vec<Option<&[u8]>> = vec![Some(&POINT), None, Some(&[])];
         let rhs: Vec<Option<&[u8]>> = vec![None, Some(&POINT), Some(&[])];
-        assert_wkb_sequences_equal(lhs, rhs);
+        assert_wkb_sequences_equal(lhs, rhs, false);
     }
 
     #[test]

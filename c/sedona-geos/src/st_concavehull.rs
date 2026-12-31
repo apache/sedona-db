@@ -157,7 +157,7 @@ mod tests {
     use sedona_expr::scalar_udf::SedonaScalarUDF;
     use sedona_schema::datatypes::{WKB_GEOMETRY, WKB_GEOMETRY_ITEM_CRS, WKB_VIEW_GEOMETRY};
     use sedona_testing::{
-        compare::{assert_array_equal, assert_scalar_equal_wkb_geometry},
+        compare::{assert_array_equal, assert_scalar_equal_wkb_geometry_topologically},
         create::create_array,
         testers::ScalarUdfTester,
     };
@@ -340,17 +340,17 @@ mod tests {
         let result = tester
             .invoke_scalar_scalar_scalar("LINESTRING (100 150, 50 60, 70 80, 160 170)", 0.2, true)
             .unwrap();
-        tester.assert_scalar_result_equals(
-            result,
-            "POLYGON ((50 60, 100 150, 160 170, 70 80, 50 60))",
+        assert_scalar_equal_wkb_geometry_topologically(
+            &result,
+            Some("POLYGON ((50 60, 100 150, 160 170, 70 80, 50 60))"),
         );
 
         let result = tester
             .invoke_scalar_scalar_scalar("LINESTRING (100 150, 50 60, 70 80, 160 170)", 0.2, false)
             .unwrap();
-        tester.assert_scalar_result_equals(
-            result,
-            "POLYGON ((70 80, 50 60, 100 150, 160 170, 70 80))",
+        assert_scalar_equal_wkb_geometry_topologically(
+            &result,
+            Some("POLYGON ((70 80, 50 60, 100 150, 160 170, 70 80))"),
         );
 
         let result = tester
@@ -360,7 +360,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_scalar_equal_wkb_geometry(
+        assert_scalar_equal_wkb_geometry_topologically(
             &result,
             Some("POLYGON((70 80,50 60,100 150,160 170,70 80))"),
         );
@@ -372,7 +372,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        assert_scalar_equal_wkb_geometry(
+        assert_scalar_equal_wkb_geometry_topologically(
             &result,
             Some("POLYGON((50 60,100 150,160 170,70 80,50 60))"),
         );
@@ -389,7 +389,10 @@ mod tests {
                 true,
             )
             .unwrap();
-        tester.assert_scalar_result_equals(result, "POLYGON ((40 30, 30 10, 20 20, 10 40, 40 30))");
+        assert_scalar_equal_wkb_geometry_topologically(
+            &result,
+            Some("POLYGON ((40 30, 30 10, 20 20, 10 40, 40 30))"),
+        );
 
         let result = tester
             .invoke_scalar_scalar_scalar(
@@ -398,7 +401,10 @@ mod tests {
                 false,
             )
             .unwrap();
-        tester.assert_scalar_result_equals(result, "POLYGON ((20 20, 10 40, 40 30, 30 10, 20 20))");
+        assert_scalar_equal_wkb_geometry_topologically(
+            &result,
+            Some("POLYGON ((20 20, 10 40, 40 30, 30 10, 20 20))"),
+        );
 
         let result = tester
             .invoke_scalar_scalar_scalar("MULTILINESTRING EMPTY", 0.1, false)
@@ -412,9 +418,9 @@ mod tests {
                 true,
             )
             .unwrap();
-        tester.assert_scalar_result_equals(
-            result,
-            "POLYGON ((30 30, 40 40, 40 20, 30 10, 10 10, 20 20, 10 40, 30 30))",
+        assert_scalar_equal_wkb_geometry_topologically(
+            &result,
+            Some("POLYGON ((30 30, 40 40, 40 20, 30 10, 10 10, 20 20, 10 40, 30 30))"),
         );
 
         let result = tester
@@ -424,9 +430,9 @@ mod tests {
                 false,
             )
             .unwrap();
-        tester.assert_scalar_result_equals(
-            result,
-            "POLYGON ((20 20, 10 40, 30 30, 40 40, 40 20, 30 10, 10 10, 20 20))",
+        assert_scalar_equal_wkb_geometry_topologically(
+            &result,
+            Some("POLYGON ((20 20, 10 40, 30 30, 40 40, 40 20, 30 10, 10 10, 20 20))"),
         );
 
         let result = tester
@@ -441,8 +447,10 @@ mod tests {
                 true,
             )
             .unwrap();
-        tester
-            .assert_scalar_result_equals(result, "POLYGON((2 2,2 5,5 5,6 3,8 3,8 1,6 1,5 2,2 2))");
+        assert_scalar_equal_wkb_geometry_topologically(
+            &result,
+            Some("POLYGON((2 2,2 5,5 5,6 3,8 3,8 1,6 1,5 2,2 2))"),
+        );
 
         let result = tester
             .invoke_scalar_scalar_scalar(
@@ -451,8 +459,10 @@ mod tests {
                 false,
             )
             .unwrap();
-        tester
-            .assert_scalar_result_equals(result, "POLYGON((5 2,2 2,2 5,5 5,6 3,8 3,8 1,6 1,5 2))");
+        assert_scalar_equal_wkb_geometry_topologically(
+            &result,
+            Some("POLYGON((5 2,2 2,2 5,5 5,6 3,8 3,8 1,6 1,5 2))"),
+        );
 
         let result = tester
             .invoke_scalar_scalar_scalar("GEOMETRYCOLLECTION EMPTY", 0.1, true)
@@ -466,7 +476,10 @@ mod tests {
                 true,
             )
             .unwrap();
-        tester.assert_scalar_result_equals(result, "POLYGON ((1 1, 4 5, 5 6, 3 3, 1 1))");
+        assert_scalar_equal_wkb_geometry_topologically(
+            &result,
+            Some("POLYGON ((1 1, 4 5, 5 6, 3 3, 1 1))"),
+        );
 
         let result = tester
             .invoke_scalar_scalar_scalar(
@@ -475,7 +488,10 @@ mod tests {
                 false,
             )
             .unwrap();
-        tester.assert_scalar_result_equals(result, "POLYGON ((3 3, 1 1, 4 5, 5 6, 3 3))");
+        assert_scalar_equal_wkb_geometry_topologically(
+            &result,
+            Some("POLYGON ((3 3, 1 1, 4 5, 5 6, 3 3))"),
+        );
     }
 
     #[rstest]

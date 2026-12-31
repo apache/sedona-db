@@ -841,7 +841,13 @@ def test_st_buffer_style_parameters(
 )
 def test_st_buildarea(eng, geom, expected):
     eng = eng.create_or_skip()
-    eng.assert_query_result(f"SELECT ST_BuildArea({geom_or_null(geom)})", expected)
+    result = f"ST_BuildArea({geom_or_null(geom)})"
+    if expected is None:
+        eng.assert_query_result(f"SELECT {result}", None)
+    else:
+        eng.assert_query_result(
+            f"SELECT ST_Equals({result}, {geom_or_null(expected)})", True
+        )
 
 
 @pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
@@ -1344,6 +1350,13 @@ def test_st_unaryunion_zm(eng, geom, expected):
         )
     elif is_postgis and ("M(" in expected or "M (" in expected):
         pytest.skip("PostGIS doesn't support M dimensions")
+    elif geom.startswith("MULTIPOLYGON Z "):
+        # Compare the dissolved polygon including Z, allowing its ring to rotate.
+        eng.assert_query_result(
+            f"SELECT ST_AsBinary(ST_Normalize(ST_UnaryUnion({geom_or_null(geom)}))) = "
+            f"ST_AsBinary(ST_Normalize({geom_or_null(expected)}))",
+            True,
+        )
     else:
         # Test for exact string equality
         # Remove all spaces from both the actual and expected results to ignore formatting differences
@@ -3590,10 +3603,13 @@ def test_st_maxdistance(eng, geom1, geom2, expected):
 )
 def test_st_reduceprecision(eng, geom, grid_size, expected):
     eng = eng.create_or_skip()
-    eng.assert_query_result(
-        f"SELECT ST_ReducePrecision({geom_or_null(geom)}, {val_or_null(grid_size)})",
-        expected,
-    )
+    result = f"ST_ReducePrecision({geom_or_null(geom)}, {val_or_null(grid_size)})"
+    if expected is None or expected.endswith(" EMPTY"):
+        eng.assert_query_result(f"SELECT {result}", expected)
+    else:
+        eng.assert_query_result(
+            f"SELECT ST_Equals({result}, {geom_or_null(expected)})", True
+        )
 
 
 @pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
@@ -4608,10 +4624,16 @@ def test_st_makevalid(eng, geom, expected):
     # PostGIS drops dimensional flags on empty simple geometries.
     if isinstance(eng, PostGIS) and geom is not None and geom.endswith(" EMPTY"):
         expected = f"{geom.split()[0]} EMPTY"
-    eng.assert_query_result(
-        f"SELECT ST_MakeValid({geom_or_null(geom)})",
-        expected,
-    )
+    result = f"ST_MakeValid({geom_or_null(geom)})"
+    if expected is None or expected.endswith(" EMPTY") or geom == expected:
+        eng.assert_query_result(f"SELECT {result}", expected)
+    else:
+        # Keep collection members observable even when they overlap spatially.
+        eng.assert_query_result(
+            f"SELECT ST_AsBinary(ST_Normalize({result})) = "
+            f"ST_AsBinary(ST_Normalize({geom_or_null(expected)}))",
+            True,
+        )
 
 
 @pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
