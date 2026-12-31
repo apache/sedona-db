@@ -42,6 +42,7 @@ mod st_geometries;
 mod st_geometryn;
 mod st_geometrytype;
 mod st_geomfromewkb;
+mod st_geomfromgeohash;
 mod st_geomfromwkb;
 mod st_geomfromwkt;
 mod st_haszm;

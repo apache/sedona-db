@@ -815,6 +815,44 @@ def test_prune_geography_parquet():
         )
 
 
+@pytest.mark.parametrize("geoparquet_version", ["1.1", "2.0"])
+@pytest.mark.parametrize(
+    ("x", "distance"),
+    [
+        # 1.0 - 0.7 is 0.30000000000000004
+        (0.3, 0.7),
+        # 1.0 - -5e-17 is 1.0
+        (-5e-17, 1.0),
+    ],
+)
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        "ST_DWithin(geom, ST_SetSRID(ST_Point(1, 0), 4326), {distance})",
+        "ST_Distance(geom, ST_SetSRID(ST_Point(1, 0), 4326)) <= {distance}",
+    ],
+)
+def test_prune_keeps_point_at_exact_distance(
+    con, tmp_path, geoparquet_version, x, distance, predicate
+):
+    # The matching point is the edge of the file's bounding box
+    points = con.sql(
+        f"""
+        SELECT id, ST_SetSRID(ST_Point(x, 0), 4326) AS geom
+        FROM (VALUES (1, {x!r}), (2, -5.0)) AS t(id, x)
+        """
+    ).to_memtable()
+    path = tmp_path / "points.parquet"
+    points.to_parquet(path, geoparquet_version=geoparquet_version)
+
+    points.to_view("points", overwrite=True)
+    con.read_parquet(path).to_view("points_file", overwrite=True)
+    where = predicate.format(distance=distance)
+    for table in ("points", "points_file"):
+        result = con.sql(f"SELECT id FROM {table} WHERE {where}").to_arrow_table()
+        assert result["id"].to_pylist() == [1], table
+
+
 def test_prune_native_geometry_file_column_order(con, tmp_path):
     # Regression test for https://github.com/apache/sedona-db/issues/1687:
     # b.parquet stores geom and other_geom in the opposite order of the table

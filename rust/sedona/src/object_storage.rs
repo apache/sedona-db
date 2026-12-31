@@ -71,7 +71,8 @@ pub async fn ensure_object_store_registered_with_options(
     match state.runtime_env().object_store_registry.get_store(url) {
         Ok(_) => { /*Nothing to do here, store for this URL is already registered*/ }
         Err(_) => {
-            let table_options = object_store_table_options(state, scheme, custom_options)?;
+            let table_options =
+                object_store_table_options(state.default_table_options(), scheme, custom_options)?;
             let store = get_object_store(state, table_url.scheme(), url, &table_options).await?;
             state.runtime_env().register_object_store(url, store);
         }
@@ -80,12 +81,11 @@ pub async fn ensure_object_store_registered_with_options(
     Ok(())
 }
 
-fn object_store_table_options(
-    state: &SessionState,
+pub(crate) fn object_store_table_options(
+    mut table_options: TableOptions,
     scheme: &str,
     custom_options: Option<&HashMap<String, String>>,
 ) -> Result<TableOptions> {
-    let mut table_options = state.default_table_options();
     let option_prefix: Option<&str> = match scheme {
         #[cfg(feature = "aws")]
         "s3" | "oss" | "cos" => {
@@ -691,13 +691,39 @@ impl ConfigExtension for AzureOptions {
     const PREFIX: &'static str = "azure";
 }
 
-#[allow(unused_variables)]
-pub(crate) async fn get_object_store(
+async fn get_object_store(
     state: &SessionState,
     scheme: &str,
     url: &Url,
     table_options: &TableOptions,
 ) -> Result<Arc<dyn ObjectStore>, DataFusionError> {
+    match build_object_store(scheme, url, table_options).await? {
+        Some(store) => Ok(store),
+        // For other types, try to get from `object_store_registry`:
+        None => state
+            .runtime_env()
+            .object_store_registry
+            .get_store(url)
+            .map_err(|_| exec_datafusion_err!("Unsupported object store scheme: {}", scheme)),
+    }
+}
+
+/// Whether [`build_object_store`] makes a store for `scheme`.
+pub(crate) fn is_remote_scheme(scheme: &str) -> bool {
+    (cfg!(feature = "aws") && matches!(scheme, "s3" | "oss" | "cos"))
+        || (cfg!(feature = "gcp") && matches!(scheme, "gs" | "gcs"))
+        || (cfg!(feature = "azure") && matches!(scheme, "az" | "abfs" | "abfss"))
+        || (cfg!(feature = "http") && matches!(scheme, "http" | "https"))
+}
+
+/// The object store of the bucket or host of `url`, or `None` when `scheme`
+/// is not one of a remote store this is built with.
+#[allow(unused_variables, unreachable_code)]
+pub(crate) async fn build_object_store(
+    scheme: &str,
+    url: &Url,
+    table_options: &TableOptions,
+) -> Result<Option<Arc<dyn ObjectStore>>, DataFusionError> {
     let store: Arc<dyn ObjectStore> = match scheme {
         #[cfg(feature = "aws")]
         "s3" => {
@@ -748,16 +774,9 @@ pub(crate) async fn get_object_store(
                 .with_url(url.origin().ascii_serialization())
                 .build()?,
         ),
-        _ => {
-            // For other types, try to get from `object_store_registry`:
-            state
-                .runtime_env()
-                .object_store_registry
-                .get_store(url)
-                .map_err(|_| exec_datafusion_err!("Unsupported object store scheme: {}", scheme))?
-        }
+        _ => return Ok(None),
     };
-    Ok(store)
+    Ok(Some(store))
 }
 
 #[allow(unused_variables)]
@@ -797,7 +816,11 @@ pub(crate) async fn register_object_store_and_config_extensions(
         let url = table_path.as_ref();
 
         register_table_options_extension_from_scheme(&ctx.ctx, scheme);
-        let table_options = object_store_table_options(&ctx.ctx.state(), scheme, Some(options))?;
+        let table_options = object_store_table_options(
+            ctx.ctx.state().default_table_options(),
+            scheme,
+            Some(options),
+        )?;
 
         // Retrieve the appropriate object store based on the scheme, URL, and modified table options
         let store = get_object_store(&ctx.ctx.state(), scheme, url, &table_options).await?;

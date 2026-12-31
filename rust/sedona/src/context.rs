@@ -20,6 +20,7 @@ use std::{
 };
 
 use crate::exec::{create_plan_from_sql, resolve_sedona_catalog_ddl};
+use crate::lazy_object_store::LazyObjectStoreRegistry;
 use crate::object_storage::{
     ensure_object_store_registered_with_options, register_object_store_and_config_extensions,
 };
@@ -383,7 +384,10 @@ impl SedonaContext {
         // physical scalar subqueries discard Arrow field metadata.
         // Read before the session state is locked below: `runtime_env()`
         // takes that lock itself.
-        let object_stores = Arc::clone(&out.ctx.runtime_env().object_store_registry);
+        let mut object_stores = Arc::clone(&out.ctx.runtime_env().object_store_registry);
+        if dynamic_object_store {
+            object_stores = Arc::new(LazyObjectStoreRegistry::new(object_stores));
+        }
         let state_ref = out.ctx.state_ref();
         let mut state = state_ref.write();
         state
@@ -445,11 +449,13 @@ impl SedonaContext {
         // options from the snapshot taken when it was planned, and none of
         // them resizes anything, so a query planned before a `SET` cannot
         // undo it.
-        RasterLoaderConfig::from_handle(Arc::clone(&out.raster_loader_registry))
-            .with_cache(Arc::clone(&out.raster_chunk_cache))
-            .with_io_budget(out.raster_io_budget.clone())
-            .with_object_stores(object_stores)
-            .install(extensions);
+        let loader_config =
+            RasterLoaderConfig::from_handle(Arc::clone(&out.raster_loader_registry))
+                .with_cache(Arc::clone(&out.raster_chunk_cache))
+                .with_io_budget(out.raster_io_budget.clone())
+                .with_object_stores(Arc::clone(&object_stores));
+        let fetch_limits = loader_config.fetch_limits();
+        loader_config.install(extensions);
         drop(state);
 
         // Register the RS_EnsureLoaded UDF. It pulls the registry out of
@@ -473,6 +479,11 @@ impl SedonaContext {
             sedona_raster_gdal::GdalLoader::new().with_budget(out.raster_io_budget.clone()),
         ));
         out.register_chunk_codec(Arc::new(sedona_raster_gdal::GdalCodec::new()));
+        // `sedona.zarr` reads its array's chunks while decoding, through the
+        // session's stores and request slots but its own byte budget.
+        out.register_chunk_codec(Arc::new(sedona_raster_zarr::ZarrCodec::new(
+            sedona_raster::chunk_codec::ChunkIo::new(object_stores, fetch_limits.for_decoders()),
+        )));
 
         // Register table functions
         out.ctx.register_udtf(
@@ -1969,6 +1980,51 @@ mod tests {
         assert_eq!(
             df.schema().sedona_types().nth(1).unwrap().unwrap(),
             SedonaType::WkbView(Edges::Planar, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn geoparquet_constant_geometry() {
+        // The Parquet reader replaces a column that is constant or missing in a file with a
+        // literal, which has to keep the geometry type
+        let tmpdir = tempdir().unwrap();
+        let dir = tmpdir.path().to_string_lossy();
+        let ctx = SedonaContext::new_local_interactive().await.unwrap();
+        for (name, query) in [
+            ("same", "SELECT 1 AS id, ST_Point(1, 2) AS geometry"),
+            ("null", "SELECT 2 AS id, ST_GeomFromText(NULL) AS geometry"),
+            ("missing", "SELECT 3 AS id"),
+        ] {
+            ctx.sql(&format!(
+                "COPY ({query}) TO '{dir}/{name}.parquet' STORED AS PARQUET"
+            ))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        }
+
+        let batches = ctx
+            .sql(&format!(
+                "SELECT id, ST_AsText(geometry) AS wkt FROM '{dir}/' ORDER BY id"
+            ))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_batches_eq!(
+            [
+                "+----+-------------+",
+                "| id | wkt         |",
+                "+----+-------------+",
+                "| 1  | POINT (1 2) |",
+                "| 2  |             |",
+                "| 3  |             |",
+                "+----+-------------+",
+            ],
+            &batches
         );
     }
 
