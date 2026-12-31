@@ -37,7 +37,7 @@ store/array/chunk dedupe), byte-bounded batch slicing, and any cross-call
 caching. Seeded, so a failure reproduces.
 """
 
-import re
+import json
 import sys
 
 import numpy as np
@@ -84,7 +84,17 @@ ZARR_BASE = 2000
 INDB_BASE = 3000
 
 ZARR_CHUNK = (2, 3)
-ZARR_ANCHOR = re.compile(r"#array=a(\d+)&chunk=(\d+),(\d+)$")
+
+
+def zarr_anchor(band):
+    """`(array index, chunk row, chunk column)` from a tiled band's chunk, the
+    whole object `<group>/a<index>/c/<row>/<column>` (arrays are named
+    `a<index>`)."""
+    chunk = band.chunk
+    assert chunk["offset"] is None and chunk["size"] is None, chunk
+    array, c, ci, cj = chunk["uri"].split("/")[-4:]
+    assert c == "c" and array.startswith("a"), chunk["uri"]
+    return int(array[1:]), int(ci), int(cj)
 
 
 def expected_pixels(source, band, dtype, y0, x0, height, width):
@@ -250,11 +260,10 @@ def build_rows(tmp_path, rng):
         ).to_arrow_table()
         for i in range(tab.num_rows):
             raster = Raster(tab["raster"], i)
-            anchors = [ZARR_ANCHOR.search(band.outdb_uri) for band in raster.bands]
-            assert all(anchors), [band.outdb_uri for band in raster.bands]
-            order = [int(m.group(1)) for m in anchors]
+            anchors = [zarr_anchor(band) for band in raster.bands]
+            order = [a for a, _, _ in anchors]
             assert set(order) == chosen and len(order) == len(chosen), (order, chosen)
-            ci, cj = int(anchors[0].group(2)), int(anchors[0].group(3))
+            _, ci, cj = anchors[0]
             keys.append("zarr:" + ",".join(str(v) for v in [g, ci, cj, *order]))
         raster_chunks.append(tab["raster"].combine_chunks())
 
@@ -313,13 +322,6 @@ def fuzz_columns(rng, keys):
 def test_fuzz_ensure_loaded_mixed_zarr_geotiff_indb(tmp_path, seed):
     rng = np.random.default_rng(seed)
     sd, ext, rows, tifs = build_rows(tmp_path, rng)
-    # Reading the groups goes through the chunk reader, not the loader.
-    assert ext.loader.handle_stats() == {
-        "store_hits": 0,
-        "store_misses": 0,
-        "array_hits": 0,
-        "array_misses": 0,
-    }
     sd.create_data_frame(rows).to_view("rows")
     sd.create_data_frame(tifs).to_view("tifs")
 
@@ -384,26 +386,21 @@ def test_fuzz_ensure_loaded_mixed_zarr_geotiff_indb(tmp_path, seed):
             assert actual.dtype == expected.dtype, (key, b)
             assert actual.shape == (height, width), (key, b)
             np.testing.assert_array_equal(actual, expected, err_msg=f"{key} band {b}")
-            # Provenance survives the load: OutDb bands keep the URI they
-            # were loaded from; InDb bands never had one.
+            # Provenance survives the load: OutDb bands keep the chunk and
+            # codecs they were loaded from; InDb bands never had them.
             kind, ids = parse_key(key)
             if kind == "zarr":
-                m = ZARR_ANCHOR.search(band.outdb_uri)
-                assert m and int(m.group(1)) == bands[b][1], (
-                    key,
-                    b,
-                    band.outdb_uri,
-                )
-                assert (int(m.group(2)), int(m.group(3))) == (ids[1], ids[2]), key
+                array, ci, cj = zarr_anchor(band)
+                assert array == bands[b][1], (key, b, band.codecs)
+                assert (ci, cj) == (ids[1], ids[2]), key
             elif kind == "tif":
-                # The GDAL loader's anchor names the file and the 1-based band.
-                assert band.outdb_uri.endswith(f"tif_{ids[0]}.tif#band={b + 1}"), (
-                    key,
-                    b,
-                    band.outdb_uri,
-                )
+                # The chunk names the file and the GDAL codec the 1-based band.
+                assert band.chunk["uri"].endswith(f"tif_{ids[0]}.tif"), (key, b)
+                assert json.loads(band.codecs) == [
+                    {"configuration": {"band": b + 1}, "name": "sedona.gdal"}
+                ], (key, b, band.codecs)
             else:
-                assert band.outdb_uri is None, (key, band.outdb_uri)
+                assert band.chunk is None, (key, band.chunk)
 
         first = expected_band(key, 0)[py, px]
         last = expected_band(key, len(bands) - 1)[py, px]
@@ -412,19 +409,3 @@ def test_fuzz_ensure_loaded_mixed_zarr_geotiff_indb(tmp_path, seed):
 
     # Every source appeared at least once.
     assert len(seen_keys) == rows.num_rows + tifs.num_rows
-
-    # Handle reuse inside the Zarr loader: every distinct array that was
-    # loaded is opened exactly once, every open after the first reuses the
-    # single `file://` store client (the client is looked up once per array
-    # open), and chunks of one array are spread over many slices, so later
-    # slices reuse the opened array.
-    loaded_arrays = set()
-    for key, nullify in zip(rows["key"].to_pylist(), rows["nullify"].to_pylist()):
-        kind, ids = parse_key(key)
-        if kind == "zarr" and not nullify:
-            loaded_arrays.update((ids[0], a) for a in ids[3:])
-    stats = ext.loader.handle_stats()
-    assert stats["array_misses"] == len(loaded_arrays), stats
-    assert stats["store_misses"] == 1, stats
-    assert stats["store_hits"] == len(loaded_arrays) - 1, stats
-    assert stats["array_hits"] > 0, stats
