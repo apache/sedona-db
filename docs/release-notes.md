@@ -194,6 +194,7 @@
 * chore(python/sedonadb): Mark the Python package as typed (#1623)
 * build(python): Raise the minimum Python version to 3.10 (#1539)
 * chore(deps): Upgrade RMM to 26.10 for libgpuspatial (#1633)
+* chore(deps): Update mimalloc and libmimalloc-sys to 3.7 (#1753, #1787)
 * chore(rust): Bump las to 0.11.3 and laz to 0.14.0 (#1603)
 * feat(benchmarks): Compare GeoPolars scalar operations and add item-level CRS operation benchmarks (#1675, #1725)
 * docs: Add Geography/Edges and Data Types concept pages (#1721)
