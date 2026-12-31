@@ -14,6 +14,11 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+
+// One test input in this file is from the test suite of the JTS Topology Suite
+// (https://github.com/locationtech/jts), used under the Eclipse Distribution
+// License 1.0. See the LICENSE file at the root of this repository.
+
 #include "array_stream.hpp"
 #include "gpuspatial/loader/device_geometries.hpp"
 #include "gpuspatial/loader/parallel_wkb_loader.hpp"
@@ -29,12 +34,13 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_uvector.hpp>
 
-#include <algorithm>
 #include <cmath>
-#include <cstdlib>
+#include <cstdint>
 #include <limits>
+#include <random>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 // ============================================================================
@@ -200,24 +206,30 @@ void CheckDistanceAgainstGeos(rmm::cuda_stream_view stream, const std::string& w
   EXPECT_NEAR(d21, expected, tol);
 }
 
-std::string MakeRandomPolygonWkt(double cx, double cy, double r, size_t num_points) {
-  std::vector<double> angle(num_points);
-  std::vector<double> radius(num_points);
-  constexpr double kPi = 3.14159265358979323846;
-  for (size_t i = 0; i < num_points; ++i) {
-    angle[i] = 2.0 * kPi * std::rand() / RAND_MAX;
-    radius[i] = r * std::rand() / RAND_MAX;
+// Returns the WKT of a polygon with num_vertices vertices around the point (cx, cy).
+// The vertices are at evenly spaced angles, each at a distance from the point picked
+// between min_radius and max_radius, so the ring never crosses itself.
+std::string MakeStarPolygonWkt(double cx, double cy, double min_radius, double max_radius,
+                               size_t num_vertices, uint32_t seed) {
+  std::mt19937 gen(seed);
+  std::uniform_real_distribution<double> radius_dist(min_radius, max_radius);
+  const double step = 2.0 * std::acos(-1.0) / static_cast<double>(num_vertices);
+
+  std::vector<std::pair<double, double>> ring;
+  ring.reserve(num_vertices + 1);
+  for (size_t i = 0; i < num_vertices; ++i) {
+    double radius = radius_dist(gen);
+    double theta = step * static_cast<double>(i);
+    ring.emplace_back(cx + radius * std::cos(theta), cy + radius * std::sin(theta));
   }
-  std::sort(angle.begin(), angle.end());
+  ring.push_back(ring.front());
 
   std::ostringstream ss;
-  ss.precision(15);
+  ss.precision(17);
   ss << "POLYGON((";
-  for (size_t i = 0; i < num_points; ++i) {
-    size_t idx = (i == num_points - 1) ? 0 : i;
+  for (size_t i = 0; i < ring.size(); ++i) {
     if (i > 0) ss << ", ";
-    ss << (cx + radius[idx] * std::cos(angle[idx])) << " "
-       << (cy + radius[idx] * std::sin(angle[idx]));
+    ss << ring[i].first << " " << ring[i].second;
   }
   ss << "))";
   return ss.str();
@@ -226,106 +238,110 @@ std::string MakeRandomPolygonWkt(double cx, double cy, double r, size_t num_poin
 }  // namespace
 
 // ============================================================================
-// 1. Borrowed from GEOS DistanceOpTest.cpp (tests 1..27)
+// 1. Points against Multi-Part Geometries, Segments, EMPTY & Large Polygons
 // ============================================================================
 
-TEST(GpuDistanceTest, GeosDistanceOpTests) {
+TEST(GpuDistanceTest, PointsAgainstMultiPartGeometries) {
   rmm::cuda_stream stream;
 
+  const std::string kLine = "LINESTRING(-5 12, 20 12, 45 30, 45 55)";
+  const std::string kMultiLine =
+      "MULTILINESTRING((60 -10, 80 5, 95 5), (-5 12, 20 12, 45 30, 45 55))";
+  // An L-shaped polygon with a rectangular hole
   const std::string kPolyWithHole =
-      "POLYGON((34 54, 60 34, 60 54, 34 54),(50 50, 52 50, 52 48, 50 48, 50 50))";
+      "POLYGON((60 20, 100 20, 100 50, 80 50, 80 70, 60 70, 60 20), "
+      "(66 26, 66 44, 76 44, 76 26, 66 26))";
+  // The L-shaped polygon and a pentagon with a triangular hole
   const std::string kMultiPolyWithHoles =
-      "MULTIPOLYGON(((34 54, 60 34, 60 54, 34 54),(50 50, 52 50, 52 48, 50 48, 50 50)),"
-      "((100 100, 150 100, 150 150, 100 150, 100 100),(120 120, 120 130, 130 130, 130 120, 120 120)))";
-  const std::string kBigCollection =
-      "GEOMETRYCOLLECTION(" + kMultiPolyWithHoles + ", " + kPolyWithHole +
-      ", MULTILINESTRING((34 54, 60 34),(0 10, 50 10, 100 50)), "
-      "LINESTRING(0 10, 50 10, 100 50), MULTIPOINT((10 0), (50 30)), POINT(10 0))";
+      "MULTIPOLYGON(((60 20, 100 20, 100 50, 80 50, 80 70, 60 70, 60 20), "
+      "(66 26, 66 44, 76 44, 76 26, 66 26)), "
+      "((130 90, 170 90, 180 120, 150 140, 120 120, 130 90), "
+      "(140 105, 160 105, 150 120, 140 105)))";
+  const std::string kCollection = "GEOMETRYCOLLECTION(" + kMultiPolyWithHoles + ", " +
+                                  kMultiLine +
+                                  ", MULTIPOINT((-30 -30), (200 10)), POINT(0 90))";
 
-  // test<1>..test<8>: Point vs all types
-  CheckDistanceAgainstGeos(stream, "POINT(0 0)", "POINT(10 0)");
-  CheckDistanceAgainstGeos(stream, "POINT(0 0)", "MULTIPOINT((10 0), (50 30))");
-  CheckDistanceAgainstGeos(stream, "POINT(3 0)", "LINESTRING(0 10, 50 10, 100 50)");
-  CheckDistanceAgainstGeos(
-      stream, "POINT(3 0)", "MULTILINESTRING((34 54, 60 34),(0 10, 50 10, 100 50))");
-  CheckDistanceAgainstGeos(stream, "POINT(35 60)", kPolyWithHole);
-  CheckDistanceAgainstGeos(stream, "POINT(35 60)", kMultiPolyWithHoles);
-  CheckDistanceAgainstGeos(stream, "POINT(35 60)", kBigCollection);
-  CheckDistanceAgainstGeos(stream, "POINT(35 60)", "GEOMETRYCOLLECTION EMPTY");
+  const std::vector<std::string> targets = {
+      "POINT(8 15)", "MULTIPOINT((8 15), (120 -40))",
+      kLine,         kMultiLine,
+      kPolyWithHole, kMultiPolyWithHoles,
+      kCollection,   "GEOMETRYCOLLECTION EMPTY",
+  };
+  const std::vector<std::string> probes = {
+      "POINT(0 0)",
+      // In the hole of the L-shaped polygon
+      "POINT(70 35)",
+      // In the hole of the pentagon
+      "POINT(150 110)",
+      // In the solid part of the L-shaped polygon
+      "POINT(90 30)",
+      "MULTIPOINT((0 0), (-90 40))",
+      "MULTIPOINT((-150 0), (70 35))",
+      "MULTIPOINT((300 -80), (150 110))",
+  };
 
-  // test<9>..test<16>: MultiPoint vs all types
-  CheckDistanceAgainstGeos(stream, "MULTIPOINT((10 0), (50 30))", "POINT(10 0)");
-  CheckDistanceAgainstGeos(stream, "MULTIPOINT((10 0), (50 30))",
-                           "MULTIPOINT((0 0), (150 30))");
-  CheckDistanceAgainstGeos(stream, "MULTIPOINT((3 0), (200 30))",
-                           "LINESTRING(0 10, 50 10, 100 50)");
-  CheckDistanceAgainstGeos(stream, "MULTIPOINT((3 0), (-50 30))",
-                           "MULTILINESTRING((34 54, 60 34),(0 10, 50 10, 100 50))");
-  CheckDistanceAgainstGeos(stream, "MULTIPOINT((-100 0), (35 60))", kPolyWithHole);
-  CheckDistanceAgainstGeos(stream, "MULTIPOINT((-100 0), (35 60))", kMultiPolyWithHoles);
-  CheckDistanceAgainstGeos(stream, "MULTIPOINT((-100 0), (35 60))", kBigCollection);
-  CheckDistanceAgainstGeos(stream, "MULTIPOINT((-100 0), (35 60))",
-                           "GEOMETRYCOLLECTION EMPTY");
+  for (const auto& probe : probes) {
+    for (const auto& target : targets) {
+      CheckDistanceAgainstGeos(stream, probe, target);
+    }
+  }
+}
 
-  // test<17>, test<18>: Ticket #236
-  CheckDistanceAgainstGeos(
-      stream, "POLYGON((0 0, 0 1, 1 1, 1 0, 0 0))",
-      "POLYGON((1.25 0.25, 1.25 0.75, 1.75 0.75, 1.75 0.25, 1.25 0.25))");
-  CheckDistanceAgainstGeos(stream, "LINESTRING(0 0, 0 1, 1 1, 1 0, 0 0)",
-                           "LINESTRING(2 0, 10 1, 10 10)");
+TEST(GpuDistanceTest, DisjointAndCollinearSegments) {
+  rmm::cuda_stream stream;
 
-  // test<20>: Shapely #560 (collinear overlapping segments with rational coords)
-  CheckDistanceAgainstGeos(stream,
-                           "LINESTRING(1 1.6666666666666667, 2 3.3333333333333335)",
-                           "LINESTRING(3 5, 0 0)");
-
-  // test<21>: JTS testDisjointCollinearSegments
+  // Two squares side by side
+  CheckDistanceAgainstGeos(stream, "POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))",
+                           "POLYGON((2.5 0.5, 3.5 0.5, 3.5 1.5, 2.5 1.5, 2.5 0.5))");
+  // A closed line and an open line that do not touch
+  CheckDistanceAgainstGeos(stream, "LINESTRING(0 0, 2 0, 2 2, 0 2, 0 0)",
+                           "LINESTRING(4 -1, 9 3, 9 12)");
+  // A segment that lies on another one, with coordinates that are not exact in binary
+  CheckDistanceAgainstGeos(stream, "LINESTRING(0.1 0.3, 0.7 2.1)",
+                           "LINESTRING(0 0, 1 3)");
+  // Disjoint collinear segments. From the JTS unit test
+  // BaseDistanceTest.testDisjointCollinearSegments.
   CheckDistanceAgainstGeos(stream, "LINESTRING(0.0 0.0, 9.9 1.4)",
                            "LINESTRING(11.88 1.68, 21.78 3.08)");
 
-  // test<22>..test<27>: EMPTY and collections with EMPTY components
-  CheckDistanceAgainstGeos(stream, "GEOMETRYCOLLECTION(POINT EMPTY, LINESTRING(0 0, 1 1))",
-                           "POINT(1 2)");
-  CheckDistanceAgainstGeos(stream, "POINT EMPTY", "LINESTRING EMPTY");
-  CheckDistanceAgainstGeos(stream, "GEOMETRYCOLLECTION(POINT EMPTY, LINESTRING EMPTY)",
-                           "LINESTRING EMPTY");
-  CheckDistanceAgainstGeos(stream, "GEOMETRYCOLLECTION(LINESTRING EMPTY, POINT(2 1))",
-                           "POINT(1 1)");
-  CheckDistanceAgainstGeos(stream, "GEOMETRYCOLLECTION(POINT(-2 0), POINT EMPTY)",
-                           "GEOMETRYCOLLECTION(POINT(1 0), LINESTRING(0 0, 1 0))");
-  CheckDistanceAgainstGeos(stream, "GEOMETRYCOLLECTION(POINT EMPTY)",
-                           "GEOMETRYCOLLECTION(POINT(1 0))");
+  // Exact and irrational distances with a tight tolerance
+  CheckDistanceAgainstGeos(stream, "POINT(1 2)", "POINT(4 6)", 1e-12);
+  CheckDistanceAgainstGeos(stream, "LINESTRING(0 0, 2 2)", "LINESTRING(5 1, 1 5)", 1e-12);
 }
 
-// ============================================================================
-// 2. Borrowed from GEOS GEOSDistanceTest.cpp (tests 1..5)
-// ============================================================================
-
-TEST(GpuDistanceTest, GeosCapiDistanceTests) {
+TEST(GpuDistanceTest, EmptyGeometriesAndEmptyComponents) {
   rmm::cuda_stream stream;
 
-  // test<1>: Ticket #377
-  CheckDistanceAgainstGeos(stream, "POINT(10 10)", "POINT(3 6)", 1e-12);
-
-  // test<2>: Complex random polygons (1000 vertices vs 500 vertices)
-  std::srand(12345);
-  std::string poly1 = MakeRandomPolygonWkt(-3, -8, 7, 1000);
-  std::string poly2 = MakeRandomPolygonWkt(14, 22, 6, 500);
-  CheckDistanceAgainstGeos(stream, poly1, poly2, 1e-9);
-
-  // test<3>: GEOS issue #295 (MultiPolygon containing an EMPTY polygon)
+  // Both sides empty
+  CheckDistanceAgainstGeos(stream, "POINT EMPTY", "LINESTRING EMPTY");
+  // A collection that holds only empty geometries is empty
+  CheckDistanceAgainstGeos(stream, "GEOMETRYCOLLECTION(POINT EMPTY, LINESTRING EMPTY)",
+                           "LINESTRING EMPTY");
+  CheckDistanceAgainstGeos(stream, "GEOMETRYCOLLECTION(POINT EMPTY)",
+                           "GEOMETRYCOLLECTION(POINT(4 3))");
+  // Empty components of a collection are skipped
   CheckDistanceAgainstGeos(
-      stream,
-      "MULTIPOLYGON(EMPTY, ((-0.14 44.9, -0.147 44.904, -0.1473 44.905, -0.14 44.9)))",
-      "POLYGON((0 0, 1 0, 1 1, 0 0))");
+      stream, "GEOMETRYCOLLECTION(POINT EMPTY, LINESTRING(0 0, 6 0))", "POINT(3 4)");
+  CheckDistanceAgainstGeos(stream, "GEOMETRYCOLLECTION(LINESTRING EMPTY, POINT(5 12))",
+                           "POINT(0 0)");
+  CheckDistanceAgainstGeos(stream, "GEOMETRYCOLLECTION(POINT(-6 0), POINT EMPTY)",
+                           "GEOMETRYCOLLECTION(POINT(2 0), LINESTRING(0 0, 2 0))");
+  // A MultiPolygon with an empty polygon
+  CheckDistanceAgainstGeos(stream, "MULTIPOLYGON(EMPTY, ((10 10, 14 10, 12 13, 10 10)))",
+                           "POLYGON((0 0, 3 0, 0 3, 0 0))");
+}
 
-  // test<4> & test<5>
-  CheckDistanceAgainstGeos(stream, "POINT(0 0)", "POINT(1 1)", 1e-12);
-  CheckDistanceAgainstGeos(stream, "LINESTRING(0 0, 1 1)", "LINESTRING(2 1, 1 2)", 1e-12);
+TEST(GpuDistanceTest, LargePolygons) {
+  rmm::cuda_stream stream;
+
+  // Two polygons with many vertices that are far apart
+  std::string poly1 = MakeStarPolygonWkt(-12, 5, 2.0, 6.0, 800, 1);
+  std::string poly2 = MakeStarPolygonWkt(9, -17, 1.5, 5.0, 600, 2);
+  CheckDistanceAgainstGeos(stream, poly1, poly2);
 }
 
 // ============================================================================
-// 4. Polygons with Holes, Containment & All 49 Type Combinations
+// 2. Polygons with Holes, Containment & All 49 Type Combinations
 // ============================================================================
 
 TEST(GpuDistanceTest, PolygonHolesAndContainment) {

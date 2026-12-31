@@ -14,6 +14,11 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+
+// Some test inputs in this file are from the test suite of the JTS Topology Suite
+// (https://github.com/locationtech/jts), used under the Eclipse Distribution
+// License 1.0. See the LICENSE file at the root of this repository.
+
 #define GPUSPATIAL_RELATE_TEST
 #include "test_common.hpp"
 
@@ -743,37 +748,43 @@ TEST(RelatePolygonRTTest, GeosDisparityCases) {
       "POLYGON ((2 5, 8 5, 5 9, 2 5))", false);
 }
 
-struct GeosPolyPolyCase {
+struct PolyPolyCase {
   const char* name;
   const char* wkt_a;
   const char* wkt_b;
 };
 
-TEST(RelatePolygonRTTest, AllGeosPolygonPolygonTestSuite) {
-  static const std::vector<GeosPolyPolyCase> cases = {
-    {"RelateNGTest::test<42> PolygonsEdgeAdjacent", "POLYGON ((1 3, 3 3, 3 1, 1 1, 1 3))", "POLYGON ((5 3, 5 1, 3 1, 3 3, 5 3))"},
-    {"RelateNGTest::test<43> PolygonsEdgeAdjacent2", "POLYGON ((1 3, 4 3, 3 0, 1 1, 1 3))", "POLYGON ((5 3, 5 1, 3 0, 4 3, 5 3))"},
-    {"RelateNGTest::test<44> PolygonsNested", "POLYGON ((1 9, 9 9, 9 1, 1 1, 1 9))", "POLYGON ((2 8, 8 8, 8 2, 2 2, 2 8))"},
-    {"RelateNGTest::test<45> PolygonsOverlapProper", "POLYGON ((1 1, 1 7, 7 7, 7 1, 1 1))", "POLYGON ((2 8, 8 8, 8 2, 2 2, 2 8))"},
-    {"RelateNGTest::test<46> PolygonsOverlapAtNodes", "POLYGON ((1 5, 5 5, 5 1, 1 1, 1 5))", "POLYGON ((7 3, 5 1, 3 3, 5 5, 7 3))"},
-    {"RelateNGTest::test<47> PolygonsContainedAtNodes", "POLYGON ((1 5, 5 5, 6 2, 1 1, 1 5))", "POLYGON ((1 1, 5 5, 6 2, 1 1))"},
-    {"RelateNGTest::test<48> PolygonsNestedWithHole", "POLYGON ((40 60, 420 60, 420 320, 40 320, 40 60), (200 140, 160 220, 260 200, 200 140))", "POLYGON ((80 100, 360 100, 360 280, 80 280, 80 100))"},
-    {"RelateNGTest::test<49> PolygonsOverlappingWithBoundaryInside", "POLYGON ((100 60, 140 100, 100 140, 60 100, 100 60))", "MULTIPOLYGON (((80 40, 120 40, 120 80, 80 80, 80 40)), ((120 80, 160 80, 160 120, 120 120, 120 80)), ((80 120, 120 120, 120 160, 80 160, 80 120)), ((40 80, 80 80, 80 120, 40 120, 40 80)))"},
-    {"RelateNGTest::test<50> PolygonsOverlapVeryNarrow", "POLYGON ((120 100, 120 200, 200 200, 200 100, 120 100))", "POLYGON ((100 100, 100000 110, 100000 100, 100 100))"},
-    {"RelateNGTest::test<51> ValidateRelateAA_86", "POLYGON ((170 120, 300 120, 250 70, 120 70, 170 120))", "POLYGON ((150 150, 410 150, 280 20, 20 20, 150 150), (170 120, 330 120, 260 50, 100 50, 170 120))"},
-    {"RelateNGTest::test<52> ValidateRelateAA_97", "POLYGON ((330 150, 200 110, 150 150, 280 190, 330 150))", "MULTIPOLYGON (((140 110, 260 110, 170 20, 50 20, 140 110)), ((300 270, 420 270, 340 190, 220 190, 300 270)))"},
-    {"RelateNGTest::test<53> AdjacentPolygons", "POLYGON ((1 9, 6 9, 6 1, 1 1, 1 9))", "POLYGON ((9 9, 9 4, 6 4, 6 9, 9 9))"},
-    {"RelateNGTest::test<54> AdjacentPolygonsTouchingAtPoint", "POLYGON ((1 9, 6 9, 6 1, 1 1, 1 9))", "POLYGON ((9 9, 9 4, 6 4, 7 9, 9 9))"},
-    {"RelateNGTest::test<55> AdjacentPolygonsOverlappping", "POLYGON ((1 9, 6 9, 6 1, 1 1, 1 9))", "POLYGON ((9 9, 9 4, 6 4, 5 9, 9 9))"},
-    {"RelateNGTest::test<56> ContainsProperlyPolygonContained", "POLYGON ((1 9, 9 9, 9 1, 1 1, 1 9))", "POLYGON ((2 8, 5 8, 5 5, 2 5, 2 8))"},
-    {"RelateNGTest::test<57> ContainsProperlyPolygonTouching", "POLYGON ((1 9, 9 9, 9 1, 1 1, 1 9))", "POLYGON ((9 1, 5 1, 5 5, 9 5, 9 1))"},
-    {"RelateNGTest::test<58> ContainsProperlyPolygonsOverlapping", "MULTIPOLYGON (((1 9, 6 9, 6 4, 1 4, 1 9)), ((2 4, 6 7, 9 1, 2 4)))", "POLYGON ((5 5, 6 5, 6 4, 5 4, 5 5))"},
-    {"RelateNGTest::test<60> RepeatedPointAA", "POLYGON ((1 9, 9 7, 9 1, 1 3, 1 9))", "POLYGON ((1 3, 1 3, 1 3, 3 7, 9 7, 9 7, 1 3))"},
-    {"RelateNGTest::test<63> PreparedTest", "POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))", "POLYGON((0.5 0.5, 1.5 0.5, 1.5 1.5, 0.5 1.5, 0.5 0.5))"},
-    {"RelateNGRobustnessTest::test<13> testGEOS_766", "POLYGON ((26639.240191093646 6039.3615818717535, 26639.240191093646 5889.361620883223, 28000.000095100608 5889.362081553552, 28000.000095100608 6039.361620882992, 28700.00019021402 6039.361620882992, 28700.00019021402 5889.361822800367, 29899.538842431968 5889.362160452064, 32465.59665091549 5889.362882757903, 32969.2837182586 -1313.697771558439, 31715.832811969216 -1489.87008918589, 31681.039836323587 -1242.3030298361555, 32279.3890331618 -1158.210534269224, 32237.63710287376 -861.1301136466199, 32682.89764107368 -802.0828534499739, 32247.445200905553 5439.292852892075, 31797.06861513178 5439.292852892075, 31797.06861513178 5639.36178850523, 29899.538849750803 5639.361268079038, 26167.69458275995 5639.3602445643955, 26379.03654594742 2617.0293071870683, 26778.062167926924 2644.9318977193907, 26792.01346261031 2445.419086759444, 26193.472956813417 2403.5650586598513, 25939.238114175267 6039.361685403233, 26639.240191093646 6039.3615818717535), (32682.89764107368 -802.0828534499738, 32682.89764107378 -802.0828534499669, 32247.445200905655 5439.292852892082, 32247.445200905553 5439.292852892075, 32682.89764107368 -802.0828534499738))", "POLYGON ((32450.100392347143 5889.362314133216, 32050.104955691 5891.272957209961, 32100.021071878822 16341.272221116333, 32500.016508656867 16339.361578039587, 32450.100392347143 5889.362314133216))"},
-    {"RelateNGRobustnessTest::test<14> testGEOS_1026", "POLYGON((335645.7810000004 5677846.65,335648.6579999998 5677845.801999999,335650.8630842535 5677845.143617179,335650.77673334075 5677844.7250704905,335642.90299999993 5677847.498,335645.7810000004 5677846.65))", "POLYGON((335642.903 5677847.498,335642.894 5677847.459,335645.92 5677846.69,335647.378 5677852.523,335644.403 5677853.285,335644.374 5677853.293,335642.903 5677847.498))"},
-    {"RelateNGRobustnessTest::test<16> testPostGIS_5362", "POLYGON ((-707259.66 -1121493.36, -707205.9 -1121605.808, -707310.5388 -1121540.5446, -707318.8200000001 -1121533.21, -707259.66 -1121493.36))", "POLYGON ((-707356.18 -1121550.69, -707332.82 -1121536.63, -707318.82 -1121533.21, -707321.72 -1121535.08, -707327.4 -1121539.21, -707356.18 -1121550.69))"},
-    {"RelateNGRobustnessTest::test<20> testGISSE_484691", "POLYGON ((1.839012980156925 43.169860517728324, 1.838983490127865 43.169860200336274, 1.838898525601717 43.169868281549725, 1.838918565176068 43.1699719478626, 1.838920733577112 43.16998636433192, 1.838978629555589 43.16997979090823, 1.838982586839382 43.169966339940714, 1.838974943184281 43.169918580432174, 1.839020497362873 43.169914572864634, 1.839012980156925 43.169860517728324))", "POLYGON ((1.8391355300979277 43.16987802887805, 1.83913336164737 43.16986361241434, 1.8390129801569248 43.169860517728324, 1.8390790978572837 43.16987292371998, 1.8390909520103162 43.16995581178317, 1.8391377530291442 43.16995091801345, 1.8391293863398452 43.16987796276235, 1.8391355300979277 43.16987802887805))"},
+// Polygon/polygon cases from the JTS test suite. The name of a case is the JTS unit test
+// it comes from (in modules/core/src/test/java/org/locationtech/jts/operation/relateng),
+// or the JTS test XML file (in modules/tests/src/test/resources/testxml) with the number
+// of the case in that file (counted from 1) and its description. The cases named
+// "Empty ..." are our own. The expected results are computed with GEOS when the test
+// runs.
+TEST(RelatePolygonRTTest, AllJtsPolygonPolygonTestSuite) {
+  static const std::vector<PolyPolyCase> cases = {
+    {"RelateNGTest.testPolygonsEdgeAdjacent", "POLYGON ((1 3, 3 3, 3 1, 1 1, 1 3))", "POLYGON ((5 3, 5 1, 3 1, 3 3, 5 3))"},
+    {"RelateNGTest.testPolygonsEdgeAdjacent2", "POLYGON ((1 3, 4 3, 3 0, 1 1, 1 3))", "POLYGON ((5 3, 5 1, 3 0, 4 3, 5 3))"},
+    {"RelateNGTest.testPolygonsNested", "POLYGON ((1 9, 9 9, 9 1, 1 1, 1 9))", "POLYGON ((2 8, 8 8, 8 2, 2 2, 2 8))"},
+    {"RelateNGTest.testPolygonsOverlapProper", "POLYGON ((1 1, 1 7, 7 7, 7 1, 1 1))", "POLYGON ((2 8, 8 8, 8 2, 2 2, 2 8))"},
+    {"RelateNGTest.testPolygonsOverlapAtNodes", "POLYGON ((1 5, 5 5, 5 1, 1 1, 1 5))", "POLYGON ((7 3, 5 1, 3 3, 5 5, 7 3))"},
+    {"RelateNGTest.testPolygonsContainedAtNodes", "POLYGON ((1 5, 5 5, 6 2, 1 1, 1 5))", "POLYGON ((1 1, 5 5, 6 2, 1 1))"},
+    {"RelateNGTest.testPolygonsNestedWithHole", "POLYGON ((40 60, 420 60, 420 320, 40 320, 40 60), (200 140, 160 220, 260 200, 200 140))", "POLYGON ((80 100, 360 100, 360 280, 80 280, 80 100))"},
+    {"RelateNGTest.testPolygonsOverlappingWithBoundaryInside", "POLYGON ((100 60, 140 100, 100 140, 60 100, 100 60))", "MULTIPOLYGON (((80 40, 120 40, 120 80, 80 80, 80 40)), ((120 80, 160 80, 160 120, 120 120, 120 80)), ((80 120, 120 120, 120 160, 80 160, 80 120)), ((40 80, 80 80, 80 120, 40 120, 40 80)))"},
+    {"RelateNGTest.testPolygonsOverlapVeryNarrow", "POLYGON ((120 100, 120 200, 200 200, 200 100, 120 100))", "POLYGON ((100 100, 100000 110, 100000 100, 100 100))"},
+    {"RelateNGTest.testValidateRelateAA_86", "POLYGON ((170 120, 300 120, 250 70, 120 70, 170 120))", "POLYGON ((150 150, 410 150, 280 20, 20 20, 150 150), (170 120, 330 120, 260 50, 100 50, 170 120))"},
+    {"RelateNGTest.testValidateRelateAA_97", "POLYGON ((330 150, 200 110, 150 150, 280 190, 330 150))", "MULTIPOLYGON (((140 110, 260 110, 170 20, 50 20, 140 110)), ((300 270, 420 270, 340 190, 220 190, 300 270)))"},
+    {"RelateNGTest.testAdjacentPolygons", "POLYGON ((1 9, 6 9, 6 1, 1 1, 1 9))", "POLYGON ((9 9, 9 4, 6 4, 6 9, 9 9))"},
+    {"RelateNGTest.testAdjacentPolygonsTouchingAtPoint", "POLYGON ((1 9, 6 9, 6 1, 1 1, 1 9))", "POLYGON ((9 9, 9 4, 6 4, 7 9, 9 9))"},
+    {"RelateNGTest.testAdjacentPolygonsOverlappping", "POLYGON ((1 9, 6 9, 6 1, 1 1, 1 9))", "POLYGON ((9 9, 9 4, 6 4, 5 9, 9 9))"},
+    {"RelateNGTest.testContainsProperlyPolygonContained", "POLYGON ((1 9, 9 9, 9 1, 1 1, 1 9))", "POLYGON ((2 8, 5 8, 5 5, 2 5, 2 8))"},
+    {"RelateNGTest.testContainsProperlyPolygonTouching", "POLYGON ((1 9, 9 9, 9 1, 1 1, 1 9))", "POLYGON ((9 1, 5 1, 5 5, 9 5, 9 1))"},
+    {"RelateNGTest.testContainsProperlyPolygonsOverlapping (A as a MULTIPOLYGON)", "MULTIPOLYGON (((1 9, 6 9, 6 4, 1 4, 1 9)), ((2 4, 6 7, 9 1, 2 4)))", "POLYGON ((5 5, 6 5, 6 4, 5 4, 5 5))"},
+    {"RelateNGTest.testRepeatedPointAA", "POLYGON ((1 9, 9 7, 9 1, 1 3, 1 9))", "POLYGON ((1 3, 1 3, 1 3, 3 7, 9 7, 9 7, 1 3))"},
+    {"RelateNGTest.testPreparedAA", "POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))", "POLYGON((0.5 0.5, 1.5 0.5, 1.5 1.5, 0.5 1.5, 0.5 0.5))"},
+    {"RelateNGRobustnessTest.testGEOS_766", "POLYGON ((26639.240191093646 6039.3615818717535, 26639.240191093646 5889.361620883223, 28000.000095100608 5889.362081553552, 28000.000095100608 6039.361620882992, 28700.00019021402 6039.361620882992, 28700.00019021402 5889.361822800367, 29899.538842431968 5889.362160452064, 32465.59665091549 5889.362882757903, 32969.2837182586 -1313.697771558439, 31715.832811969216 -1489.87008918589, 31681.039836323587 -1242.3030298361555, 32279.3890331618 -1158.210534269224, 32237.63710287376 -861.1301136466199, 32682.89764107368 -802.0828534499739, 32247.445200905553 5439.292852892075, 31797.06861513178 5439.292852892075, 31797.06861513178 5639.36178850523, 29899.538849750803 5639.361268079038, 26167.69458275995 5639.3602445643955, 26379.03654594742 2617.0293071870683, 26778.062167926924 2644.9318977193907, 26792.01346261031 2445.419086759444, 26193.472956813417 2403.5650586598513, 25939.238114175267 6039.361685403233, 26639.240191093646 6039.3615818717535), (32682.89764107368 -802.0828534499738, 32682.89764107378 -802.0828534499669, 32247.445200905655 5439.292852892082, 32247.445200905553 5439.292852892075, 32682.89764107368 -802.0828534499738))", "POLYGON ((32450.100392347143 5889.362314133216, 32050.104955691 5891.272957209961, 32100.021071878822 16341.272221116333, 32500.016508656867 16339.361578039587, 32450.100392347143 5889.362314133216))"},
+    {"RelateNGRobustnessTest.testGEOS_1026", "POLYGON((335645.7810000004 5677846.65,335648.6579999998 5677845.801999999,335650.8630842535 5677845.143617179,335650.77673334075 5677844.7250704905,335642.90299999993 5677847.498,335645.7810000004 5677846.65))", "POLYGON((335642.903 5677847.498,335642.894 5677847.459,335645.92 5677846.69,335647.378 5677852.523,335644.403 5677853.285,335644.374 5677853.293,335642.903 5677847.498))"},
+    {"RelateNGRobustnessTest.testPostGIS_5362", "POLYGON ((-707259.66 -1121493.36, -707205.9 -1121605.808, -707310.5388 -1121540.5446, -707318.8200000001 -1121533.21, -707259.66 -1121493.36))", "POLYGON ((-707356.18 -1121550.69, -707332.82 -1121536.63, -707318.82 -1121533.21, -707321.72 -1121535.08, -707327.4 -1121539.21, -707356.18 -1121550.69))"},
+    {"RelateNGRobustnessTest.testGISSE_484691", "POLYGON ((1.839012980156925 43.169860517728324, 1.838983490127865 43.169860200336274, 1.838898525601717 43.169868281549725, 1.838918565176068 43.1699719478626, 1.838920733577112 43.16998636433192, 1.838978629555589 43.16997979090823, 1.838982586839382 43.169966339940714, 1.838974943184281 43.169918580432174, 1.839020497362873 43.169914572864634, 1.839012980156925 43.169860517728324))", "POLYGON ((1.8391355300979277 43.16987802887805, 1.83913336164737 43.16986361241434, 1.8390129801569248 43.169860517728324, 1.8390790978572837 43.16987292371998, 1.8390909520103162 43.16995581178317, 1.8391377530291442 43.16995091801345, 1.8391293863398452 43.16987796276235, 1.8391355300979277 43.16987802887805))"},
     {"general/TestEqualsExact.xml [13] A - polygon with no holes, permuted", "POLYGON((40 60, 420 60, 420 320, 40 320, 40 60))", "POLYGON((420 60, 420 320, 40 320, 40 60, 420 60))"},
     {"general/TestEqualsExact.xml [17] mA - permuted", "MULTIPOLYGON (((50 100, 100 100, 100 50, 50 50, 50 100)), ((150 100, 200 100, 200 50, 150 50, 150 100)))", "MULTIPOLYGON (((150 100, 200 100, 200 50, 150 50, 150 100)), ((50 100, 100 100, 100 50, 50 50, 50 100)))"},
     {"general/TestPreparedPolygonPredicate.xml [18] A/A - two equal polygons", "POLYGON((20 20, 20 100, 120 100, 140 20, 20 20))", "POLYGON((20 20, 20 100, 120 100, 140 20, 20 20))"},
@@ -794,17 +805,11 @@ TEST(RelatePolygonRTTest, AllGeosPolygonPolygonTestSuite) {
     {"general/TestRelateAA.xml [11] AA - A-hole contains B, boundaries touch in line", "POLYGON( (0 200, 0 0, 200 0, 200 200, 0 200), (20 180, 130 180, 130 30, 20 30, 20 180))", "POLYGON( (60 90, 130 90, 130 30, 60 30, 60 90))"},
     {"general/TestRelateAA.xml [12] AA - A-hole contains B, boundaries touch in points", "POLYGON( (150 150, 410 150, 280 20, 20 20, 150 150), (170 120, 330 120, 260 50, 100 50, 170 120))", "POLYGON( (270 90, 200 50, 150 80, 210 120, 270 90))"},
     {"general/TestRelateAA.xml [13] AA - A contained completely in B", "POLYGON ((0 0, 20 80, 120 80, -20 120, 0 0))", "POLYGON ((60 180, -100 120, -140 60, -40 20, -100 -80, 40 -20, 140 -100, 140 40, 260 160, 80 120, 60 180))"},
-    {"general/TestRelateAA.xml [14] A/mA A-shells overlapping B-shell at A-vertex", "POLYGON ((100 60, 140 100, 100 140, 60 100, 100 60))", "MULTIPOLYGON (((80 40, 120 40, 120 80, 80 80, 80 40)), ((120 80, 160 80, 160 120, 120 120, 120 80)), ((80 120, 120 120, 120 160, 80 160, 80 120)), ((40 80, 80 80, 80 120, 40 120, 40 80)))"},
-    {"general/TestRelateEmpty.xml [17] A/A - empty polygon VS empty polygon", "POLYGON EMPTY", "POLYGON EMPTY"},
-    {"general/TestRelateEmpty.xml [20] A/mP - empty polygon VS empty MultiPolygon", "POLYGON EMPTY", "MULTIPOLYGON EMPTY"},
-    {"general/TestRelateEmpty.xml [38] mA/A - empty Multipolygon VS empty polygon", "MULTIPOLYGON EMPTY", "POLYGON EMPTY"},
-    {"general/TestRelateEmpty.xml [41] mA/mA - empty Multipolygon VS empty MultiPolygon", "MULTIPOLYGON EMPTY", "MULTIPOLYGON EMPTY"},
-    {"issue/issue-geos-716.xml [1] http://trac.osgeo.org/geos/ticket/716 a CW, b CW", "POLYGON((0.04745459120333707 7.998990511152711, 10.222919749090828 34.08521670606894, 10 10, 0.04745459120333707 7.998990511152711))", "POLYGON((15 5, 0.010044793132693013 7.903085268568247, 10.260329547338191 34.181121949106455, 15 5))"},
-    {"issue/issue-geos-716.xml [2] http://trac.osgeo.org/geos/ticket/716 a CCW, b CW", "POLYGON((0.04745459120333707 7.998990511152711, 10 10, 10.222919749090828 34.08521670606894, 0.04745459120333707 7.998990511152711))", "POLYGON((15 5, 0.010044793132693013 7.903085268568247, 10.260329547338191 34.181121949106455, 15 5))"},
-    {"issue/issue-geos-716.xml [3] http://trac.osgeo.org/geos/ticket/716 a CW, b CCW", "POLYGON((0.04745459120333707 7.998990511152711, 10.222919749090828 34.08521670606894, 10 10, 0.04745459120333707 7.998990511152711))", "POLYGON((15 5, 10.260329547338191 34.181121949106455, 0.010044793132693013 7.903085268568247, 15 5))"},
-    {"issue/issue-geos-716.xml [4] http://trac.osgeo.org/geos/ticket/716 a CCW, b CCW", "POLYGON((0.04745459120333707 7.998990511152711, 10 10, 10.222919749090828 34.08521670606894, 0.04745459120333707 7.998990511152711))", "POLYGON((15 5, 10.260329547338191 34.181121949106455, 0.010044793132693013 7.903085268568247, 15 5))"},
-    {"misc/InvalidRelates.xml [1] A/A-3-1-8: the closing point of a polygon touching the boundary of another polygon where the closing point touching the boundary at a vertex [dim(0){A.A.Bdy.CP = B.A.Bdy.TP}]", "POLYGON((160 200, 210 70, 120 70, 160 200))", "POLYGON((160 200, 260 40, 70 40, 160 200, 20 20, 310 20, 160 200))"},
-    {"misc/InvalidRelates.xml [2] A/A-3-1-9: the closing point of a polygon touching the boundary of another polygon where the closing point intersecting the boundary at a non-vertex [dim(0){A.A.Bdy.CP = B.A.Bdy.TP}]", "POLYGON((110 140, 200 70, 200 160, 110 140))", "POLYGON((110 140, 110 50, 60 50, 60 90, 160 190, 20 110, 20 20, 200 20, 110 140))"},
+    {"general/TestRelateAA.xml [16] A/mA A-shells overlapping B-shell at A-vertex", "POLYGON ((100 60, 140 100, 100 140, 60 100, 100 60))", "MULTIPOLYGON (((80 40, 120 40, 120 80, 80 80, 80 40)), ((120 80, 160 80, 160 120, 120 120, 120 80)), ((80 120, 120 120, 120 160, 80 160, 80 120)), ((40 80, 80 80, 80 120, 40 120, 40 80)))"},
+    {"Empty polygon vs empty polygon", "POLYGON EMPTY", "POLYGON EMPTY"},
+    {"Empty polygon vs empty multipolygon", "POLYGON EMPTY", "MULTIPOLYGON EMPTY"},
+    {"Empty multipolygon vs empty polygon", "MULTIPOLYGON EMPTY", "POLYGON EMPTY"},
+    {"Empty multipolygon vs empty multipolygon", "MULTIPOLYGON EMPTY", "MULTIPOLYGON EMPTY"},
     {"validate/TestRelateAA-big.xml [1] A/A-6-18: a polygon overlapping a very skinny polygon [dim(2){A.A.Int = B.A.Int}, dim(1){A.A.Bdy.V-EP = B.A.Bdy.NV-EP}, dim(0){A.A.Bdy.CP = B.A.Bdy.CP}, dim(0){A.A.Bdy.NV = B.A.Bdy.NV}]", "POLYGON( (100 100, 100 200, 200 200, 200 100, 100 100))", "POLYGON( (100 100, 1000000000000000 110, 1000000000000000 100, 100 100))"},
     {"validate/TestRelateAA-big.xml [2] A/A-6-24: a polygon overlapping a very skinny polygon [dim(2){A.A.Int = B.A.Int}, dim(1){A.A.Bdy.V-EP = B.A.Bdy.NV-NV}, dim(0){A.A.Bdy.NV = B.A.Bdy.NV}]", "POLYGON( (120 100, 120 200, 200 200, 200 100, 120 100))", "POLYGON( (100 100, 1000000000000000 110, 1000000000000000 100, 100 100))"},
     {"validate/TestRelateAA.xml [1] A/A-1-1: same polygons [dim(2){A.A.Int = B.A.Int}, dim(1){A.A.Bdy.SP-EP = B.A.Bdy.SP-EP}]", "POLYGON( (20 20, 20 100, 120 100, 140 20, 20 20))", "POLYGON( (20 20, 20 100, 120 100, 140 20, 20 20))"},
@@ -1018,7 +1023,7 @@ TEST(RelatePolygonRTTest, AllGeosPolygonPolygonTestSuite) {
   }
 
   std::cout << "\n====================================================================\n"
-            << "GEOS Polygon-Polygon Test Suite Summary (" << total_cases << " cases)\n"
+            << "JTS Polygon-Polygon Test Suite Summary (" << total_cases << " cases)\n"
             << "  Exact 9-cell DE-9IM matches with GEOS: " << exact_im_matches << " / "
             << total_cases << "\n"
             << "  All 8 predicates match GEOS:           " << pred_match_geos_cases
