@@ -322,6 +322,15 @@ pub fn geo_traits_update_dimension_bounds(
     interval: &mut Interval,
     target: &str,
 ) -> Result<(), SedonaGeometryError> {
+    // Visit the children of a collection before checking its own dimensions: the
+    // collection may be labelled XY even if its children have Z or M values.
+    if let GeometryType::GeometryCollection(collection) = geom.as_type() {
+        for child in collection.geometries() {
+            geo_traits_update_dimension_bounds(child, interval, target)?;
+        }
+        return Ok(());
+    }
+
     let n = if let Some(n) = dimension_index(geom.dim(), target) {
         n
     } else {
@@ -365,11 +374,6 @@ pub fn geo_traits_update_dimension_bounds(
         GeometryType::MultiPolygon(multi_pl) => {
             for pl in multi_pl.polygons() {
                 geo_traits_update_dimension_bounds(pl, interval, target)?;
-            }
-        }
-        GeometryType::GeometryCollection(collection) => {
-            for geom in collection.geometries() {
-                geo_traits_update_dimension_bounds(geom, interval, target)?;
             }
         }
         _ => {
@@ -616,6 +620,59 @@ mod test {
                 .unwrap(),
             BoundingBox::xyzm((0, 4), (1, 5), Some((2, 6).into()), Some((3, 7).into()))
         );
+    }
+
+    #[rstest]
+    // Same result as with the ZM keyword on the collection
+    #[case(
+        "GEOMETRYCOLLECTION (POINT ZM (0 1 2 3), POINT ZM (4 5 6 7))",
+        (2, 6).into(),
+        (3, 7).into()
+    )]
+    // Children with only Z or only M
+    #[case(
+        "GEOMETRYCOLLECTION (LINESTRING Z (0 1 2, 4 5 6))",
+        (2, 6).into(),
+        Interval::empty()
+    )]
+    #[case(
+        "GEOMETRYCOLLECTION (LINESTRING M (0 1 2, 4 5 6))",
+        Interval::empty(),
+        (2, 6).into()
+    )]
+    // Children with different dimensions
+    #[case(
+        "GEOMETRYCOLLECTION (POINT (0 1), POINT Z (4 5 6), POINT M (2 3 7))",
+        (6, 6).into(),
+        (7, 7).into()
+    )]
+    // Nested collections
+    #[case(
+        "GEOMETRYCOLLECTION (POINT (0 1), GEOMETRYCOLLECTION (POINT ZM (4 5 6 7)))",
+        (6, 6).into(),
+        (7, 7).into()
+    )]
+    // No Z or M values anywhere
+    #[case(
+        "GEOMETRYCOLLECTION (POINT (0 1), POINT (4 5), POINT Z EMPTY)",
+        Interval::empty(),
+        Interval::empty()
+    )]
+    fn test_wkb_bounds_zm_xy_collection(
+        #[case] wkt_value: &str,
+        #[case] z: Interval,
+        #[case] m: Interval,
+    ) {
+        let wkt: Wkt = Wkt::from_str(wkt_value).unwrap();
+        let mut wkb_bytes = Vec::new();
+        wkb::writer::write_geometry(&mut wkb_bytes, &wkt, &WriteOptions::default()).unwrap();
+
+        // The collection itself is written as XY (type 7) in the WKB header
+        assert_eq!(wkb_bytes[1..5], 7u32.to_le_bytes());
+
+        let wkb = wkb::reader::read_wkb(&wkb_bytes).unwrap();
+        assert_eq!(geo_traits_bounds_z(&wkb).unwrap(), z);
+        assert_eq!(geo_traits_bounds_m(&wkb).unwrap(), m);
     }
 
     #[test]

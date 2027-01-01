@@ -4432,6 +4432,8 @@ def test_st_ymax(eng, geom, expected):
             "GEOMETRYCOLLECTION (POINT (1 2), LINESTRING (3 4, 5 6), GEOMETRYCOLLECTION (POINT (10 10)))",
             None,
         ),
+        ("GEOMETRYCOLLECTION (LINESTRING Z (1 2 3, 4 5 6))", 3),
+        ("GEOMETRYCOLLECTION (GEOMETRYCOLLECTION (LINESTRING Z (1 2 3, 4 5 6)))", 3),
     ],
 )
 def test_st_zmin(eng, geom, expected):
@@ -4469,6 +4471,8 @@ def test_st_zmin(eng, geom, expected):
             "GEOMETRYCOLLECTION (POINT (1 2), LINESTRING (3 4, 5 6), GEOMETRYCOLLECTION (POINT (10 10)))",
             None,
         ),
+        ("GEOMETRYCOLLECTION (LINESTRING Z (1 2 3, 4 5 6))", 6),
+        ("GEOMETRYCOLLECTION (GEOMETRYCOLLECTION (LINESTRING Z (1 2 3, 4 5 6)))", 6),
     ],
 )
 def test_st_zmax(eng, geom, expected):
@@ -4507,6 +4511,9 @@ def test_st_zmax(eng, geom, expected):
             "GEOMETRYCOLLECTION (POINT (1 2), LINESTRING (3 4, 5 6), GEOMETRYCOLLECTION (POINT (10 10)))",
             None,
         ),
+        ("GEOMETRYCOLLECTION (LINESTRING M (1 2 3, 4 5 6))", 3),
+        ("GEOMETRYCOLLECTION (GEOMETRYCOLLECTION (LINESTRING M (1 2 3, 4 5 6)))", 3),
+        ("GEOMETRYCOLLECTION (POINT (0 0), LINESTRING M (1 2 3, 4 5 6))", 3),
     ],
 )
 def test_st_mmin(eng, geom, expected):
@@ -4539,6 +4546,9 @@ def test_st_mmin(eng, geom, expected):
             "GEOMETRYCOLLECTION (POINT (1 2), LINESTRING (3 4, 5 6), GEOMETRYCOLLECTION (POINT (10 10)))",
             None,
         ),
+        ("GEOMETRYCOLLECTION (LINESTRING M (1 2 3, 4 5 6))", 6),
+        ("GEOMETRYCOLLECTION (GEOMETRYCOLLECTION (LINESTRING M (1 2 3, 4 5 6)))", 6),
+        ("GEOMETRYCOLLECTION (POINT (0 0), LINESTRING M (1 2 3, 4 5 6))", 6),
     ],
 )
 def test_st_mmax(eng, geom, expected):
