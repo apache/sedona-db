@@ -28,3 +28,17 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+  rustfs:
+    profiles: ["s3"]
+    image: rustfs/rustfs:1.1.0
+    ports:
+      - "127.0.0.1::9000"
+    environment:
+      RUSTFS_ACCESS_KEY: sedonadb
+      RUSTFS_SECRET_KEY: sedonadb-test
+      RUSTFS_CONSOLE_ENABLE: "false"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health/ready"]
+      interval: 2s
+      timeout: 5s
+      retries: 30

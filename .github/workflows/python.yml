@@ -24,6 +24,7 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'compose.yml'
       - '.github/workflows/python.yml'
       - 'rust/**'
       - 'c/**'
@@ -145,15 +146,17 @@ jobs:
         run: |
           python submodules/download-assets.py "*water-junc*" "*water-point*"
 
-      - name: Start PostGIS
+      - name: Start PostGIS and RustFS
         run: |
-          docker compose up --wait --detach postgis
+          docker compose up --wait --detach postgis rustfs
 
       - name: Run tests (sedonadb)
         env:
           # Ensure that we don't skip tests that we didn't intend to
           SEDONADB_PYTHON_NO_SKIP_TESTS: "true"
         run: |
+          SEDONADB_TEST_RUSTFS_PORT=$(docker compose port rustfs 9000 | cut -d: -f2)
+          export SEDONADB_TEST_RUSTFS_PORT
           cd python/sedonadb
           python -m pytest -vv
 
@@ -214,4 +217,4 @@ jobs:
       - name: Shutdown docker compose services
         if: always()
         run: |
-          docker compose down
+          docker compose --profile s3 down --volumes
