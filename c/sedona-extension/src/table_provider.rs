@@ -126,9 +126,10 @@ impl ExportedTableProvider {
     /// Create a new ExportedTableProvider from a TableProvider.
     ///
     /// The session is used during scan operations and must support physical planning
-    /// if the inner TableProvider requires it (e.g., for Views). Inserts also
-    /// require the session's physical optimizer rules to enforce the writer's
-    /// distribution and ordering requirements before returning it across FFI.
+    /// if the inner TableProvider requires it (e.g., for Views). Table mutations
+    /// (`insert_into`, `update`, `delete_from`) also require the session's physical
+    /// optimizer rules to enforce the writer's distribution and ordering
+    /// requirements before returning the plan across FFI.
     ///
     /// Takes an `Arc<RuntimeHandle>` to ensure the runtime stays alive for the
     /// lifetime of the provider, preventing "Worker thread terminated" errors.
@@ -193,6 +194,36 @@ impl ExportedTableProvider {
         })
         .join()
         .map_err(|e| sedona_internal_datafusion_err!("Insert thread panicked {e:?}"))?
+    }
+
+    fn update(
+        &self,
+        assignments: Vec<(String, Expr)>,
+        filters: Vec<Expr>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let inner = self.inner.clone();
+        let session = self.session.clone();
+        let runtime = self.runtime.clone();
+
+        std::thread::spawn(move || {
+            let plan = runtime.block_on(inner.update(session.as_ref(), assignments, filters))?;
+            optimize_physical_plan(plan, session.as_ref())
+        })
+        .join()
+        .map_err(|e| sedona_internal_datafusion_err!("Update thread panicked {e:?}"))?
+    }
+
+    fn delete_from(&self, filters: Vec<Expr>) -> Result<Arc<dyn ExecutionPlan>> {
+        let inner = self.inner.clone();
+        let session = self.session.clone();
+        let runtime = self.runtime.clone();
+
+        std::thread::spawn(move || {
+            let plan = runtime.block_on(inner.delete_from(session.as_ref(), filters))?;
+            optimize_physical_plan(plan, session.as_ref())
+        })
+        .join()
+        .map_err(|e| sedona_internal_datafusion_err!("Delete thread panicked {e:?}"))?
     }
 
     fn get_property(&self, property: &str) -> Result<String> {
@@ -291,8 +322,8 @@ impl From<ExportedTableProvider> for SedonaCTableProvider {
             get_property: Some(c_table_provider_get_property),
             scan: Some(c_table_provider_scan),
             insert: Some(c_table_provider_insert),
-            update: None,
-            delete_rows: None,
+            update: Some(c_table_provider_update),
+            delete_rows: Some(c_table_provider_delete_rows),
             reserved: null_mut(),
             release: Some(c_table_provider_release),
             private_data: Box::into_raw(boxed) as *mut c_void,
@@ -632,6 +663,125 @@ unsafe extern "C" fn c_table_provider_insert(
     write_table_plan(provider, result, out, err)
 }
 
+unsafe fn deserialize_mutation_exprs(
+    args_ref: &SedonaCExecutionPlanArgs,
+    session: &dyn Session,
+    operation: &str,
+) -> Result<Vec<Expr>> {
+    if args_ref.num_exprs == 0 {
+        return Ok(Vec::new());
+    }
+    if args_ref.exprs.is_null() {
+        return exec_err!("{operation} expression array is null");
+    }
+
+    let expr_ptrs = std::slice::from_raw_parts(args_ref.exprs, args_ref.num_exprs);
+    let registry = SessionRefRegistry::new(session);
+    let mut exprs = Vec::with_capacity(args_ref.num_exprs);
+
+    for &expr_ptr in expr_ptrs {
+        if expr_ptr.is_null() {
+            return exec_err!("{operation} expression is null");
+        }
+        let expr_view = ImportedExprView::try_new(&*expr_ptr)?;
+        let expr = expr_view.to_expr(Some(&registry))?;
+        if PlaceholderRegistry::expr_contains_any_placeholder(&expr)? {
+            return datafusion_common::not_impl_err!(
+                "{operation} expression contains function(s) not registered in the target provider's session: {expr}"
+            );
+        }
+        exprs.push(expr);
+    }
+
+    Ok(exprs)
+}
+
+unsafe extern "C" fn c_table_provider_update(
+    self_: *const SedonaCTableProvider,
+    args: *mut SedonaCExecutionPlanArgs,
+    out: *mut SedonaCExecutionPlan,
+    err: *mut SedonaCError,
+) -> c_int {
+    debug_assert!(!self_.is_null(), "self pointer is null");
+    debug_assert!(!out.is_null(), "out pointer is null");
+    let self_ref = &*self_;
+    debug_assert!(!self_ref.private_data.is_null(), "private_data is null");
+    let provider = &*(self_ref.private_data as *const ExportedTableProvider);
+
+    let result = (|| {
+        if args.is_null() {
+            return exec_err!("Update args pointer is null");
+        }
+        let args_ref = &*args;
+        if args_ref.args_len > 0 && args_ref.args.is_null() {
+            return exec_err!("Update args buffer is null");
+        }
+        let args_slice = if args_ref.args.is_null() || args_ref.args_len == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(args_ref.args, args_ref.args_len)
+        };
+        let update_args: UpdateArgs = serde_json::from_slice(args_slice).map_err(|e| {
+            DataFusionError::External(format!("Failed to parse update args: {e}").into())
+        })?;
+
+        let mut exprs = deserialize_mutation_exprs(args_ref, provider.session.as_ref(), "Update")?;
+        let num_assignments = update_args.assignment_columns.len();
+        if exprs.len() < num_assignments {
+            return exec_err!(
+                "Update expected at least {} expressions for assignments, got {}",
+                num_assignments,
+                exprs.len()
+            );
+        }
+        let filters = exprs.split_off(num_assignments);
+        let assignments: Vec<(String, Expr)> = update_args
+            .assignment_columns
+            .into_iter()
+            .zip(exprs)
+            .collect();
+
+        provider.update(assignments, filters)
+    })();
+
+    write_table_plan(provider, result, out, err)
+}
+
+unsafe extern "C" fn c_table_provider_delete_rows(
+    self_: *const SedonaCTableProvider,
+    args: *mut SedonaCExecutionPlanArgs,
+    out: *mut SedonaCExecutionPlan,
+    err: *mut SedonaCError,
+) -> c_int {
+    debug_assert!(!self_.is_null(), "self pointer is null");
+    debug_assert!(!out.is_null(), "out pointer is null");
+    let self_ref = &*self_;
+    debug_assert!(!self_ref.private_data.is_null(), "private_data is null");
+    let provider = &*(self_ref.private_data as *const ExportedTableProvider);
+
+    let result = (|| {
+        let filters = if args.is_null() {
+            Vec::new()
+        } else {
+            let args_ref = &*args;
+            if args_ref.args_len > 0 && args_ref.args.is_null() {
+                return exec_err!("Delete args buffer is null");
+            }
+            if !args_ref.args.is_null() && args_ref.args_len > 0 {
+                let args_slice = std::slice::from_raw_parts(args_ref.args, args_ref.args_len);
+                let _delete_args: DeleteArgs = serde_json::from_slice(args_slice).map_err(|e| {
+                    DataFusionError::External(format!("Failed to parse delete args: {e}").into())
+                })?;
+            }
+            deserialize_mutation_exprs(args_ref, provider.session.as_ref(), "Delete")?
+        };
+
+        provider.delete_from(filters)
+    })();
+
+    write_table_plan(provider, result, out, err)
+}
+
 unsafe fn write_table_plan(
     provider: &ExportedTableProvider,
     result: Result<Arc<dyn ExecutionPlan>>,
@@ -684,7 +834,8 @@ pub struct ImportedTableProvider {
     column_defaults: Vec<OnceLock<Option<Expr>>>,
     table_type: TableType,
     table_reference: Option<TableReference>,
-    /// Runtime used to execute plans exported back to the provider for inserts.
+    /// Runtime used to execute plans exported back to the provider and run
+    /// blocking FFI table mutation callbacks (`insert_into`, `update`, `delete_from`).
     runtime: Arc<RuntimeHandle>,
     /// Stored as Arc so it can be cloned for each scan execution.
     cancel_checker: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -851,6 +1002,19 @@ impl ImportedTableProvider {
         } else {
             deserialize_table_reference(&serialized).map(Some)
         }
+    }
+
+    fn wrap_imported_exec(&self, ffi_plan: SedonaCExecutionPlan) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut exec =
+            ImportedSedonaCExec::try_new(ffi_plan)?.with_async_execution(self.use_async_execution);
+        if let Some(ref checker) = self.cancel_checker {
+            let checker = checker.clone();
+            exec = exec.with_cancel_checker(move || checker());
+        }
+        if let Some(interval) = self.check_interval {
+            exec = exec.with_check_interval(interval);
+        }
+        Ok(Arc::new(exec))
     }
 }
 
@@ -1051,20 +1215,7 @@ impl TableProvider for ImportedTableProvider {
             return exec_err!("Failed to scan table: {}", err);
         }
 
-        let mut exec = ImportedSedonaCExec::try_new(ffi_plan)?;
-
-        exec = exec.with_async_execution(self.use_async_execution);
-
-        // Pipe through the cancel checker and interval if configured
-        if let Some(ref checker) = self.cancel_checker {
-            let checker = checker.clone();
-            exec = exec.with_cancel_checker(move || checker());
-        }
-        if let Some(interval) = self.check_interval {
-            exec = exec.with_check_interval(interval);
-        }
-
-        Ok(Arc::new(exec))
+        self.wrap_imported_exec(ffi_plan)
     }
 
     async fn insert_into(
@@ -1130,17 +1281,125 @@ impl TableProvider for ImportedTableProvider {
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))??;
 
-        let mut exec =
-            ImportedSedonaCExec::try_new(ffi_plan)?.with_async_execution(self.use_async_execution);
-        if let Some(ref checker) = self.cancel_checker {
-            let checker = checker.clone();
-            exec = exec.with_cancel_checker(move || checker());
-        }
-        if let Some(interval) = self.check_interval {
-            exec = exec.with_check_interval(interval);
-        }
+        self.wrap_imported_exec(ffi_plan)
+    }
 
-        Ok(Arc::new(exec))
+    async fn update(
+        &self,
+        _state: &dyn Session,
+        assignments: Vec<(String, Expr)>,
+        filters: Vec<Expr>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let Some(update) = self.inner.update else {
+            return datafusion_common::not_impl_err!(
+                "SedonaCTableProvider does not support update"
+            );
+        };
+
+        let mut assignment_columns = Vec::with_capacity(assignments.len());
+        let mut exprs = Vec::with_capacity(assignments.len() + filters.len());
+        for (column, expr) in assignments {
+            assignment_columns.push(column);
+            exprs.push(expr);
+        }
+        exprs.extend(filters);
+
+        let args_bytes = serde_json::to_vec(&UpdateArgs { assignment_columns }).map_err(|e| {
+            sedona_internal_datafusion_err!("Failed to serialize update args: {}", e)
+        })?;
+
+        let inner = self.inner.clone();
+        let ffi_plan = self
+            .runtime
+            .spawn_blocking(move || {
+                let expr_views: Vec<ExportedExprView> =
+                    exprs.iter().map(ExportedExprView::new).collect();
+                let ffi_expr_views: Vec<SedonaCExprView> =
+                    expr_views.iter().map(|v| v.as_ffi_view()).collect();
+                let ffi_expr_ptrs: Vec<*const SedonaCExprView> =
+                    ffi_expr_views.iter().map(|v| v as *const _).collect();
+                let mut ffi_args = SedonaCExecutionPlanArgs {
+                    args: args_bytes.as_ptr(),
+                    args_len: args_bytes.len(),
+                    exec_plans: std::ptr::null(),
+                    num_exec_plans: 0,
+                    exprs: if ffi_expr_ptrs.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        ffi_expr_ptrs.as_ptr()
+                    },
+                    num_exprs: ffi_expr_ptrs.len(),
+                    reserved: null_mut(),
+                };
+                let mut ffi_plan = SedonaCExecutionPlan::default();
+                let mut err = SedonaCError::default();
+                let code =
+                    unsafe { update(inner.as_ref(), &mut ffi_args, &mut ffi_plan, &mut err) };
+                if code == libc::ENOTSUP {
+                    return datafusion_common::not_impl_err!("Failed to update table: {}", err);
+                } else if code != ERRNO_OK {
+                    return exec_err!("Failed to update table: {}", err);
+                }
+                Ok(ffi_plan)
+            })
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))??;
+
+        self.wrap_imported_exec(ffi_plan)
+    }
+
+    async fn delete_from(
+        &self,
+        _state: &dyn Session,
+        filters: Vec<Expr>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let Some(delete_rows) = self.inner.delete_rows else {
+            return datafusion_common::not_impl_err!(
+                "SedonaCTableProvider does not support delete_from"
+            );
+        };
+
+        let inner = self.inner.clone();
+        let ffi_plan = self
+            .runtime
+            .spawn_blocking(move || {
+                let filter_views: Vec<ExportedExprView> =
+                    filters.iter().map(ExportedExprView::new).collect();
+                let ffi_filter_views: Vec<SedonaCExprView> =
+                    filter_views.iter().map(|v| v.as_ffi_view()).collect();
+                let ffi_filter_ptrs: Vec<*const SedonaCExprView> =
+                    ffi_filter_views.iter().map(|v| v as *const _).collect();
+                let mut ffi_args = SedonaCExecutionPlanArgs {
+                    args: std::ptr::null(),
+                    args_len: 0,
+                    exec_plans: std::ptr::null(),
+                    num_exec_plans: 0,
+                    exprs: if ffi_filter_ptrs.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        ffi_filter_ptrs.as_ptr()
+                    },
+                    num_exprs: ffi_filter_ptrs.len(),
+                    reserved: null_mut(),
+                };
+                let mut ffi_plan = SedonaCExecutionPlan::default();
+                let mut err = SedonaCError::default();
+                let code =
+                    unsafe { delete_rows(inner.as_ref(), &mut ffi_args, &mut ffi_plan, &mut err) };
+                if code == libc::ENOTSUP {
+                    return datafusion_common::not_impl_err!(
+                        "Failed to delete from table: {}",
+                        err
+                    );
+                } else if code != ERRNO_OK {
+                    return exec_err!("Failed to delete from table: {}", err);
+                }
+                Ok(ffi_plan)
+            })
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))??;
+
+        self.wrap_imported_exec(ffi_plan)
     }
 }
 
@@ -1231,6 +1490,16 @@ struct ScanArgs {
 struct InsertArgs {
     insert_op: InsertOperation,
 }
+
+/// Arguments for an update operation, serialized as JSON across FFI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UpdateArgs {
+    assignment_columns: Vec<String>,
+}
+
+/// Arguments for a delete operation, serialized as JSON across FFI.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct DeleteArgs {}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 enum InsertOperation {

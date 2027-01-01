@@ -652,9 +652,13 @@ pub struct SedonaCTableProvider {
 
     /// Perform an update operation
     ///
-    /// The args parameter contains JSON-serialized update arguments
-    /// (filters, column assignments, etc.).
-    /// Returns an execution plan that performs the update.
+    /// The args parameter contains `{"assignment_columns":["col1", ...]}`.
+    /// The exprs field must contain `assignment_columns.len()` borrowed assignment
+    /// expressions in matching order, followed by zero or more borrowed filter
+    /// expressions (empty filters update all rows).
+    /// Returns a plan ready to execute the update (producing a single UInt64
+    /// "count" column), or ENOTSUP if the table does not support updates.
+    /// On error, out is untouched.
     pub update: Option<
         unsafe extern "C" fn(
             self_: *const SedonaCTableProvider,
@@ -666,9 +670,12 @@ pub struct SedonaCTableProvider {
 
     /// Perform a delete operation
     ///
-    /// The args parameter contains JSON-serialized delete arguments
-    /// (filters, etc.).
-    /// Returns an execution plan that performs the delete.
+    /// The args parameter may be empty (NULL/0) or an empty JSON object `{}`.
+    /// The exprs field contains zero or more borrowed filter expressions
+    /// (empty filters delete all rows).
+    /// Returns a plan ready to execute the delete (producing a single UInt64
+    /// "count" column), or ENOTSUP if the table does not support deletes.
+    /// On error, out is untouched.
     pub delete_rows: Option<
         unsafe extern "C" fn(
             self_: *const SedonaCTableProvider,
