@@ -35,11 +35,6 @@ from sedonadb.testing import geom_or_null, PostGIS, SedonaDB
             "LINESTRING (0 0, 0.5 0.5)",
         ),
         (
-            "POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))",
-            "POLYGON ((5 5, 6 5, 6 6, 5 6, 5 5))",
-            "POLYGON ((0 1, 1 1, 1 0, 0 0, 0 1))",
-        ),
-        (
             "GEOMETRYCOLLECTION (POINT (-1 0), LINESTRING (0 0, 2 2))",
             "GEOMETRYCOLLECTION (POINT (-1 0), LINESTRING (0 0, 1 1))",
             "LINESTRING (1 1, 2 2)",
@@ -51,6 +46,18 @@ def test_st_difference(eng, geom1, geom2, expected):
     eng.assert_query_result(
         f"SELECT ST_Difference({geom_or_null(geom1)}, {geom_or_null(geom2)})",
         expected,
+    )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+def test_st_difference_disjoint_polygons(eng):
+    eng = eng.create_or_skip()
+    polygon = geom_or_null("POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))")
+    other = geom_or_null("POLYGON ((5 5, 6 5, 6 6, 5 6, 5 5))")
+    # GEOS versions can choose different starting vertices for the ring.
+    eng.assert_query_result(
+        f"SELECT ST_Normalize(ST_Difference({polygon}, {other}))",
+        "POLYGON ((0 0, 0 1, 1 1, 1 0, 0 0))",
     )
 
 
@@ -134,11 +141,6 @@ def test_st_symdifference(eng, geom1, geom2, expected):
         ("POINT (0 0)", "LINESTRING (0 0, 1 1)", "LINESTRING (0 0, 1 1)"),
         ("POINT (0 0)", "POINT (1 1)", "MULTIPOINT (0 0, 1 1)"),
         (
-            "LINESTRING (0 0, 1 1)",
-            "LINESTRING (0.5 0.5, 1 1)",
-            "MULTILINESTRING ((0 0, 0.5 0.5), (0.5 0.5, 1 1))",
-        ),
-        (
             "POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))",
             "POLYGON ((5 5, 6 5, 6 6, 5 6, 5 5))",
             "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 1, 0 0)), ((5 5, 6 5, 6 6, 5 6, 5 5)))",
@@ -164,4 +166,16 @@ def test_st_union(eng, geom1, geom2, expected):
     eng.assert_query_result(
         f"SELECT ST_Union({arg1}, {arg2})",
         expected,
+    )
+
+
+@pytest.mark.parametrize("eng", [SedonaDB, PostGIS])
+def test_st_union_contained_line(eng):
+    eng = eng.create_or_skip()
+    line = geom_or_null("LINESTRING (0 0, 1 1)")
+    segment = geom_or_null("LINESTRING (0.5 0.5, 1 1)")
+    # GEOS 3.15 merges the two contiguous segments into one linestring.
+    eng.assert_query_result(
+        f"SELECT ST_LineMerge(ST_Union({line}, {segment}))",
+        "LINESTRING (0 0, 0.5 0.5, 1 1)",
     )
