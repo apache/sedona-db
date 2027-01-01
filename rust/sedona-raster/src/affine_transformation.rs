@@ -48,6 +48,9 @@ pub fn to_world_coordinate(raster: &dyn RasterRef, x: i64, y: i64) -> (f64, f64)
 
 /// Performs the inverse affine transformation to convert world coordinates back to raster pixel coordinates.
 ///
+/// Returns the 0-based column and row of the pixel containing the coordinate, which can
+/// be negative if the coordinate is outside the raster.
+///
 /// # Arguments
 /// * `raster` - Reference to the raster containing metadata
 /// * `world_x` - X coordinate in world space
@@ -62,7 +65,21 @@ pub fn to_raster_coordinate(
         RasterError::Invalid("Cannot compute coordinate: determinant is zero.".to_string())
     })?;
     let (rx, ry) = inverse.apply(world_x, world_y);
-    Ok((rx as i64, ry as i64))
+    Ok((pixel_index(rx), pixel_index(ry)))
+}
+
+/// The index of the pixel containing a fractional pixel coordinate
+///
+/// This is the floor, except that a coordinate within `f32::EPSILON` of a pixel edge is
+/// on that edge. Otherwise the rounding error of the inverse transform puts some pixel
+/// corners in the previous pixel. PostGIS uses the same tolerance.
+fn pixel_index(coord: f64) -> i64 {
+    let nearest = coord.round();
+    if (coord - nearest).abs() <= f64::from(f32::EPSILON) {
+        nearest as i64
+    } else {
+        coord.floor() as i64
+    }
 }
 
 #[cfg(test)]
@@ -190,6 +207,35 @@ mod tests {
 
         let (wx, wy) = to_raster_coordinate(&raster, 100.25, 198.0).unwrap();
         assert_eq!((wx, wy), (0, 1));
+
+        // Less than one pixel and more than one pixel outside the top/left edge
+        let raster = TestRaster {
+            transform: [100.0, 2.0, 0.0, 200.0, 0.0, -2.0],
+            spatial_shape: [10, 20],
+        };
+        let (wx, wy) = to_raster_coordinate(&raster, 99.0, 201.0).unwrap();
+        assert_eq!((wx, wy), (-1, -1));
+
+        let (wx, wy) = to_raster_coordinate(&raster, 97.0, 203.0).unwrap();
+        assert_eq!((wx, wy), (-2, -2));
+
+        // The corner of every pixel maps back to that pixel, also where the inverse
+        // transform isn't exact
+        for transform in [
+            [43.08, 2.0, 1.0, 79.07, 1.0, 2.0],
+            [43.08, 2.0, 0.0, 79.07, 0.0, -2.0],
+        ] {
+            let raster = TestRaster {
+                transform,
+                spatial_shape: [64, 32],
+            };
+            for x in 0..64 {
+                for y in 0..32 {
+                    let (wx, wy) = to_world_coordinate(&raster, x, y);
+                    assert_eq!(to_raster_coordinate(&raster, wx, wy).unwrap(), (x, y));
+                }
+            }
+        }
 
         // Check error handling for zero determinant
         let bad_raster = TestRaster {
