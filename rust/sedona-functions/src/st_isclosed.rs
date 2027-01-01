@@ -21,10 +21,9 @@ use arrow_array::builder::BooleanBuilder;
 use arrow_schema::DataType;
 use datafusion_common::error::Result;
 use datafusion_expr::Volatility;
-use geo_traits::GeometryCollectionTrait;
 use geo_traits::{
-    GeometryTrait,
-    to_geo::{ToGeoLineString, ToGeoMultiLineString},
+    CoordTrait, Dimensions, GeometryCollectionTrait, GeometryTrait, LineStringTrait,
+    MultiLineStringTrait,
 };
 use sedona_common::sedona_internal_err;
 use sedona_expr::item_crs::ItemCrsKernel;
@@ -105,18 +104,35 @@ fn is_geometry_closed(item: &Wkb) -> Result<bool> {
         return Ok(false);
     }
     match item.as_type() {
-        geo_traits::GeometryType::LineString(linestring) => {
-            Ok(linestring.to_line_string().is_closed())
-        }
-        geo_traits::GeometryType::MultiLineString(multilinestring) => {
-            Ok(multilinestring.to_multi_line_string().is_closed())
-        }
+        geo_traits::GeometryType::LineString(linestring) => Ok(is_linestring_closed(linestring)),
+        geo_traits::GeometryType::MultiLineString(multilinestring) => Ok(multilinestring
+            .line_strings()
+            .all(|linestring| is_linestring_closed(&linestring))),
         geo_traits::GeometryType::Point(_)
         | geo_traits::GeometryType::MultiPoint(_)
         | geo_traits::GeometryType::Polygon(_)
         | geo_traits::GeometryType::MultiPolygon(_) => Ok(true),
         _ => sedona_internal_err!("Invalid geometry type"),
     }
+}
+
+/// Whether the first and last vertex are the same, including Z but not M, like PostGIS
+///
+/// An empty line is not closed.
+fn is_linestring_closed(linestring: &impl LineStringTrait<T = f64>) -> bool {
+    let num_coords = linestring.num_coords();
+    let (Some(first), Some(last)) = (
+        linestring.coord(0),
+        linestring.coord(num_coords.saturating_sub(1)),
+    ) else {
+        return false;
+    };
+
+    let num_dims = match linestring.dim() {
+        Dimensions::Xyz | Dimensions::Xyzm => 3,
+        _ => 2,
+    };
+    (0..num_dims).all(|n| first.nth_or_panic(n) == last.nth_or_panic(n))
 }
 
 #[cfg(test)]
@@ -184,6 +200,28 @@ mod tests {
             &expected,
             &tester.return_type().unwrap(),
         );
+    }
+
+    #[rstest]
+    #[case("LINESTRING Z (0 0 0, 0 1 1, 1 1 2, 0 0 3)", false)]
+    #[case("LINESTRING Z (0 0 3, 0 1 1, 1 1 2, 0 0 3)", true)]
+    #[case("LINESTRING ZM (0 0 0 1, 0 1 1 2, 1 1 2 3, 0 0 3 1)", false)]
+    // The M value is a measure along the line, not a part of the position
+    #[case("LINESTRING ZM (0 0 3 1, 0 1 1 2, 1 1 2 3, 0 0 3 4)", true)]
+    #[case("LINESTRING M (0 0 1, 0 1 2, 1 1 3, 0 0 4)", true)]
+    #[case(
+        "MULTILINESTRING Z ((0 0 3, 0 1 1, 1 1 2, 0 0 3), (0 0 0, 0 1 1, 1 1 2, 0 0 3))",
+        false
+    )]
+    #[case(
+        "GEOMETRYCOLLECTION Z (LINESTRING Z (0 0 0, 0 1 1, 1 1 2, 0 0 3))",
+        false
+    )]
+    #[case("MULTILINESTRING (EMPTY, (0 0, 0 1, 1 1, 0 0))", false)]
+    fn udf_dimensions_and_empty_members(#[case] wkt: &str, #[case] expected: bool) {
+        let tester = ScalarUdfTester::new(st_isclosed_udf().into(), vec![WKB_GEOMETRY]);
+        let result = tester.invoke_wkb_scalar(Some(wkt)).unwrap();
+        tester.assert_scalar_result_equals(result, ScalarValue::Boolean(Some(expected)));
     }
 
     #[test]
