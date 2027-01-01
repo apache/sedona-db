@@ -18,6 +18,7 @@
 use std::cmp::max;
 
 use datafusion_common::{DataFusionError, Result};
+use datafusion_execution::memory_pool::MemoryReservation;
 
 use super::BuildPartition;
 
@@ -75,12 +76,13 @@ where
 {
     let mut num_rows = 0;
     let mut reserved_memory = 0;
-    let mut estimated_index_memory_usage = 0;
+    let mut estimated_index_memory_usage: usize = 0;
 
     for summary in partition_summaries {
         num_rows += summary.num_rows;
         reserved_memory += summary.reserved_memory;
-        estimated_index_memory_usage += summary.estimated_index_memory_usage;
+        estimated_index_memory_usage =
+            estimated_index_memory_usage.saturating_add(summary.estimated_index_memory_usage);
     }
 
     if reserved_memory == 0 && num_rows > 0 {
@@ -136,9 +138,64 @@ fn calculate_memory_for_spatial_index(
     }
 }
 
+/// Splits `amount` into the increments of reservations of the given `sizes` that raise those
+/// holding the least to a common level, which makes the largest size after growing as small
+/// as possible. The increments add up to `amount`. `None` if there are no reservations.
+pub(crate) fn leveling_increments(sizes: &[usize], amount: usize) -> Option<Vec<usize>> {
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by_key(|&k| sizes[k]);
+    // Find the reservations that grow, those that hold the least, and their total size after
+    // growing: the next one holds at least as much as the level they reach. The total is
+    // counted in `u128`, in which it does not overflow.
+    let mut num_grown = 0;
+    let mut total = amount as u128;
+    for (position, &k) in order.iter().enumerate() {
+        num_grown = position + 1;
+        total += sizes[k] as u128;
+        match order.get(position + 1) {
+            Some(&next) if (sizes[next] as u128) < total.div_ceil(num_grown as u128) => continue,
+            _ => break,
+        }
+    }
+    if num_grown == 0 {
+        return None;
+    }
+    let level = total / num_grown as u128;
+    let remainder = total % num_grown as u128;
+    let mut increments = vec![0; sizes.len()];
+    for (position, &k) in order[..num_grown].iter().enumerate() {
+        let size = if (position as u128) < remainder {
+            level + 1
+        } else {
+            level
+        };
+        // At most `amount`, as the reservations that grow hold at most the level
+        increments[k] = (size - sizes[k] as u128) as usize;
+    }
+    Some(increments)
+}
+
+/// Grows `reservation` by `additional` bytes, failing as when the pool has no room if its size
+/// would not fit in `usize`: a pool may add the two unchecked, as `FairSpillPool` does.
+pub(crate) fn try_grow_reservation(
+    reservation: &MemoryReservation,
+    additional: usize,
+) -> Result<()> {
+    if reservation.size().checked_add(additional).is_none() {
+        return Err(DataFusionError::ResourcesExhausted(format!(
+            "Cannot grow a reservation of {} bytes by {additional} bytes",
+            reservation.size()
+        )));
+    }
+    reservation.try_grow(additional)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion_execution::memory_pool::{FairSpillPool, MemoryConsumer, MemoryPool};
+    use rstest::rstest;
+    use std::sync::Arc;
 
     fn summary(
         num_rows: usize,
@@ -187,5 +244,52 @@ mod tests {
         let plan = compute_memory_plan(vec![summary(10, 1, 1)]).expect("plan should succeed");
         assert_eq!(plan.memory_for_spatial_index, 1);
         assert_eq!(plan.memory_for_intermittent_usage, 0);
+    }
+
+    // The reservations that hold the least grow to a common level, which the next one reaches
+    // or exceeds, and those at the level after the division of the rest grow by one more.
+    #[rstest]
+    #[case(&[], 10, None)]
+    #[case(&[5], 10, Some(vec![10]))]
+    #[case(&[0, 0, 0, 0], 10, Some(vec![3, 3, 2, 2]))]
+    #[case(&[8, 0], 4, Some(vec![0, 4]))]
+    #[case(&[8, 0], 10, Some(vec![1, 9]))]
+    #[case(&[8, 4, 0], 6, Some(vec![0, 1, 5]))]
+    #[case(&[3, 3], usize::MAX, Some(vec![usize::MAX / 2 + 1, usize::MAX / 2]))]
+    fn leveling_increments_raise_the_reservations_that_hold_the_least(
+        #[case] sizes: &[usize],
+        #[case] amount: usize,
+        #[case] increments: Option<Vec<usize>>,
+    ) {
+        assert_eq!(leveling_increments(sizes, amount), increments);
+    }
+
+    // An estimate that does not fit saturates the estimate of the build side.
+    #[test]
+    fn memory_plan_saturates_the_estimated_index_memory_usage() {
+        let plan =
+            compute_memory_plan(vec![summary(1, 100, usize::MAX), summary(1, 100, 10)]).unwrap();
+        assert_eq!(plan.estimated_index_memory_usage, usize::MAX);
+    }
+
+    /// A reservation of `size` bytes from `pool`, of a consumer that can spill.
+    fn reservation_of(pool: &Arc<dyn MemoryPool>, size: usize) -> MemoryReservation {
+        let reservation = MemoryConsumer::new("test")
+            .with_can_spill(true)
+            .register(pool);
+        reservation.try_grow(size).unwrap();
+        reservation
+    }
+
+    // Growth that would not fit in `usize` fails instead of overflowing in the pool, as it
+    // would in `FairSpillPool`, which adds it to the size of the reservation unchecked.
+    #[test]
+    fn try_grow_reservation_fails_instead_of_overflowing() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(1_000));
+        let reservation = reservation_of(&pool, 1);
+        assert!(try_grow_reservation(&reservation, usize::MAX).is_err());
+        assert_eq!(reservation.size(), 1);
+        assert!(try_grow_reservation(&reservation, 10).is_ok());
+        assert_eq!(reservation.size(), 11);
     }
 }
