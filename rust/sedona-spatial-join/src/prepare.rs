@@ -138,18 +138,25 @@ impl SpatialJoinComponentsBuilder {
         let num_partitions = self.num_spatial_partitions(&memory_plan);
 
         // A partitioned KNN join merges each query row's nearest neighbours across the
-        // spatial partitions after each partition has been joined. That merge can keep the
-        // query side's unmatched rows, but not the object side's (that needs to know which
-        // objects are among some query row's k nearest after the merge, #1541), nor semi,
-        // anti or mark joins. Refuse those instead of returning wrong rows or panicking.
+        // spatial partitions after each partition has been joined. That merge can keep
+        // or filter the query side (inner, outer, semi, and anti joins), but not joins
+        // that keep or filter the object side (those need to know which objects are
+        // among some query row's k nearest after the merge, #1541), nor full or mark
+        // joins. Refuse those instead of returning wrong rows or panicking.
         if let (true, SpatialPredicate::KNearestNeighbors(knn)) =
             (num_partitions > 1, &self.spatial_predicate)
         {
             let supported = matches!(
                 (self.join_type, knn.probe_side),
                 (JoinType::Inner, _)
-                    | (JoinType::Left, JoinSide::Left)
-                    | (JoinType::Right, JoinSide::Right)
+                    | (
+                        JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti,
+                        JoinSide::Left
+                    )
+                    | (
+                        JoinType::Right | JoinType::RightSemi | JoinType::RightAnti,
+                        JoinSide::Right
+                    )
             );
             if !supported {
                 return not_impl_err!(
