@@ -29,11 +29,55 @@ use std::ptr::{null, null_mut};
 use crate::dataset::Dataset;
 use crate::errors::{GdalError, Result};
 use crate::gdal_api::{call_gdal_api, GdalApi};
-use crate::gdal_dyn_bindgen::{CE_Failure, CE_None};
+use crate::gdal_dyn_bindgen::{CE_Failure, CE_None, WarpOptionsPrefix};
 use crate::global::free_gdal_object;
 use crate::raster::types::ResampleAlg;
 use crate::spatial_ref::SpatialRef;
 use sedona_raster::geo_transform::GeoTransform;
+
+struct WarpOptions {
+    api: &'static GdalApi,
+    handle: *mut WarpOptionsPrefix,
+}
+
+impl Drop for WarpOptions {
+    fn drop(&mut self) {
+        free_gdal_object(|| unsafe {
+            call_gdal_api!(self.api, GDALDestroyWarpOptions, self.handle)
+        });
+    }
+}
+
+impl WarpOptions {
+    // Before GDAL 3.13 the warper can widen interpolation kernels when
+    // downsampling. Sample at target pixel centres on every GDAL version.
+    fn point_sampled(api: &'static GdalApi) -> Result<Self> {
+        let handle = unsafe { call_gdal_api!(api, GDALCreateWarpOptions) };
+        if handle.is_null() {
+            return Err(api.last_null_pointer_err("GDALCreateWarpOptions"));
+        }
+        let options = Self { api, handle };
+        // SAFETY: GDAL owns the layout and papszWarpOptions is its first field.
+        // CSLSetNameValue may reallocate the list. GDALDestroyWarpOptions
+        // releases the final list along with the enclosing options.
+        unsafe {
+            for axis in [c"XSCALE", c"YSCALE"] {
+                let list = call_gdal_api!(
+                    api,
+                    CSLSetNameValue,
+                    (*handle).papszWarpOptions,
+                    axis.as_ptr(),
+                    c"1".as_ptr()
+                );
+                if list.is_null() {
+                    return Err(api.last_null_pointer_err("CSLSetNameValue"));
+                }
+                (*handle).papszWarpOptions = list;
+            }
+        }
+        Ok(options)
+    }
+}
 
 /// Reproject/warp `src` into the already-created `dst` dataset.
 ///
@@ -43,7 +87,7 @@ use sedona_raster::geo_transform::GeoTransform;
 /// dimensions — is whatever `dst` was created with.
 ///
 /// Destination cells that the (reprojected) source footprint does not cover are
-/// left **untouched**: `GDALReprojectImage` with no warp options writes only
+/// left **untouched**: `GDALReprojectImage` writes only
 /// covered pixels. Callers that grow the extent must therefore pre-fill `dst`'s
 /// band buffers with the desired background/nodata value before warping.
 ///
@@ -62,6 +106,13 @@ pub fn reproject_image(
         ))
     })?;
 
+    let options = match alg {
+        ResampleAlg::Bilinear
+        | ResampleAlg::Cubic
+        | ResampleAlg::CubicSpline
+        | ResampleAlg::Lanczos => Some(WarpOptions::point_sampled(api)?),
+        _ => None,
+    };
     let rv = unsafe {
         call_gdal_api!(
             api,
@@ -75,7 +126,7 @@ pub fn reproject_image(
             0.0,        // max error in pixels (0 = exact transformer, no approximation)
             None,       // progress callback
             null_mut(), // progress arg
-            null_mut()  // GDALWarpOptions* (NULL = defaults)
+            options.as_ref().map_or(null_mut(), |opts| opts.handle)
         )
     };
     if rv != CE_None {
@@ -176,6 +227,42 @@ pub fn suggested_warp_output(
 mod tests {
     use crate::global::with_global_gdal;
     use crate::raster::types::{Buffer, GdalDataType, ResampleAlg};
+
+    #[test]
+    fn bilinear_downsample_samples_at_pixel_centres() {
+        with_global_gdal(|gdal| {
+            let src = gdal
+                .create_mem_dataset(9, 9, 1, GdalDataType::UInt8)
+                .unwrap();
+            src.set_geo_transform(&[0.0, 1.0, 0.0, 9.0, 0.0, -1.0])
+                .unwrap();
+            src.set_projection("EPSG:4326").unwrap();
+            let mut pixels = vec![0u8; 81];
+            pixels[4 * 9 + 4] = 90;
+            let mut buf = Buffer::new((9, 9), pixels);
+            src.rasterband(1)
+                .unwrap()
+                .write((0, 0), (9, 9), &mut buf)
+                .unwrap();
+
+            let dst = gdal
+                .create_mem_dataset(3, 3, 1, GdalDataType::UInt8)
+                .unwrap();
+            dst.set_geo_transform(&[0.0, 3.0, 0.0, 9.0, 0.0, -3.0])
+                .unwrap();
+            dst.set_projection("EPSG:4326").unwrap();
+            gdal.reproject_image(&src, &dst, ResampleAlg::Bilinear, 0.0)
+                .unwrap();
+            let out = dst
+                .rasterband(1)
+                .unwrap()
+                .read_as::<u8>((0, 0), (3, 3), (3, 3), None)
+                .unwrap();
+            // The two centre pixels coincide. A widened kernel dilutes the peak.
+            assert_eq!(out.data(), [0, 0, 0, 0, 90, 0, 0, 0, 0]);
+        })
+        .unwrap();
+    }
 
     #[test]
     fn reproject_same_crs_upsamples_into_dst_grid() {
