@@ -157,6 +157,47 @@ async fn reject_implicit_geometry_comparisons(
 }
 
 #[tokio::test]
+async fn reject_tuple_geometry_comparisons() -> Result<()> {
+    let ctx = context(WKB_GEOMETRY, false).await?;
+    let queries = [
+        "SELECT (geom, id) > (geom, id) FROM points",
+        "SELECT id FROM points WHERE struct(geom, id) > struct(ST_Point(1, 0), 1)",
+        "SELECT (geom, id) = (geom, id) FROM points",
+        "SELECT (geom, id) <> (geom, id) FROM points",
+        "SELECT (geom, id) IS DISTINCT FROM (geom, id) FROM points",
+        "SELECT (geom, id) BETWEEN (geom, id) AND (geom, id) FROM points",
+        "SELECT (geom, id) IN ((geom, id)) FROM points",
+        "SELECT (geom, id) IN (SELECT (geom, id) FROM points) FROM points",
+        "SELECT DISTINCT (geom, id) FROM points",
+        "SELECT COUNT(*) FROM points GROUP BY (geom, id)",
+        "SELECT COUNT(*) OVER (PARTITION BY (geom, id)) FROM points",
+        "SELECT (geom, id) FROM points UNION SELECT (geom, id) FROM points",
+        "SELECT named_struct('g', geom, 'i', id) = named_struct('g', geom, 'i', id) FROM points",
+        "SELECT [geom] = [geom] FROM points",
+        "SELECT MIN((geom, id)) FROM points",
+        "SELECT NULLIF((geom, id), (geom, id)) FROM points",
+        "SELECT GREATEST((geom, id), (geom, id)) FROM points",
+        "SELECT CASE (geom, id) WHEN (geom, id) THEN 1 ELSE 0 END FROM points",
+        "SELECT p.id FROM points p JOIN points q ON (p.geom, p.id) = (q.geom, q.id)",
+        "WITH t AS (SELECT (geom, id) AS tup FROM points) SELECT * FROM t WHERE tup = tup",
+        "WITH t AS (SELECT (geom, id) AS tup, id FROM points) SELECT t1.id FROM t t1 JOIN t t2 ON t1.id = t2.id WHERE t1.tup > t2.tup",
+        "WITH t AS (SELECT (geom, id) AS tup, id FROM points) SELECT DISTINCT t1.tup FROM t t1 JOIN t t2 ON t1.id = t2.id",
+        "WITH t AS (SELECT (geom, id) AS tup, COUNT(*) OVER () AS c FROM points) SELECT * FROM t WHERE tup = tup",
+        "SELECT struct(struct(geom, id), 1) = struct(struct(geom, id), 1) FROM points",
+        "SELECT 1 WHERE (SELECT (geom, id) FROM points LIMIT 1) = (SELECT (geom, id) FROM points LIMIT 1)",
+        "SELECT COALESCE(geom, bytes) = COALESCE(geom, bytes) FROM points",
+        "SELECT (CASE WHEN id > 0 THEN geom ELSE bytes END) = bytes FROM points",
+    ];
+    for sql in queries {
+        let result = async { ctx.ctx.sql(sql).await?.collect().await }.await;
+        let err = result.expect_err(sql).to_string();
+        assert!(err.contains("ST_AsBinary(geom)"), "{sql}: {err}");
+        assert!(err.contains("geometry/geography"), "{sql}: {err}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn geometry_comparison_escape_hatches() -> Result<()> {
     let ctx = context(WKB_GEOMETRY, false).await?;
     // Explicit binary keys retain both ordering and equality behavior.
@@ -209,6 +250,9 @@ async fn geometry_comparison_escape_hatches() -> Result<()> {
         "SELECT geom, COUNT(*) OVER (PARTITION BY id) FROM points",
         "SELECT CASE WHEN geom IS NULL THEN ST_Point(0, 0) ELSE geom END FROM points",
         "SELECT geom FROM points UNION ALL SELECT geom FROM points",
+        "SELECT struct(ST_AsBinary(geom), id) = struct(ST_AsBinary(geom), id) FROM points",
+        "SELECT id FROM points WHERE struct(sd_order(geom), id) > struct(sd_order(ST_Point(1, 0)), 1) ORDER BY sd_order(geom), id",
+        "WITH t AS (SELECT struct(ST_AsBinary(geom), id) AS tup FROM points) SELECT * FROM t WHERE tup = tup",
     ] {
         let result = async { ctx.ctx.sql(sql).await?.collect().await }.await;
         result.unwrap_or_else(|err| panic!("{sql}: {err}"));
