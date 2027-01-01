@@ -77,14 +77,14 @@ pub fn register_sedona_analyzer_rules(
     // Type coercion inserts casts that erase extension metadata. Validate the
     // original operands first, including comparisons of different WKB storage
     // types, before they can become ordinary binary comparisons.
-    session_state_builder
+    // For the same reason, Union CRSs are reconciled before type coercion merges the metadata.
+    let rules = &mut session_state_builder
         .analyzer()
         .get_or_insert_with(Analyzer::new)
-        .rules
-        .insert(0, Arc::new(RejectGeometryComparisons));
-    Ok(session_state_builder
-        .with_analyzer_rule(Arc::new(RejectOrderedAggregates))
-        .with_analyzer_rule(Arc::new(ReconcileUnionCrs)))
+        .rules;
+    rules.insert(0, Arc::new(RejectGeometryComparisons));
+    rules.insert(1, Arc::new(ReconcileUnionCrs));
+    Ok(session_state_builder.with_analyzer_rule(Arc::new(RejectOrderedAggregates)))
 }
 
 /// Register the logical spatial join optimizer rules.

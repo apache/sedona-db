@@ -2029,6 +2029,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn union_of_different_crs_has_no_crs() {
+        let ctx = SedonaContext::new_local_interactive().await.unwrap();
+        let lnglat = "SELECT 1 AS id, ST_SetSRID(ST_Point(1, 2), 4326) AS g";
+        let mercator = "SELECT 2 AS id, ST_SetSRID(ST_Point(100000, 2), 3857) AS g";
+        let no_crs = "SELECT 3 AS id, ST_Point(3, 4) AS g";
+        let lnglat_or_null = &format!("SELECT * FROM ({lnglat} UNION ALL SELECT 4, NULL)");
+
+        for (left, right) in [
+            (lnglat, mercator),
+            (mercator, lnglat),
+            (lnglat, no_crs),
+            (no_crs, lnglat),
+            (lnglat_or_null, mercator),
+        ] {
+            let union = format!("({left} UNION ALL {right})");
+            let batches = ctx
+                .sql(&format!(
+                    "SELECT DISTINCT ST_SRID(g) AS srid FROM {union} WHERE id < 4"
+                ))
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            #[rustfmt::skip]
+            assert_batches_eq!(
+                [
+                    "+------+",
+                    "| srid |",
+                    "+------+",
+                    "| 0    |",
+                    "+------+",
+                ],
+                &batches
+            );
+
+            // Instead of a transformation from the CRS of the other input
+            let err = ctx
+                .sql(&format!("SELECT ST_Transform(g, 4326) FROM {union}"))
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap_err();
+            assert!(err.message().contains("unset CRS"), "{err}");
+        }
+    }
+
+    #[tokio::test]
     async fn read_csv_with_format_options() {
         use datafusion::datasource::file_format::csv::CsvFormatFactory;
 
