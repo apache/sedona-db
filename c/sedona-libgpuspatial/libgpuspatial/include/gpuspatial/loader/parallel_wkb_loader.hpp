@@ -587,8 +587,9 @@ class ParallelWkbLoader {
     uint64_t est_bytes = estimateTotalBytes(array_view, begin, end);
 
     uint64_t free_memory = MemoryManager::get_available_host_memory();
-    uint64_t memory_quota = free_memory * config_.memory_quota;
-    uint32_t est_n_chunks = est_bytes / free_memory + 1;
+    uint64_t memory_quota =
+        std::max<uint64_t>(1, static_cast<uint64_t>(free_memory * config_.memory_quota));
+    uint32_t est_n_chunks = est_bytes / memory_quota + 1;
 
     // Use num_offsets instead of offsets.size()
     uint32_t chunk_size = (num_offsets + est_n_chunks - 1) / est_n_chunks;

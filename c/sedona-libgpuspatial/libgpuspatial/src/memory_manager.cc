@@ -25,7 +25,9 @@
 #include <unistd.h>
 #endif
 
+#include <fstream>
 #include <mutex>
+#include <string>
 
 namespace gpuspatial {
 namespace detail {
@@ -40,7 +42,19 @@ inline long long get_free_physical_memory() {
   return 0;
 
 #elif defined(__linux__)
-  // --- Linux (sysinfo) ---
+  // --- Linux (/proc/meminfo MemAvailable, falling back to sysinfo) ---
+  // MemAvailable accounts for reclaimable page cache, whereas sysinfo.freeram
+  // only reports completely unused pages and can drop near zero after reading
+  // large datasets.
+  std::ifstream meminfo("/proc/meminfo");
+  std::string key;
+  long long val_kb = 0;
+  std::string unit;
+  while (meminfo >> key >> val_kb >> unit) {
+    if (key == "MemAvailable:") {
+      return val_kb * 1024LL;
+    }
+  }
   struct sysinfo info;
   if (sysinfo(&info) == 0) {
     return (long long)info.freeram * (long long)info.mem_unit;
@@ -76,6 +90,7 @@ void MemoryManager::Shutdown() {
   if (is_initialized_) {
     rmm::mr::reset_current_device_resource();
     tracker_.reset();
+    pool_mr_.reset();
     is_initialized_ = false;
   }
 }
@@ -100,8 +115,8 @@ void MemoryManager::Init(bool use_pool, int init_pool_precent) {
     GPUSPATIAL_LOG_INFO("Creating RMM pool memory resource with size %zu MB",
                         pool_bytes / 1024 / 1024);
 
-    PoolMR pool_mr{cuda_mr, pool_bytes};
-    tracker_.emplace(pool_mr);
+    pool_mr_.emplace(cuda_mr, pool_bytes);
+    tracker_.emplace(*pool_mr_);
   } else {
     tracker_.emplace(cuda_mr);
   }
@@ -111,18 +126,17 @@ void MemoryManager::Init(bool use_pool, int init_pool_precent) {
 }
 
 size_t MemoryManager::get_available_device_memory() const {
-  auto avail_bytes = rmm::available_device_memory().first;
-  if (!is_initialized_ || !use_pool_ || !tracker_.has_value()) {
-    return avail_bytes;
+  if (!is_initialized_ || !use_pool_ || !tracker_.has_value() || !pool_mr_.has_value()) {
+    return rmm::available_device_memory().first;
   }
 
   // --- POOL STRATEGY ---
-  size_t used = tracker_->get_allocated_bytes();
-
-  // Safety Buffer: 5% of TOTAL capacity (not just pool capacity)
-  size_t safe_limit = static_cast<size_t>(avail_bytes * 0.95);
-
-  return (used < safe_limit) ? (safe_limit - used) : 0;
+  // Available memory is unpooled CUDA free memory plus unused capacity inside
+  // the RMM pool, sampled consistently across concurrent pool expansions.
+  return detail::compute_available_pool_device_memory(
+      [this]() { return pool_mr_->pool_size(); },
+      []() { return rmm::available_device_memory(); },
+      [this]() { return tracker_->get_allocated_bytes(); });
 }
 
 size_t MemoryManager::get_available_host_memory() {

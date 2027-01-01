@@ -44,16 +44,23 @@ class RTSpatialIndex : public SpatialIndex<SCALAR_T, N_DIM> {
 
   using index_t = uint32_t;  // type of the index to represent geometries
   struct SpatialIndexContext {
+    explicit SpatialIndexContext(rmm::cuda_stream_view s)
+        : stream(s),
+          bvh_buffer(0, s),
+          handle(0),
+          launch_params_buffer(0, s),
+          probe_indices(0, s) {}
+
     rmm::cuda_stream_view stream;
     std::string shader_id;
-    rmm::device_buffer bvh_buffer{0, rmm::cuda_stream_default};
+    rmm::device_buffer bvh_buffer;
     OptixTraversableHandle handle;
     std::vector<char> h_launch_params_buffer;
-    rmm::device_buffer launch_params_buffer{0, rmm::cuda_stream_default};
+    rmm::device_buffer launch_params_buffer;
     std::unique_ptr<rmm::device_scalar<uint32_t>> counter;
     // output
     Queue<index_t> build_indices;
-    rmm::device_uvector<index_t> probe_indices{0, rmm::cuda_stream_default};
+    rmm::device_uvector<index_t> probe_indices;
 #ifdef GPUSPATIAL_PROFILING
     // counters
     double alloc_ms = 0.0;
