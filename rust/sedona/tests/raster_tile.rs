@@ -844,3 +844,301 @@ async fn gdal_default_cache_preserves_lazy_tile_descriptions_and_values() {
     );
     check_geotiff_export(&ctx).await;
 }
+
+#[tokio::test]
+async fn lazy_tile_works_with_contiguous_requiring_udfs_via_ensure_contiguous() {
+    use arrow_array::cast::as_struct_array;
+    use sedona_raster::array::RasterStructArray;
+    use sedona_raster::traits::RasterRef;
+
+    let ctx = SedonaContext::new_local_interactive().await.unwrap();
+    // 4x4 two-band raster so RS_LazyTile(rast, 2, 2) produces strided 2x2
+    // views (source stride 4 != width 2).
+    let b0: Vec<u8> = (1..=16).collect();
+    let b1: Vec<u8> = (101..=116).collect();
+    let raster = RasterSpec::d2(4, 4)
+        .transform([0.0, 1.0, 0.0, 4.0, 0.0, -1.0])
+        .crs(None)
+        .band_values(&b0)
+        .band_values(&b1)
+        .build();
+    let schema = Arc::new(Schema::new(vec![SedonaType::Raster
+        .to_storage_field("rast", false)
+        .unwrap()]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(raster)]).unwrap();
+    ctx.ctx.register_batch("r", batch).unwrap();
+
+    // Verify the logical plan injects rs_ensurecontiguous for RS_BandToDim and
+    // produces the exact same bytes as eager RS_Tile.
+    let df = ctx
+        .sql(
+            "SELECT RS_BandToDim(t.tile, 'b') AS stacked
+             FROM (SELECT UNNEST(RS_LazyTile(rast, 2, 2)) AS t FROM r)
+             WHERE t.x = 0 AND t.y = 0",
+        )
+        .await
+        .unwrap();
+    let plan_str = df
+        .clone()
+        .into_optimized_plan()
+        .unwrap()
+        .display_indent()
+        .to_string();
+    assert!(
+        plan_str.contains("rs_ensurecontiguous"),
+        "expected optimizer to inject rs_ensurecontiguous:\n{plan_str}"
+    );
+    let lazy_batches = df.collect().await.unwrap();
+    let lazy_batch = lazy_batches.iter().find(|b| b.num_rows() > 0).unwrap();
+    let lazy_arr = RasterStructArray::try_new(as_struct_array(lazy_batch.column(0))).unwrap();
+    let lazy_raster = lazy_arr.get(0).unwrap();
+    let lazy_band = lazy_raster.band(0).unwrap();
+    assert_eq!(lazy_band.shape(), &[2, 2, 2]);
+    assert_eq!(
+        lazy_band.nd_buffer().unwrap().as_contiguous().unwrap(),
+        &[1, 2, 5, 6, 101, 102, 105, 106]
+    );
+
+    // RS_Slice on RS_LazyTile output (after stacking bands into a dim).
+    let sliced_batches = ctx
+        .sql(
+            "SELECT RS_Slice(RS_BandToDim(t.tile, 'b'), 'b', 1) AS sliced
+             FROM (SELECT UNNEST(RS_LazyTile(rast, 2, 2)) AS t FROM r)
+             WHERE t.x = 0 AND t.y = 0",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let sliced_batch = sliced_batches.iter().find(|b| b.num_rows() > 0).unwrap();
+    let sliced_arr = RasterStructArray::try_new(as_struct_array(sliced_batch.column(0))).unwrap();
+    assert_eq!(
+        sliced_arr
+            .get(0)
+            .unwrap()
+            .band(0)
+            .unwrap()
+            .nd_buffer()
+            .unwrap()
+            .as_contiguous()
+            .unwrap(),
+        &[101, 102, 105, 106]
+    );
+
+    // RS_Clip still requires contiguous band bytes via the planner, while
+    // zonal stats repack only the selected band after the overlap check.
+    let clip_sql =
+        "SELECT RS_Clip(t.tile, 1, ST_GeomFromText('POLYGON((0 2, 2 2, 2 4, 0 4, 0 2))'))
+         FROM (SELECT UNNEST(RS_LazyTile(rast, 2, 2)) AS t FROM r)";
+    let plan_str = ctx
+        .sql(clip_sql)
+        .await
+        .unwrap()
+        .into_optimized_plan()
+        .unwrap()
+        .display_indent()
+        .to_string();
+    assert!(
+        plan_str.contains("rs_ensurecontiguous"),
+        "expected optimizer to inject rs_ensurecontiguous for `{clip_sql}`:\n{plan_str}"
+    );
+    for sql in [
+        "SELECT RS_ZonalStats(t.tile, ST_GeomFromText('POLYGON((0 2, 2 2, 2 4, 0 4, 0 2))'), 'sum')
+         FROM (SELECT UNNEST(RS_LazyTile(rast, 2, 2)) AS t FROM r)",
+        "SELECT RS_ZonalStatsAll(t.tile, ST_GeomFromText('POLYGON((0 2, 2 2, 2 4, 0 4, 0 2))'), 1)
+         FROM (SELECT UNNEST(RS_LazyTile(rast, 2, 2)) AS t FROM r)",
+    ] {
+        let plan_str = ctx
+            .sql(sql)
+            .await
+            .unwrap()
+            .into_optimized_plan()
+            .unwrap()
+            .display_indent()
+            .to_string();
+        assert!(
+            !plan_str.contains("rs_ensurecontiguous"),
+            "expected optimizer not to inject rs_ensurecontiguous for `{sql}`:\n{plan_str}"
+        );
+    }
+}
+
+#[cfg(feature = "gdal")]
+#[tokio::test]
+async fn lazy_tile_works_with_gdal_clip_and_zonal_stats_via_ensure_contiguous() {
+    use arrow_array::cast::as_struct_array;
+    use sedona_raster::array::RasterStructArray;
+    use sedona_raster::traits::RasterRef;
+
+    let ctx = SedonaContext::new_local_interactive().await.unwrap();
+    let b0: Vec<u8> = (1..=16).collect();
+    let raster = RasterSpec::d2(4, 4)
+        .transform([0.0, 1.0, 0.0, 4.0, 0.0, -1.0])
+        .crs(None)
+        .band_values(&b0)
+        .build();
+    let schema = Arc::new(Schema::new(vec![SedonaType::Raster
+        .to_storage_field("rast", false)
+        .unwrap()]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(raster)]).unwrap();
+    ctx.ctx.register_batch("r", batch).unwrap();
+
+    // RS_Clip on RS_LazyTile output
+    let clip_batches = ctx
+        .sql(
+            "SELECT RS_Clip(t.tile, 1, ST_GeomFromText('POLYGON((0 2, 2 2, 2 4, 0 4, 0 2))'))
+             FROM (SELECT UNNEST(RS_LazyTile(rast, 2, 2)) AS t FROM r)
+             WHERE t.x = 0 AND t.y = 0",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let clip_batch = clip_batches.iter().find(|b| b.num_rows() > 0).unwrap();
+    let clip_arr = RasterStructArray::try_new(as_struct_array(clip_batch.column(0))).unwrap();
+    assert_eq!(
+        clip_arr
+            .get(0)
+            .unwrap()
+            .band(0)
+            .unwrap()
+            .nd_buffer()
+            .unwrap()
+            .as_contiguous()
+            .unwrap(),
+        &[1, 2, 5, 6]
+    );
+
+    // RS_ZonalStats on RS_LazyTile output
+    let zonal_batches = ctx
+        .sql(
+            "SELECT RS_ZonalStats(t.tile, ST_GeomFromText('POLYGON((0 2, 2 2, 2 4, 0 4, 0 2))'), 'sum')
+             FROM (SELECT UNNEST(RS_LazyTile(rast, 2, 2)) AS t FROM r)
+             WHERE t.x = 0 AND t.y = 0",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let zonal_batch = zonal_batches.iter().find(|b| b.num_rows() > 0).unwrap();
+    let sum_val = zonal_batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow_array::Float64Array>()
+        .unwrap()
+        .value(0);
+    // Top-left 2x2 tile of 1..=16 is [1, 2, 5, 6] => sum = 14.0
+    assert_eq!(sum_val, 14.0);
+}
+
+#[cfg(feature = "gdal")]
+#[tokio::test]
+async fn zonal_stats_materialize_only_selected_band_after_overlap_check() {
+    use arrow_array::{Float64Array, StructArray};
+    use sedona_raster::builder::{RasterBuilder, StartBandArgs};
+    use sedona_raster::view_entries::{ViewEntries, ViewEntry};
+
+    let ctx = SedonaContext::new_local_interactive().await.unwrap();
+
+    // 2x2 two-band raster. Band 1 is a normal contiguous band; band 2 is an
+    // unused broadcast band with an extra leading dimension whose materialized
+    // size exceeds the 2 GiB band limit. Selecting band 1 must never touch it.
+    let mut builder = RasterBuilder::new(1);
+    builder
+        .start_raster_nd(&[0.0, 1.0, 0.0, 2.0, 0.0, -1.0], &["x", "y"], &[2, 2], None)
+        .unwrap();
+    builder
+        .start_band(StartBandArgs::new(
+            &["y", "x"],
+            &[2, 2],
+            BandDataType::UInt8,
+        ))
+        .unwrap();
+    builder.band_data_writer().append_value(vec![1u8, 2, 3, 4]);
+    builder.finish_band().unwrap();
+
+    let huge = 1_000_000_000i64;
+    let view = ViewEntries::new(vec![
+        ViewEntry {
+            source_axis: 0,
+            start: 0,
+            step: 0,
+            steps: huge,
+        },
+        ViewEntry {
+            source_axis: 1,
+            start: 0,
+            step: 1,
+            steps: 2,
+        },
+        ViewEntry {
+            source_axis: 2,
+            start: 0,
+            step: 1,
+            steps: 2,
+        },
+    ]);
+    builder
+        .start_band(StartBandArgs {
+            view: Some(&view),
+            ..StartBandArgs::new(&["z", "y", "x"], &[1, 2, 2], BandDataType::UInt8)
+        })
+        .unwrap();
+    builder.band_data_writer().append_value(vec![0u8; 4]);
+    builder.finish_band().unwrap();
+    builder.finish_raster().unwrap();
+    let raster = builder.finish().unwrap();
+
+    let schema = Arc::new(Schema::new(vec![SedonaType::Raster
+        .to_storage_field("rast", false)
+        .unwrap()]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(raster)]).unwrap();
+    ctx.ctx.register_batch("r", batch).unwrap();
+
+    let batches = ctx
+        .sql(
+            "SELECT
+                 RS_ZonalStats(rast, ST_GeomFromText('POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))'), 1, 'sum') AS s,
+                 RS_ZonalStatsAll(rast, ST_GeomFromText('POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))'), 1) AS a
+             FROM r",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let batch = batches.iter().find(|b| b.num_rows() > 0).unwrap();
+    let sum_val = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(sum_val, 10.0);
+    let all_stats = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    assert_eq!(
+        all_stats
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        4
+    );
+    assert_eq!(
+        all_stats
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .value(0),
+        10.0
+    );
+}
