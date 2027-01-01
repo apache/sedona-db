@@ -22,6 +22,7 @@ pub mod builder;
 pub mod chunk;
 pub mod chunk_cache;
 pub mod chunk_codec;
+pub mod codec;
 pub mod display;
 pub mod error;
 pub mod fetch_limits;

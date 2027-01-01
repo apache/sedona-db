@@ -441,7 +441,7 @@ fn parse_codec_chain(codecs: &str) -> Result<CodecChain, RasterError> {
         .map_err(|e| RasterError::Invalid(format!("cannot decode codecs '{codecs}': {e}")))
 }
 
-fn zarr_data_type(data_type: BandDataType) -> DataType {
+pub(crate) fn zarr_data_type(data_type: BandDataType) -> DataType {
     match data_type {
         BandDataType::UInt8 => data_type::uint8(),
         BandDataType::UInt16 => data_type::uint16(),
