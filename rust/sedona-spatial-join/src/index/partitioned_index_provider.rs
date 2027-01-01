@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::dynamic_filter::{
+    MAX_DYNAMIC_FILTER_ENVELOPES, SpatialJoinDynamicFilter, envelopes_from_statistics,
+};
 use crate::evaluated_batch::EvaluatedBatch;
 use crate::evaluated_batch::evaluated_batch_stream::external::ExternalEvaluatedBatchStream;
 use crate::evaluated_batch::evaluated_batch_stream::{
@@ -35,6 +38,7 @@ use datafusion_expr::JoinType;
 use futures::{Stream, StreamExt};
 use parking_lot::Mutex;
 use sedona_common::{SpatialJoinOptions, sedona_internal_err};
+use sedona_expr::statistics::GeoStatistics;
 use std::ops::DerefMut;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -57,6 +61,10 @@ pub(crate) struct PartitionedIndexProvider {
     index_cells: Vec<DisposableAsyncCell<SharedResult<SpatialIndexRef>>>,
 
     join_provider: Arc<dyn SpatialJoinProvider>,
+
+    /// A probe-side dynamic filter to publish the build side to once the index of a
+    /// single-partition build side has been built
+    dynamic_filter: Option<SpatialJoinDynamicFilter>,
 
     /// The memory reserved in the build side collection phase. We'll hold them until
     /// we don't need to build spatial indexes.
@@ -96,6 +104,7 @@ impl PartitionedIndexProvider {
             data: BuildSideData::MultiPartition(Mutex::new(partitioned_spill_files)),
             index_cells,
             join_provider,
+            dynamic_filter: None,
             _reservations: reservations,
         }
     }
@@ -126,6 +135,7 @@ impl PartitionedIndexProvider {
             data: BuildSideData::SinglePartition(Mutex::new(Some(build_partitions))),
             index_cells,
             join_provider,
+            dynamic_filter: None,
             _reservations: reservations,
         }
     }
@@ -150,6 +160,15 @@ impl PartitionedIndexProvider {
             metrics,
             join_provider,
         )
+    }
+
+    /// Publish the build side to `dynamic_filter` once the index is built
+    ///
+    /// Only used for a single-partition build side: a multi-partition build side
+    /// is published from the bounds of its spatial partitions instead.
+    pub fn with_dynamic_filter(mut self, dynamic_filter: Option<SpatialJoinDynamicFilter>) -> Self {
+        self.dynamic_filter = dynamic_filter;
+        self
     }
 
     pub fn num_regular_partitions(&self) -> usize {
@@ -292,13 +311,22 @@ impl PartitionedIndexProvider {
             self.metrics.clone(),
         )?;
 
+        let mut build_statistics = GeoStatistics::empty();
         for build_partition in build_partitions {
             let stream = build_partition.build_side_batch_stream;
             let geo_statistics = build_partition.geo_statistics;
+            build_statistics.merge(&geo_statistics);
             builder.add_stream(stream, geo_statistics).await?;
         }
 
-        builder.finish()
+        let index = builder.finish()?;
+        if let Some(dynamic_filter) = &self.dynamic_filter {
+            let envelopes = index
+                .covering_envelopes(MAX_DYNAMIC_FILTER_ENVELOPES)
+                .or_else(|| envelopes_from_statistics(&build_statistics));
+            dynamic_filter.finish(envelopes);
+        }
+        Ok(index)
     }
 
     async fn build_index_for_spilled_partition(

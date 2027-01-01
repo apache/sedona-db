@@ -25,6 +25,7 @@ use datafusion_common::Result;
 use parking_lot::Mutex;
 use sedona_common::ExecutionMode;
 use sedona_expr::statistics::GeoStatistics;
+use sedona_geometry::bounding_box::BoundingBox;
 use std::ops::Range;
 use std::sync::Arc;
 use wkb::reader::Wkb;
@@ -110,6 +111,15 @@ pub trait SpatialIndex {
     fn get_refiner_mem_usage(&self) -> usize;
     /// Get the actual execution mode used by the refiner
     fn get_actual_execution_mode(&self) -> ExecutionMode;
+    /// Return at most `max_count` bounding boxes that together cover every indexed
+    /// geometry, or `None` if the index can't provide them.
+    ///
+    /// The spatial join uses these boxes to let the probe side skip data that can't
+    /// match anything in the index. Clusters of nearby geometries make better boxes
+    /// than a single box around everything.
+    fn covering_envelopes(&self, _max_count: usize) -> Option<Vec<BoundingBox>> {
+        None
+    }
 }
 
 pub type SpatialIndexRef = Arc<dyn SpatialIndex + Send + Sync>;

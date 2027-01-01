@@ -17,12 +17,15 @@
 
 import json
 import re
+import tempfile
 import warnings
+from pathlib import Path
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pytest
+import sedonadb
 from sedonadb.testing import PostGIS, SedonaDB, random_geometry, skip_if_not_exists
 from shapely.geometry import Point
 
@@ -439,3 +442,87 @@ def test_spatial_join_with_pandas_metadata(con):
 
     res = con.sql(query).to_pandas()
     pd.testing.assert_frame_equal(res, pd.DataFrame({"idx": [304, 342, 490, 705]}))
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT p.id id0, b.id id1 FROM probe p JOIN build b "
+        "ON ST_Intersects(p.geometry, b.geometry)",
+        "SELECT p.id id0, b.id id1 FROM probe p JOIN build b "
+        "ON ST_DWithin(p.geometry, b.geometry, 5)",
+        "SELECT p.id id0, b.id id1 FROM build b LEFT JOIN probe p "
+        "ON ST_Contains(b.geometry, p.geometry)",
+    ],
+)
+def test_spatial_join_dynamic_filter_prunes_probe_files(query):
+    # Four GeoParquet files, each holding a cluster of points far from the others
+    probe_gdfs = [
+        gpd.GeoDataFrame(
+            {
+                "id": range(i * 100, i * 100 + 100),
+                "geometry": [Point(i * 1000 + j % 10, j // 10) for j in range(100)],
+            },
+            crs="EPSG:3857",
+        )
+        for i in range(4)
+    ]
+    # The build side only meets the clusters in the first and third files
+    build_gdf = gpd.GeoDataFrame(
+        {"id": [1, 2]},
+        geometry=gpd.GeoSeries.from_wkt(
+            [
+                "POLYGON ((2.5 2.5, 6.5 2.5, 6.5 6.5, 2.5 6.5, 2.5 2.5))",
+                "POLYGON ((2000.5 0.5, 2003.5 0.5, 2003.5 3.5, 2000.5 3.5, 2000.5 0.5))",
+            ]
+        ),
+        crs="EPSG:3857",
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        for i, gdf in enumerate(probe_gdfs):
+            gdf.to_parquet(Path(td) / f"probe_{i}.parquet")
+
+        results = {}
+        # With Parquet filter pushdown, the scan also evaluates the filter row by row
+        for dynamic_filter_pushdown, parquet_pushdown in [
+            ("true", "false"),
+            ("true", "true"),
+            ("false", "false"),
+        ]:
+            con = sedonadb.connect()
+            con.sql(
+                "SET datafusion.optimizer.enable_join_dynamic_filter_pushdown "
+                f"TO {dynamic_filter_pushdown}"
+            ).execute()
+            con.sql(
+                f"SET datafusion.execution.parquet.pushdown_filters TO {parquet_pushdown}"
+            ).execute()
+            con.read_parquet(td).to_view("probe")
+            con.create_data_frame(build_gdf).to_view("build")
+
+            explained = con.sql(query).explain("analyze").to_pandas()
+            match = re.search(
+                r"files_ranges_spatial_pruned=(\d+) total \u2192 (\d+) matched",
+                explained.iloc[0, 1],
+            )
+            assert match is not None
+            results[(dynamic_filter_pushdown, parquet_pushdown)] = (
+                (int(match.group(1)), int(match.group(2))),
+                con.sql(query)
+                .to_pandas()
+                .sort_values(["id0", "id1"])
+                .reset_index(drop=True),
+            )
+
+    # The scan skips the files that meet no build geometry
+    pruned, expected = results[("true", "false")]
+    assert pruned == (4, 2)
+    assert len(expected) > 0
+    pruned, actual = results[("true", "true")]
+    assert pruned == (4, 2)
+    pd.testing.assert_frame_equal(actual, expected)
+    # Without the dynamic filter the scan has no spatial predicate to prune with
+    pruned, actual = results[("false", "false")]
+    assert pruned == (0, 0)
+    pd.testing.assert_frame_equal(actual, expected)
