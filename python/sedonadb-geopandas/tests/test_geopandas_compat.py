@@ -1568,11 +1568,15 @@ def test_dissolve_handles_every_geometry_type(wkts):
         geometry=gpd.GeoSeries.from_wkt(wkts),
         crs="EPSG:3857",
     )
-    got = sgpd.from_geopandas(g).dissolve(by="zone").to_geopandas()
-    expected = g.dissolve(by="zone")
-    assert got.geometry.iloc[0] is not None
-    assert got.geometry.iloc[0].geom_type == expected.geometry.iloc[0].geom_type
-    assert got.geometry.iloc[0].equals(expected.geometry.iloc[0])
+    got = sgpd.from_geopandas(g).dissolve(by="zone").to_geopandas().geometry.iloc[0]
+    expected = g.dissolve(by="zone").geometry.iloc[0]
+    assert got is not None
+    # GEOS 3.15 merges the two contiguous segments into a single line.
+    if g.geom_type.iloc[0] == "LineString":
+        assert got.geom_type in ("LineString", "MultiLineString")
+    else:
+        assert got.geom_type == expected.geom_type
+    assert got.equals(expected)
 
 
 def test_dissolve_dropna_matches_geopandas():
