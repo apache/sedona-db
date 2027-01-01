@@ -90,21 +90,18 @@ fn print_batches_with_sep<W: std::io::Write>(
     Ok(())
 }
 
-fn keep_only_maxrows(s: &str, maxrows: usize) -> String {
-    let lines: Vec<String> = s.lines().map(String::from).collect();
-
-    assert!(lines.len() >= maxrows + 5); // 5 lines for top and bottom border
-
-    let last_line = &lines[lines.len() - 1]; // bottom border line
+/// Add dotted lines below the last row of a formatted table, to show that it has more rows
+fn add_dotted_lines(s: &str) -> String {
+    let mut lines: Vec<&str> = s.lines().collect();
+    let last_line = lines.pop().unwrap_or_default(); // bottom border line
 
     let spaces = last_line.chars().count().saturating_sub(4);
     let dotted_line = format!("| .{:<spaces$}|", "", spaces = spaces);
 
-    let mut result = lines[0..(maxrows + 3)].to_vec(); // Keep top border and `maxrows` lines
-    result.extend(vec![dotted_line; 3]); // Append ... lines
-    result.push(last_line.clone());
+    lines.extend([dotted_line.as_str(); 3]);
+    lines.push(last_line);
 
-    result.join("\n")
+    lines.join("\n")
 }
 
 fn format_batches_with_maxrows<W: std::io::Write>(
@@ -148,7 +145,8 @@ fn format_batches_with_maxrows<W: std::io::Write>(
                 .map_err(|e| sedona_internal_datafusion_err!("invalid utf-8 in table: {e}"))?;
 
             if over_limit {
-                formatted_str = keep_only_maxrows(&formatted_str, maxrows);
+                // The batches were sliced to `maxrows` rows, so every row in the table is kept
+                formatted_str = add_dotted_lines(&formatted_str);
                 writeln!(writer, "{formatted_str}")?;
             } else {
                 writeln!(writer, "{formatted_str}")?;
@@ -465,6 +463,7 @@ mod tests {
             "|   a   |",
             "| int32 |",
             "+-------+",
+            "|     1 |",
             "| .     |",
             "| .     |",
             "| .     |",
@@ -480,6 +479,31 @@ mod tests {
     }
 
     #[test]
+    fn print_maxrows_limited_with_row_separators() {
+        let expected = &[
+            "┌───────┐",
+            "│   a   │",
+            "│ int32 │",
+            "╞═══════╡",
+            "│     1 │",
+            "├╌╌╌╌╌╌╌┤",
+            "│     2 │",
+            "| .     |",
+            "| .     |",
+            "| .     |",
+            "└───────┘",
+        ];
+
+        PrintBatchesTest::new()
+            .with_format(PrintFormat::Table)
+            .with_batches(vec![one_column_batch()])
+            .with_maxrows(MaxRows::Limited(2))
+            .with_ascii(false)
+            .with_expected(expected)
+            .run();
+    }
+
+    #[test]
     fn print_maxrows_limited_multi_batched() {
         let expected = &[
             "+-------+",
@@ -490,6 +514,7 @@ mod tests {
             "|     2 |",
             "|     3 |",
             "|     1 |",
+            "|     2 |",
             "| .     |",
             "| .     |",
             "| .     |",
@@ -618,6 +643,12 @@ mod tests {
         /// set maxrows
         fn with_maxrows(mut self, maxrows: MaxRows) -> Self {
             self.maxrows = maxrows;
+            self
+        }
+
+        /// set ascii
+        fn with_ascii(mut self, ascii: bool) -> Self {
+            self.ascii = ascii;
             self
         }
 
