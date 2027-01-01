@@ -25,6 +25,7 @@ use std::sync::Arc;
 use crate::index::spatial_index::SpatialIndexRef;
 use crate::index::spatial_index_builder::{SpatialIndexBuilder, SpatialJoinBuildMetrics};
 use crate::refine::{DefaultIndexQueryResultRefinerFactory, IndexQueryResultRefinerFactory};
+use crate::utils::bounds::Bounds2D;
 use crate::{
     evaluated_batch::{EvaluatedBatch, evaluated_batch_stream::SendableEvaluatedBatchStream},
     index::{default_spatial_index::DefaultSpatialIndex, knn_adapter::KnnComponents},
@@ -37,9 +38,12 @@ use async_trait::async_trait;
 use datafusion_common::{Result, utils::proxy::VecAllocExt};
 use datafusion_expr::JoinType;
 use futures::StreamExt;
+use geo::Centroid;
 use geo_index::rtree::{RTree, RTreeBuilder, RTreeIndex, sort::HilbertSort};
 use parking_lot::Mutex;
+use sedona_geo::to_geo::item_to_geometry;
 use std::sync::atomic::AtomicUsize;
+use wkb::reader::GeometryType;
 
 // Type aliases for better readability
 type SpatialRTree = RTree<f32>;
@@ -197,20 +201,39 @@ impl DefaultSpatialIndexBuilder {
             );
         }
 
+        let spherical_knn = matches!(
+            &self.spatial_predicate,
+            SpatialPredicate::KNearestNeighbors(predicate) if predicate.use_spheroid
+        );
         let mut num_added = 0;
         for (batch_idx, batch) in self.indexed_batches.iter().enumerate() {
             let rects = batch.geom_array.rects();
             for (idx, rect) in rects.iter().enumerate() {
                 let (left, right) = rect.split(&wraparound);
-                if !left.is_empty() {
-                    let (x, y) = left.into_inner();
-                    let data_idx = rtree_builder.add(x.0, y.0, x.1, y.1);
-                    batch_pos_vec[data_idx as usize] = (batch_idx as i32, idx as i32);
-                    num_added += 1;
-                }
-
-                if !right.is_empty() {
-                    let (x, y) = right.into_inner();
+                // Self-intersecting polygons can have a centroid outside their
+                // coordinate bounds. Every indexed piece must bound the point
+                // used for spherical distance. Points already satisfy this.
+                let centroid = if spherical_knn
+                    && !rect.is_empty()
+                    && let Some(wkb) = batch.geom_array.wkb(idx)
+                    && wkb.geometry_type() != GeometryType::Point
+                    && let Ok(geom) = item_to_geometry(wkb)
+                {
+                    geom.centroid()
+                } else {
+                    None
+                };
+                for mut piece in [left, right] {
+                    if piece.is_empty() {
+                        continue;
+                    }
+                    if let Some(c) = centroid {
+                        piece = Bounds2D::new(
+                            piece.x().merge_value(c.x()),
+                            piece.y().merge_value(c.y()),
+                        );
+                    }
+                    let (x, y) = piece.into_inner();
                     let data_idx = rtree_builder.add(x.0, y.0, x.1, y.1);
                     batch_pos_vec[data_idx as usize] = (batch_idx as i32, idx as i32);
                     num_added += 1;
