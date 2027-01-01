@@ -1607,6 +1607,14 @@ def test_binary_operations_match_geopandas(name, operand):
         got = getattr(g, name)(other).to_pandas().tolist()
         expected = getattr(left, name)(reference_other).tolist()
     for value, reference in zip(got, expected):
+        # Subtracting a crossing line splits the line at the intersection.
+        # GEOS 3.15 merges the contiguous segments back into one line.
+        if name == "difference" and {type(value), type(reference)} == {
+            shapely.LineString,
+            shapely.MultiLineString,
+        }:
+            value = shapely.line_merge(value)
+            reference = shapely.line_merge(reference)
         assert _same(value, reference), (name, value, reference)
 
 

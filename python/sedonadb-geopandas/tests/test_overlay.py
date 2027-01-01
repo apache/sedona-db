@@ -346,12 +346,17 @@ def _coordinates(frame):
     start aside."""
 
     def coordinates(g):
-        coordinates = shapely.get_coordinates(g, include_z=True, include_m=True)
-        # A missing Z or M (NaN) as None, which equals another.
-        return {
-            tuple(None if v != v else v for v in c)
-            for c in coordinates.round(9).tolist()
-        }
+        # Compare each ring without its repeated closing vertex. Before
+        # GEOS 3.15 that copy can lack the first vertex's M.
+        vertices = set()
+        for ring in shapely.get_rings(shapely.get_parts(g)):
+            coords = shapely.get_coordinates(ring, include_z=True, include_m=True)
+            # A missing Z or M (NaN) as None, which equals another.
+            vertices.update(
+                tuple(None if v != v else v for v in c)
+                for c in coords[:-1].round(9).tolist()
+            )
+        return vertices
 
     return [
         (shapely.has_z(g), shapely.has_m(g), coordinates(g))
@@ -531,8 +536,6 @@ def test_overlay_takes_away_measured_polygons_before_xyzm_ones(order):
 
 @pytest.mark.parametrize("how", HOWS)
 def test_overlay_takes_away_polygons_made_valid_as_geopandas(how):
-    # Making the measured bowtie valid drops its M, as in GeoPandas: it is
-    # taken away as a 2D polygon, not missed for being no longer measured.
     df1 = _squares("df1", [1], [(0, 0, 4, 4)])
     df2 = gpd.GeoDataFrame(
         {"df2": [1, 2]},
@@ -544,8 +547,16 @@ def test_overlay_takes_away_polygons_made_valid_as_geopandas(how):
         ),
         crs=3857,
     )
-    for first, second in ((df1, df2), (df2, df1)):
-        expected = gpd.overlay(first, second, how=how)
+    # GEOS 3.15 keeps the bowtie's M when making it valid. Earlier versions
+    # drop it. Give GeoPandas the same repaired input so the comparison
+    # checks that overlay uses the dimensions after repair in either case.
+    fixed = df2.set_geometry(
+        sgpd.from_geopandas(df2).geometry.make_valid().to_geopandas()
+    )
+    for first, second, expected in (
+        (df1, df2, gpd.overlay(df1, fixed, how=how)),
+        (df2, df1, gpd.overlay(fixed, df1, how=how)),
+    ):
         ours = sgpd.overlay(
             sgpd.from_geopandas(first), sgpd.from_geopandas(second), how=how
         )
