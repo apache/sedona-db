@@ -30,21 +30,23 @@
 //!   `256²`, `64²`): smaller tiles mean more per-tile setup for the same total
 //!   copy.
 //! - **Padding** on the `1024²`/`100²`-tile case, where every edge tile does
-//!   extra nodata-fill work.
+//!   extra nodata-fill work. Compare packed pixels with a lazy crop whose
+//!   rows are contiguous but separated by gaps.
 
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, BooleanArray, Float64Array, Int32Array};
 use arrow_schema::DataType;
 use criterion::{Criterion, criterion_group, criterion_main};
+use datafusion_common::cast::{as_list_array, as_struct_array};
 use datafusion_expr::ScalarUDF;
 use sedona_schema::datatypes::{RASTER, SedonaType};
 use sedona_testing::{raster_spec::RasterSpec, testers::ScalarUdfTester};
 
-fn udf() -> ScalarUDF {
+fn udf(name: &str) -> ScalarUDF {
     sedona_raster_gdal::register::default_function_set()
-        .scalar_udf("rs_tile")
-        .expect("rs_tile is registered")
+        .scalar_udf(name)
+        .expect("tiling UDF is registered")
         .clone()
         .into()
 }
@@ -63,7 +65,7 @@ fn build_raster(w: i64, h: i64) -> ArrayRef {
 
 fn criterion_benchmark(c: &mut Criterion) {
     let tester3 = ScalarUdfTester::new(
-        udf(),
+        udf("rs_tile"),
         vec![
             RASTER,
             SedonaType::Arrow(DataType::Int32),
@@ -99,7 +101,7 @@ fn criterion_benchmark(c: &mut Criterion) {
     // do the extra nodata-fill work. Uses the (raster, width, height,
     // padWithNoData, noDataVal) overload.
     let tester5 = ScalarUdfTester::new(
-        udf(),
+        udf("rs_tile"),
         vec![
             RASTER,
             SedonaType::Arrow(DataType::Int32),
@@ -108,14 +110,37 @@ fn criterion_benchmark(c: &mut Criterion) {
             SedonaType::Arrow(DataType::Float64),
         ],
     );
-    let raster = build_raster(1024, 1024);
+    // Take the first 1024x1024 tile of a wider source outside the timed loop.
+    let lazy = ScalarUdfTester::new(
+        udf("rs_lazytile"),
+        vec![
+            RASTER,
+            SedonaType::Arrow(DataType::Int32),
+            SedonaType::Arrow(DataType::Int32),
+        ],
+    );
+    let size: ArrayRef = Arc::new(Int32Array::from(vec![1024]));
+    let tiles = lazy
+        .invoke_arrays(vec![build_raster(2048, 1024), size.clone(), size])
+        .unwrap();
+    let elements = as_struct_array(as_list_array(&tiles).unwrap().values()).unwrap();
+    let crop = elements.column(2).slice(0, 1);
+
     let tw: ArrayRef = Arc::new(Int32Array::from(vec![100]));
     let th: ArrayRef = Arc::new(Int32Array::from(vec![100]));
     let pad: ArrayRef = Arc::new(BooleanArray::from(vec![true]));
     let nodata: ArrayRef = Arc::new(Float64Array::from(vec![0.0]));
-    c.bench_function(
-        "raster-gdal rs_tile Tile(Raster(1024x1024), 100, 100, pad)",
-        |b| {
+    for (label, raster) in [
+        (
+            "raster-gdal rs_tile Tile(Raster(1024x1024), 100, 100, pad)",
+            build_raster(1024, 1024),
+        ),
+        (
+            "raster-gdal rs_tile Tile(LazyCrop(1024x1024), 100, 100, pad)",
+            crop,
+        ),
+    ] {
+        c.bench_function(label, |b| {
             b.iter(|| {
                 tester5
                     .invoke_arrays(vec![
@@ -127,8 +152,8 @@ fn criterion_benchmark(c: &mut Criterion) {
                     ])
                     .unwrap()
             })
-        },
-    );
+        });
+    }
 }
 
 criterion_group!(benches, criterion_benchmark);
