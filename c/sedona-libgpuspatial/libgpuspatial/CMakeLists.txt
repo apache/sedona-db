@@ -139,6 +139,7 @@ add_library(gpuspatial
             src/relate_engine.cu
             src/relate/relate_bvh.cu
             src/relate/relate_rt.cu
+            src/relate/distance_engine.cu
             src/relate/relate_point.cu
             src/relate/relate_linestring.cu
             src/relate/relate_polygon.cu
