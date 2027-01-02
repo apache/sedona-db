@@ -494,6 +494,59 @@ def test_write_geoparquet_ensure_projjson_crs(con):
         assert crs["id"]["code"] == 3857
 
 
+def test_write_geoparquet_names_differ_in_case(con, tmp_path):
+    path = tmp_path / "tmp.parquet"
+    df = con.sql(
+        'SELECT ST_Point(0, 1) AS a, ST_Point(2, 3) AS "Geom", ST_Point(4, 5) AS "geom"'
+    )
+    df.to_parquet(path)
+
+    geo_metadata = json.loads(parquet.ParquetFile(path).metadata.metadata[b"geo"])
+    assert geo_metadata["primary_column"] == "Geom"
+    assert set(geo_metadata["columns"]) == {"a", "Geom", "geom"}
+    geopandas.testing.assert_geodataframe_equal(
+        con.read_parquet(path).to_pandas(), geopandas.read_parquet(path)
+    )
+
+
+def test_read_parquet_names_differ_in_case_no_metadata(con, tmp_path):
+    # Without GeoParquet metadata, the primary column is inferred when reading
+    path = tmp_path / "tmp.parquet"
+    df = con.sql(
+        'SELECT ST_Point(0, 1, 4326) AS "Geom", ST_Point(2, 3, 4326) AS "geom"'
+    )
+    df.to_parquet(path, geoparquet_version="none")
+    assert b"geo" not in (parquet.ParquetFile(path).metadata.metadata or {})
+
+    result = con.read_parquet(path).to_pandas()
+    assert list(result.columns) == ["Geom", "geom"]
+    assert result.geometry.name == "Geom"
+    assert result.geometry.to_wkt().tolist() == ["POINT (0 1)"]
+
+
+def test_write_geoparquet_self_join(con, tmp_path):
+    path = tmp_path / "tmp.parquet"
+    df = con.sql("SELECT 1 AS a, ST_Point(0, 1) AS geometry")
+    df.join(df, on="a").to_parquet(path)
+
+    file = parquet.ParquetFile(path)
+    assert file.schema_arrow.names == ["a", "geometry", "geometry"]
+    geo_metadata = json.loads(file.metadata.metadata[b"geo"])
+    assert geo_metadata["primary_column"] == "geometry"
+
+
+def test_write_geoparquet_primary_column_after_repeated_name(con, tmp_path):
+    path = tmp_path / "tmp.parquet"
+    df = con.sql(
+        "SELECT a.x, b.x, c.geometry FROM (SELECT ST_Point(0, 1) AS x) a, "
+        "(SELECT ST_Point(2, 3) AS x) b, (SELECT ST_Point(4, 5) AS geometry) c"
+    )
+    df.to_parquet(path)
+
+    geo_metadata = json.loads(parquet.ParquetFile(path).metadata.metadata[b"geo"])
+    assert geo_metadata["primary_column"] == "geometry"
+
+
 def test_write_geoparquet_unknown(con):
     with pytest.raises(SedonaError, match="Unexpected GeoParquet version string"):
         con.sql("SELECT 1 as one").to_parquet(

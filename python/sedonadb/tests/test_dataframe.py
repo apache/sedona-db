@@ -636,6 +636,58 @@ def test_dataframe_to_pandas(con):
     )
 
 
+def test_dataframe_to_pandas_names_differ_in_case(con):
+    df = con.sql('SELECT ST_Point(0, 1) AS "Geom", ST_Point(2, 3) AS "geom"')
+    expected = geopandas.GeoDataFrame(
+        {
+            "Geom": geopandas.GeoSeries.from_wkt(["POINT (0 1)"]),
+            "geom": geopandas.GeoSeries.from_wkt(["POINT (2 3)"]),
+        }
+    )
+
+    # The first one is the default
+    geopandas.testing.assert_geodataframe_equal(
+        df.to_pandas(), expected.set_geometry("Geom")
+    )
+    geopandas.testing.assert_geodataframe_equal(
+        df.to_pandas(geometry="geom"), expected.set_geometry("geom")
+    )
+
+
+def test_dataframe_to_pandas_repeated_geometry_name(con):
+    # Self join
+    df = con.sql("SELECT 1 AS a, ST_Point(0, 1) AS geometry")
+    joined = df.join(df, on="a")
+    assert joined.columns == ["a", "geometry", "geometry"]
+    with pytest.raises(ValueError, match="geometry column 'geometry' has the same"):
+        joined.to_pandas()
+
+    # The repeated column isn't the primary geometry
+    df = con.sql(
+        "SELECT a.x, b.x, c.geometry FROM (SELECT ST_Point(0, 1) AS x) a, "
+        "(SELECT ST_Point(2, 3) AS x) b, (SELECT ST_Point(4, 5) AS geometry) c"
+    )
+    with pytest.raises(ValueError, match="geometry column 'x' has the same"):
+        df.to_pandas()
+
+    # The other column isn't a geometry
+    df = con.sql(
+        "SELECT a.x, b.x FROM (SELECT 1 AS x) a, (SELECT ST_Point(2, 3) AS x) b"
+    )
+    with pytest.raises(ValueError, match="geometry column 'x' has the same"):
+        df.to_pandas()
+
+
+def test_dataframe_to_pandas_repeated_non_geometry_name(con):
+    df = con.sql(
+        "SELECT a.id, b.id, b.geometry FROM (SELECT 1 AS id) a, "
+        "(SELECT 2 AS id, ST_Point(0, 1) AS geometry) b"
+    )
+    result = df.to_pandas()
+    assert list(result.columns) == ["id", "id", "geometry"]
+    assert result.geometry.to_wkt().tolist() == ["POINT (0 1)"]
+
+
 def test_dataframe_to_parquet_file_url(con, tmp_path):
     # A URL is passed through as given (a Path would collapse its `//`).
     target = tmp_path / "with space.parquet"

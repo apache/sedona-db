@@ -15,8 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashMap;
-
 use arrow_schema::{DataType, Schema};
 use datafusion_common::{DFSchema, Result};
 
@@ -140,23 +138,22 @@ impl SedonaSchema for Schema {
 ///
 /// This implementation powers [SedonaSchema::primary_geometry_column_index] and is
 /// useful for applying a consistent heuristic when only a list of names are
-/// available (e.g., GeoParquet metadata).
+/// available (e.g., GeoParquet metadata). Names are compared without regard to
+/// case. They may be repeated, in which case the first match is used.
 pub fn primary_geometry_column_from_names(
-    column_names: impl DoubleEndedIterator<Item = impl AsRef<str>>,
+    column_names: impl Iterator<Item = impl AsRef<str>>,
 ) -> Option<usize> {
-    let names_map = column_names
-        .rev()
-        .enumerate()
-        .map(|(i, name)| (name.as_ref().to_lowercase(), i))
-        .collect::<HashMap<_, _>>();
+    let names = column_names
+        .map(|name| name.as_ref().to_lowercase())
+        .collect::<Vec<_>>();
 
-    if names_map.is_empty() {
+    if names.is_empty() {
         return None;
     }
 
     for special_name in ["geometry", "geography", "geom", "geog"] {
-        if let Some(i) = names_map.get(special_name) {
-            return Some(names_map.len() - *i - 1);
+        if let Some(i) = names.iter().position(|name| name == special_name) {
+            return Some(i);
         }
     }
 
@@ -230,6 +227,42 @@ mod test {
         ]);
         assert_eq!(schema.geometry_column_indices().unwrap(), vec![0]);
         assert_eq!(schema.primary_geometry_column_index().unwrap(), Some(0));
+    }
+
+    #[test]
+    fn primary_geometry_column_names() {
+        let primary = |names: &[&str]| primary_geometry_column_from_names(names.iter());
+
+        assert_eq!(primary(&[]), None);
+        assert_eq!(primary(&["a", "b"]), Some(0));
+
+        // Special names take priority over position, whatever their case
+        assert_eq!(primary(&["a", "geog", "geom"]), Some(2));
+        assert_eq!(primary(&["GEOG", "Geom", "GeoGraphy", "GEOMETRY"]), Some(3));
+        assert_eq!(primary(&["geom", "geography", "a"]), Some(1));
+
+        // The first match is used if a special name is repeated
+        assert_eq!(primary(&["geometry", "geometry"]), Some(0));
+        assert_eq!(primary(&["Geom", "geom"]), Some(0));
+        assert_eq!(primary(&["a", "geom", "GEOM", "b"]), Some(1));
+
+        // Other repeated names don't change which column is picked
+        assert_eq!(primary(&["a", "a"]), Some(0));
+        assert_eq!(primary(&["a", "a", "geometry"]), Some(2));
+        assert_eq!(primary(&["a", "A", "geom", "geometry", "b"]), Some(3));
+    }
+
+    #[test]
+    fn primary_geometry_column_repeated_names() {
+        // The index refers to the whole schema, not just the geometry columns
+        let schema = Schema::new(vec![
+            WKB_GEOMETRY.to_storage_field("x", true).unwrap(),
+            Field::new("one", DataType::Int32, true),
+            WKB_GEOMETRY.to_storage_field("x", true).unwrap(),
+            WKB_GEOMETRY.to_storage_field("Geometry", true).unwrap(),
+            WKB_GEOMETRY.to_storage_field("geometry", true).unwrap(),
+        ]);
+        assert_eq!(schema.primary_geometry_column_index().unwrap(), Some(3));
     }
 
     #[test]
