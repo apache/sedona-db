@@ -347,14 +347,10 @@ would take computing the data first. `assign()` evaluates a value that is not a
 callable on the frame as it was, even if an earlier keyword replaced a column it
 reads, as pandas does.
 
-`dissolve()` aggregates non-geometry columns with `"first"`, which is an
-unordered aggregate: it returns *some* value from the group rather than the one
-from the first row, and unlike GeoPandas it does not skip missing values, so a
-group containing a null or NaN may aggregate to that. Dissolving an empty frame
-without a group key returns one row — empty geometry collection, null attribute
-values — rather than zero rows, because that is what a grouping-free SQL
-aggregate produces, and a group mixing 2D and 3D geometries raises rather than
-being promoted to 3D. Grouping is observed-only: unused categories of a
+`dissolve()` aggregates the other columns as `groupby()` does, by one
+aggregation for all of them (`aggfunc="first"` by default) or by a dict of them,
+with the same differences. A group mixing 2D and 3D geometries raises rather
+than being promoted to 3D. Grouping is observed-only: unused categories of a
 categorical key do not produce empty groups the way GeoPandas' default
 `observed=False` does, because the category domain does not survive a relational
 aggregation.

@@ -2134,30 +2134,29 @@ class GeoDataFrame:
             self._ancestors = []
         self._df = df
 
-    def dissolve(self, by=None, aggfunc="first", dropna=True):
+    def dissolve(self, by=None, aggfunc="first", dropna=True, sort=True):
         """Group rows and union each group's geometry.
 
         Args:
-            by: Column name, or list of names, to group on. With `None`, every
-                row is dissolved into one.
-            aggfunc: How to aggregate the remaining non-geometry columns.
-                Only `"first"` is currently supported.
+            by: Column name, a Series of this frame, or a list of them, to
+                group on. With `None`, every row is dissolved into one.
+            aggfunc: How to aggregate the remaining columns, as `groupby()`
+                does: the name of an aggregation for all of them, or a dict
+                from column names to one, which keeps only those columns.
             dropna: Drop rows whose group key is missing, as GeoPandas does.
+            sort: Sort the result by the group keys, as GeoPandas does.
 
         Returns:
             A `GeoDataFrame` with one row per group. Unlike GeoPandas, the group
             keys stay ordinary columns rather than becoming the index.
 
-        Three remaining differences from GeoPandas:
+        The remaining differences from GeoPandas:
 
-        - `aggfunc="first"` is an unordered aggregate: it returns *some* value from
-          the group, not necessarily the one from the first row, and it does not
-          skip missing values the way GeoPandas' `first` does. A group containing a
-          null or NaN may therefore aggregate to that value.
-        - Dissolving an empty frame with `by=None` yields one row — empty geometry
-          collection, null attribute values — rather than zero rows, because that
-          is what a grouping-free SQL aggregate returns. Detecting emptiness would
-          require executing the query first.
+        - Without a row order, `aggfunc="first"` and `"last"` give a value of the
+          group that is not missing, the smallest and the largest (any, for a
+          type without an order), rather than the first and last rows'.
+        - `aggfunc="sum"` needs numbers, where pandas joins strings: give a dict
+          for a frame that also has other columns.
         - A group mixing 2D and 3D geometries raises, because the collect step
           rejects mixed coordinate dimensions; GeoPandas promotes to 3D with NaN.
           Normalize the dimension first if a group can contain both.
@@ -2167,111 +2166,44 @@ class GeoDataFrame:
           not survive a relational aggregation, so those groups cannot be
           reconstructed here.
         """
-        if self._geometry_name is None:
+        from sedonadb_geopandas._groupby import _func, _two_levels
+
+        geometry = self._geometry_name
+        if geometry is None:
             raise ValueError("dissolve() requires an active geometry column")
-        if aggfunc != "first":
-            raise NotImplementedError(
-                f"dissolve() currently supports aggfunc='first' only, got "
-                f"{aggfunc!r}. Aggregate explicitly with group_by/agg on the "
-                f"underlying SedonaDB DataFrame if you need something else."
-            )
 
         if by is None:
-            keys = []
-        elif isinstance(by, str):
-            keys = [by]
+            # One constant key, as GeoPandas does, rather than an aggregate
+            # without keys, which gives a row for an empty frame.
+            name = _unused_name(self._df, "__all")
+            frame = GeoDataFrame(self._df.mutate(lit(1).alias(name)), geometry)
+            grouped = frame.groupby(name, sort=False)
         else:
-            keys = list(by)
-            if not keys:
+            by = [by] if isinstance(by, (str, Series)) else list(by)
+            if not by:
                 # Matches GeoPandas: an explicit empty iterable is almost
                 # certainly a bug, unlike by=None which means dissolve-all.
                 raise ValueError("No group keys passed!")
-
-        unknown = [k for k in keys if k not in self.columns]
-        if unknown:
-            raise KeyError(f"Column(s) {unknown} not found. Columns: {self.columns}")
-
-        source = self._df
-        # Every representation of a missing key must group as one missing key,
-        # the way it does in pandas, in both dropna modes. A float column read
-        # from pandas carries IEEE NaN, which grouping treats as an ordinary
-        # value distinct from SQL null; numpy-backed pandas delivers NaT as an
-        # INT64_MIN tick. Both are normalized to null before grouping. The
-        # float gate is null where the key is NaN and zero elsewhere, and
-        # adding it keeps real values and null keys unchanged.
-        schema = pa.schema(source.schema)
-        normalized = {}
-        for key in keys:
-            ktype = schema.field(key).type
-        # Every representation of a missing key must group as one missing key,
-        # the way it does in pandas, in both dropna modes. A float column read
-        # from pandas carries IEEE NaN, which grouping treats as an ordinary
-        # value distinct from SQL null; numpy-backed pandas delivers NaT as an
-        # INT64_MIN tick. Both are normalized to null before grouping. The
-        # float gate is null where the key is NaN and zero elsewhere, built in
-        # the key's own float type so a Float32 key is not widened, and adding
-        # it keeps real values and null keys unchanged.
-        schema = pa.schema(source.schema)
-        normalized = []
-        for key in keys:
-            ktype = schema.field(key).type
-            if pa.types.is_dictionary(ktype):
-                ktype = ktype.value_type
-            if _is_floating(source, key):
-                gate = source[key].funcs.isnan().funcs.nullif(lit(True)).cast(ktype)
-                normalized.append((source[key] + gate).alias(key))
-            elif pa.types.is_duration(ktype) or pa.types.is_timestamp(ktype):
-                normalized.append(
-                    sanitize_temporal(source, source[key], key).alias(key)
+            unknown = [k for k in by if isinstance(k, str) and k not in self.columns]
+            if unknown:
+                raise KeyError(
+                    f"Column(s) {unknown} not found. Columns: {self.columns}"
                 )
-        if normalized:
-            # Positional aliases rather than keywords: a key named "self"
-            # would collide with mutate's own first parameter.
-            source = source.mutate(*normalized)
-        if keys and dropna:
-            # GeoPandas drops rows with a missing group key by default.
-            for key in keys:
-                source = source.filter(source[key].is_not_null())
+            grouped = self.groupby(by, sort=sort, dropna=dropna)
 
-        # Collect each group into one geometry and union it afterwards, rather than
-        # using ST_Union_Agg: that aggregate only initializes for polygonal input,
-        # so a group of points or linestrings dissolves to NULL
-        # (apache/sedona-db#1093). Collect-then-unary-union is geometry-general and
-        # also produces the geometry types GeoPandas produces.
-        #
-        # The union is a separate projection because a scalar function wrapped
-        # around an aggregate is not a valid aggregate expression.
-        aggregates = [
-            source[self._geometry_name].geo.collect_agg().alias(self._geometry_name)
-        ]
-        for name in self.columns:
-            if name == self._geometry_name or name in keys:
-                continue
-            aggregates.append(source[name].funcs.first_value().alias(name))
-
-        if keys:
-            collected = source.group_by(*keys).agg(*aggregates)
+        keys = [name for name, _ in grouped._by]
+        if isinstance(aggfunc, dict):
+            if not all(isinstance(func, str) for func in aggfunc.values()):
+                raise _two_levels()
+            funcs = aggfunc
         else:
-            collected = source.agg(*aggregates)
-
-        # A group whose geometries are all null unions to null; GeoPandas yields an
-        # empty geometry collection, which behaves differently for isna, is_empty,
-        # predicates, and serialization. Coalescing loses the geometry type, so the
-        # result is re-typed and the source column's CRS re-applied.
-        ctx = self._df._ctx
-        crs = self._df.schema.field(self._geometry_name).type.crs
-        empty = ctx.lit("GEOMETRYCOLLECTION EMPTY").funcs.st_geomfromwkt()
-        geometry_expr = (
-            collected[self._geometry_name]
-            .geo.unary_union()
-            .funcs.coalesce(empty)
-            .funcs.st_geomfromwkb()
-        )
-        if crs is not None:
-            geometry_expr = geometry_expr.funcs.st_setcrs(ctx.lit(crs.to_json()))
-
-        unioned = collected.mutate(geometry_expr.alias(self._geometry_name))
-        return GeoDataFrame(unioned, self._geometry_name)
+            others = [c for c in self.columns if c != geometry and c not in keys]
+            funcs = dict.fromkeys(others, aggfunc)
+        # The geometry comes first, as in GeoPandas.
+        entries = [(geometry, geometry, "union", {})]
+        entries += [(name, name, _func(func), {}) for name, func in funcs.items()]
+        result = grouped._aggregate(entries)
+        return result.drop(columns=keys) if by is None else result
 
     def explode(self, column=None, ignore_index=False, index_parts=False):
         """One row per part of each multi-part geometry, as in GeoPandas.

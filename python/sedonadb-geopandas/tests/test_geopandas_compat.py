@@ -1543,8 +1543,10 @@ def test_dissolve_validation():
         crs="EPSG:3857",
     )
     gdf = sgpd.from_geopandas(parcels)
-    with pytest.raises(NotImplementedError, match="aggfunc"):
-        gdf.dissolve(by="zone", aggfunc="sum")
+    with pytest.raises(NotImplementedError, match="by name"):
+        gdf.dissolve(by="zone", aggfunc=max)
+    with pytest.raises(NotImplementedError, match="two-level"):
+        gdf.dissolve(by="zone", aggfunc={"v": ["sum", "max"]})
     with pytest.raises(KeyError, match="not found"):
         gdf.dissolve(by="nope")
     with pytest.raises(ValueError, match="active geometry"):
@@ -1694,6 +1696,101 @@ def test_dissolve_all_null_group_is_empty_geometry():
     assert got.geometry.iloc[0].equals(expected.geometry.iloc[0])
     assert got.geometry.iloc[0].is_empty
     assert not got.geometry.isna().any()
+
+
+@pytest.mark.parametrize("by", [None, "zone", ["zone", "flag"]])
+@pytest.mark.parametrize(
+    "aggfunc",
+    [
+        "first",
+        "sum",
+        "mean",
+        "min",
+        "max",
+        "count",
+        "nunique",
+        {"v": "max", "n": "sum"},
+    ],
+    ids=str,
+)
+def test_dissolve_aggregates_match_geopandas(by, aggfunc):
+    # Missing values are skipped, also by "first", and groups sort by key.
+    g = gpd.GeoDataFrame(
+        {
+            "zone": ["B", "A", "A", None],
+            "flag": [True, False, False, True],
+            "v": [3.5, np.nan, 2.0, 5.0],
+            "n": [3, 4, 4, 5],
+        },
+        geometry=gpd.points_from_xy([0, 1, 2, 3], [0, 1, 2, 3]),
+        crs="EPSG:3857",
+    )[["v", "zone", "n", "flag", "geometry"]]
+    if aggfunc in ("first", "sum", "mean"):
+        # Columns these take a row's order or a number for.
+        drop = [c for c in ("zone", "flag") if c not in (by or [])]
+        g = g.drop(columns=drop + (["n"] if aggfunc == "first" else []))
+    if aggfunc == "first" and by is None:
+        g = g.iloc[1:3]
+    got = sgpd.from_geopandas(g).dissolve(by=by, aggfunc=aggfunc)
+    assert got.crs == g.crs and got.active_geometry_name == "geometry"
+    expected = g.dissolve(by=by, aggfunc=aggfunc)
+    expected = expected.reset_index(drop=by is None)
+    got = got.to_geopandas()
+    assert list(got.columns) == list(expected.columns)
+    assert got.geometry.geom_equals(expected.geometry).all()
+    pd.testing.assert_frame_equal(
+        pd.DataFrame(got.drop(columns="geometry")),
+        pd.DataFrame(expected.drop(columns="geometry")),
+        check_dtype=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pa.array([None, [1.0], [2.0]]),
+        pa.array([None, {"a": 1}, {"a": 2}]),
+        pa.array([None, [("a", 1)], [("b", 2)]], pa.map_(pa.string(), pa.int64())),
+        pa.array([None, [1, 2], [3, 4]], pa.list_(pa.int64(), 2)),
+        pa.array([None, b"x", b"y"]),
+        pa.array([None, 1, 2]).cast(pa.decimal128(20, 1)).cast(pa.decimal128(3, 1)),
+    ],
+    ids=lambda values: str(values.type).split("<")[0],
+)
+def test_dissolve_keeps_columns_of_any_type(values):
+    tbl = pa.table(
+        {"k": [1, 1, 2], "v": values, "geometry": ga.as_wkb(["POINT (0 0)"] * 3)}
+    )
+    gdf = GeoDataFrame(sgpd.default_context().create_data_frame(tbl))
+    got = gdf.dissolve(by="k")._df.to_arrow_table()
+    # The value that is not missing, whatever the type.
+    assert got["v"].to_pylist() == values.to_pylist()[1:]
+    assert len(gdf.dissolve(by="v").to_geopandas()) == 2
+    assert len(gdf.dissolve(by="v", dropna=False).to_geopandas()) == 3
+
+
+def test_dissolve_empty_frame_has_no_rows():
+    g = gpd.GeoDataFrame(
+        {"zone": ["A"], "v": [1]}, geometry=[Point(0, 0)], crs="EPSG:3857"
+    )
+    gdf = sgpd.from_geopandas(g)
+    gdf = gdf[gdf["v"] > 1]
+    for by in (None, "zone"):
+        got = gdf.dissolve(by=by).to_geopandas()
+        assert len(got) == len(g.iloc[:0].dissolve(by=by)) == 0
+
+
+def test_dissolve_by_series_and_unsorted():
+    g = gpd.GeoDataFrame(
+        {"v": [1, 2, 3]}, geometry=[Point(0, 0), Point(1, 1), Point(2, 2)]
+    )
+    gdf = sgpd.from_geopandas(g)
+    large = (gdf["v"] > 1).rename("large")
+    got = gdf.dissolve(by=large, aggfunc="sum").to_geopandas()
+    assert got["large"].tolist() == [False, True]
+    assert got["v"].tolist() == [1, 5]
+    unsorted = gdf.dissolve(by="v", sort=False).to_geopandas()
+    assert sorted(unsorted["v"]) == [1, 2, 3]
 
 
 def test_dissolve_rejects_empty_key_list():

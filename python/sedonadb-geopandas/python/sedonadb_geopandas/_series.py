@@ -16,6 +16,7 @@
 # under the License.
 """pandas/GeoPandas-style Series backed by a SedonaDB expression."""
 
+import decimal
 import math
 import numbers
 import operator
@@ -210,6 +211,18 @@ def _placeholder(dtype):
         return pa.scalar("", dtype)
     if pa.types.is_binary(dtype) or pa.types.is_large_binary(dtype):
         return pa.scalar(b"", dtype)
+    if pa.types.is_decimal(dtype):
+        return pa.scalar(decimal.Decimal(0), dtype)
+    if (
+        pa.types.is_list(dtype)
+        or pa.types.is_large_list(dtype)
+        or pa.types.is_map(dtype)
+    ):
+        return pa.scalar([], dtype)
+    if pa.types.is_fixed_size_list(dtype):
+        return pa.scalar([None] * dtype.list_size, dtype)
+    if pa.types.is_struct(dtype):
+        return pa.scalar({}, dtype)
     for source in (pa.int64(), pa.int32()):
         try:
             return pa.array([0], source).cast(dtype)[0]
@@ -1212,12 +1225,14 @@ class Series:
             f"{method}() needs a numeric or boolean column, not {self._dtype()}"
         )
 
-    def _ordered(self, method):
-        kind = _kind(self._dtype())
+    def _has_order(self):
         dtype = self._dtype()
-        if kind in ("number", "bool", "string") or _is_temporal(dtype):
+        return _kind(dtype) in ("number", "bool", "string") or _is_temporal(dtype)
+
+    def _ordered(self, method):
+        if self._has_order():
             return self._valued()
-        raise TypeError(f"{method}() is not supported for {dtype}")
+        raise TypeError(f"{method}() is not supported for {self._dtype()}")
 
     def _distinct_values(self, method):
         dtype = self._dtype()
@@ -1266,7 +1281,10 @@ class Series:
             return getattr(self._ordered(func).funcs, func)(), _same
         if func in ("first", "last"):
             # A value that is not missing: with no row order to take the first
-            # or last by, the smallest or the largest.
+            # or last by, the smallest or the largest, or any for a type
+            # without an order.
+            if not self._has_order():
+                return self._expr.funcs.array_agg(), _any_value
             extreme = "min" if func == "first" else "max"
             return getattr(self._ordered(func).funcs, extreme)(), _same
         if func == "count":
@@ -2238,6 +2256,11 @@ def _fail_where(condition, message):
 
 def _same(value):
     return value
+
+
+def _any_value(values):
+    """One of the collected `values` that is not missing."""
+    return values.funcs.array_any_value()
 
 
 def _choose(keep, chosen, other):
@@ -4133,22 +4156,34 @@ class GeoSeries(Series):
 
     def _aggregate(self, func, ddof=1, min_count=0, skipna=True):
         """As for any column, for geometry: `count`, `any`/`all` (see
-        `_value_truth()`), and `first`/`last`, which take the smallest or
-        largest WKB (a geometry that is not missing, as there is no row order)
-        and rebuild it with this column's spatial kind and CRS once
-        aggregated."""
+        `_value_truth()`), `first`/`last`, which take the smallest or largest
+        WKB (a geometry that is not missing, as there is no row order), and
+        `union`, for `dissolve()`, which gives an empty geometry collection for
+        a group of missing ones. These rebuild the geometry with this column's
+        spatial kind and CRS once aggregated."""
         if func == "count":
             return self._expr.funcs.count(), _same
-        if func not in ("first", "last"):
+        if func not in ("first", "last", "union"):
             # any() and all(), or refused as for any column that holds no
             # numbers.
             return super()._aggregate(
                 func, ddof=ddof, min_count=min_count, skipna=skipna
             )
-        extreme = "min" if func == "first" else "max"
-        wkb = getattr(self._expr.geo.as_binary().funcs, extreme)()
         ctx = self._df._ctx
         geography, crs = self._is_geography(), self.crs
+        if func == "union":
+            # Collected and then unioned, as in union_all(). The union is for
+            # the finished result: a function around an aggregate is not an
+            # aggregate expression.
+            def union(value):
+                empty = ctx.lit("GEOMETRYCOLLECTION EMPTY").funcs.st_geomfromwkt()
+                wkb = value.geo.unary_union().geo.as_binary()
+                wkb = wkb.funcs.coalesce(empty.geo.as_binary())
+                return _geometry_from_wkb(wkb, geography, crs, ctx)
+
+            return self._expr.geo.collect_agg(), union
+        extreme = "min" if func == "first" else "max"
+        wkb = getattr(self._expr.geo.as_binary().funcs, extreme)()
 
         def rebuild(value):
             # From the aggregated WKB, not this column's frame, which has no
