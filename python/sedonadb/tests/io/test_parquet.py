@@ -625,6 +625,43 @@ def test_write_geoparquet_geography_no_metadata(con, geoarrow_data):
                 assert geo_stats.xmax == 180
 
 
+@pytest.mark.parametrize(
+    ("expr", "srid", "crs"),
+    [
+        ("ST_Point(1, 2)", 0, None),
+        ("ST_SetSRID(ST_Point(1, 2), 0)", 0, None),
+        ("ST_SetSRID(ST_Point(1, 2), 4326)", 4326, "OGC:CRS84"),
+        ("ST_SetSRID(ST_Point(1, 2), 3857)", 3857, "EPSG:3857"),
+        # ST_GeogPoint() is lon/lat unless the SRID is removed
+        ("ST_GeogPoint(1, 2)", 4326, "OGC:CRS84"),
+        ("ST_SetSRID(ST_GeogPoint(1, 2), 0)", 0, None),
+    ],
+)
+def test_write_geoparquet_no_metadata_srid(con, tmp_path, expr, srid, crs):
+    tmp_parquet = tmp_path / "tmp.parquet"
+    con.sql(f"SELECT {expr} AS geometry").to_parquet(
+        tmp_parquet, geoparquet_version="none"
+    )
+
+    # An unknown CRS must stay unknown (i.e., it must not become lon/lat)
+    df = con.read_parquet(tmp_parquet)
+    geometry_type = df.to_arrow_table().schema.field("geometry").type
+    gdf = df.to_pandas()
+    if crs is None:
+        assert geometry_type.crs is None
+        assert gdf.crs is None
+    else:
+        assert geometry_type.crs is not None
+        assert gdf.crs == crs
+
+    df.to_view("tmp_no_metadata_srid", overwrite=True)
+    tab = con.sql(
+        "SELECT ST_SRID(geometry) AS srid, ST_AsText(geometry) AS wkt "
+        "FROM tmp_no_metadata_srid"
+    ).to_arrow_table()
+    assert tab.to_pylist() == [{"srid": srid, "wkt": "POINT (1 2)"}]
+
+
 def test_read_parquet_validate_wkb_single_valid_row(con, tmp_path):
     valid_wkb = bytes.fromhex("0101000000000000000000F03F0000000000000040")
 
