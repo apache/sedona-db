@@ -424,8 +424,18 @@ def test_write_ogr_binary_geometry_name(con, tmp_path):
 
     # ...but not next to a geometry column, which would be lost
     df = con.sql("SELECT ST_AsBinary(ST_Point(0, 1)) AS wkb, ST_Point(2, 3) AS geom")
-    with pytest.raises(ValueError, match="single geometry column"):
+    with pytest.raises(
+        ValueError, match="'wkb' is not the geometry column \\('geom'\\)"
+    ):
         df.to_pyogrio(tmp_path / "both.gpkg", geometry_name="wkb")
+    assert not (tmp_path / "both.gpkg").exists()
+
+    # The same goes for a column that can't be a geometry
+    df = con.sql("SELECT 1 AS id, ST_Point(2, 3) AS geom")
+    with pytest.raises(
+        ValueError, match="'id' is not the geometry column \\('geom'\\)"
+    ):
+        df.to_pyogrio(tmp_path / "both.gpkg", geometry_name="id")
     assert not (tmp_path / "both.gpkg").exists()
 
 

@@ -1822,8 +1822,17 @@ class DataFrame:
         schema = self.schema
         names = schema.names
         geometry_columns = [names[i] for i in schema.geometry_column_indices]
-        if geometry_name in names and geometry_name not in geometry_columns:
-            geometry_columns.append(geometry_name)
+        if (
+            geometry_columns
+            and geometry_name in names
+            and geometry_name not in geometry_columns
+        ):
+            raise ValueError(
+                "to_pyogrio() supports only a single geometry column but geometry_name "
+                f"{geometry_name!r} is not the geometry column "
+                f"({', '.join(map(repr, geometry_columns))}). Change geometry_name, or "
+                f"drop the geometry column to write {geometry_name!r} as the geometry."
+            )
         if len(geometry_columns) > 1:
             raise ValueError(
                 "to_pyogrio() supports only a single geometry column but found "
