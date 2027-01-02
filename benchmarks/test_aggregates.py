@@ -15,14 +15,16 @@
 # specific language governing permissions and limitations
 # under the License.
 import json
+from functools import lru_cache
+
 import pytest
-from test_bench_base import TestBenchBase
 from sedonadb.testing import (
     DuckDBSingleThread,
     PostGISSingleThread,
     SedonaDBSingleThread,
 )
 
+NUM_ROWS = 100_000
 POINTS_PER_GROUP = [8, 100, 1000]
 
 
@@ -55,42 +57,33 @@ VARIANT_ENGINE_PAIRS = [
 ]
 
 
-class TestBenchConvexHullAgg(TestBenchBase):
-    def setup_class(self):
-        """Setup test data for grouped convex hull benchmarks"""
-        self.sedonadb_single = SedonaDBSingleThread.create_or_skip()
-        self.postgis_single = PostGISSingleThread.create_or_skip()
-        self.duckdb_single = DuckDBSingleThread.create_or_skip()
+@lru_cache(maxsize=1)
+def hull_points():
+    point_options = {
+        "geom_type": "Point",
+        "num_rows": NUM_ROWS,
+        "seed": 42,
+    }
+    return SedonaDBSingleThread().execute_and_collect(f"""
+        SELECT id, geometry
+        FROM sd_random_geometry('{json.dumps(point_options)}')
+    """)
 
-        self.num_rows = 100_000
 
-        point_options = {
-            "geom_type": "Point",
-            "num_rows": self.num_rows,
-            "seed": 42,
-        }
-
-        point_query = f"""
-            SELECT id, geometry
-            FROM sd_random_geometry('{json.dumps(point_options)}')
-        """
-        point_tab = self.sedonadb_single.execute_and_collect(point_query)
-        self.sedonadb_single.create_table_arrow("hull_points", point_tab)
-        self.postgis_single.create_table_arrow("hull_points", point_tab)
-        self.duckdb_single.create_table_arrow("hull_points", point_tab)
-
+class TestBenchConvexHullAgg:
     @pytest.mark.parametrize("variant,eng", VARIANT_ENGINE_PAIRS)
     @pytest.mark.parametrize("points_per_group", POINTS_PER_GROUP)
     def test_convex_hull_agg(self, benchmark, points_per_group, variant, eng):
         """Benchmark the old collect+hull+area chain against ST_ConvexHull_Agg"""
-        eng = self._get_eng(eng)
-        num_groups = self.num_rows // points_per_group
+        num_groups = NUM_ROWS // points_per_group
 
         def queries():
-            eng.execute_and_collect(f"""
-                SELECT {variant_projection(eng, variant)}
+            engine.execute_and_collect(f"""
+                SELECT {variant_projection(engine, variant)}
                 FROM hull_points
                 GROUP BY id % {num_groups}
             """)
 
-        benchmark(queries)
+        with eng.create_or_skip() as engine:
+            engine.create_table_arrow("hull_points", hull_points())
+            benchmark(queries)
