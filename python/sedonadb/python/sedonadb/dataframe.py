@@ -1784,6 +1784,9 @@ class DataFrame:
         `pyogrio.raw.write_arrow()` that fills in default values using
         information available to the DataFrame (e.g., geometry column and CRS).
 
+        Only one geometry or geography column can be written. Use `to_parquet()`
+        to write more than one.
+
         Args:
             path: An output path or `BytesIO` output buffer.
             driver: An explicit GDAL OGR driver. Usually inferred from `path` but
@@ -1814,6 +1817,21 @@ class DataFrame:
             │ POINT(0 1)   │
             └──────────────┘
         """
+        # GDAL would silently keep only one of these. A geometry_name that is a plain
+        # binary column is written as a geometry, too.
+        schema = self.schema
+        names = schema.names
+        geometry_columns = [names[i] for i in schema.geometry_column_indices]
+        if geometry_name in names and geometry_name not in geometry_columns:
+            geometry_columns.append(geometry_name)
+        if len(geometry_columns) > 1:
+            raise ValueError(
+                "to_pyogrio() supports only a single geometry column but found "
+                f"{len(geometry_columns)}: {', '.join(map(repr, geometry_columns))}. "
+                "Use to_parquet(), drop the additional geometry columns, or convert "
+                "them to WKT or WKB with ST_AsText() or ST_AsBinary()."
+            )
+
         if geometry_name is None:
             geometry_name = self._impl.primary_geometry_column()
 

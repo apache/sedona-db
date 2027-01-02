@@ -364,6 +364,71 @@ def test_write_ogr_no_geometry(con):
         pd.testing.assert_frame_equal(pd.read_csv(f"{td}/foofy.csv"), expected)
 
 
+@pytest.mark.parametrize("geometry_name", [None, "a", "b"])
+@pytest.mark.parametrize("b", ["ST_Point(2, 3)", "ST_GeogPoint(2, 3)"])
+def test_write_ogr_multiple_geometry_columns(con, tmp_path, b, geometry_name):
+    df = con.sql(f"SELECT 1 AS id, ST_Point(0, 1) AS a, {b} AS b")
+
+    path = tmp_path / "foofy.gpkg"
+    with pytest.raises(
+        ValueError, match="single geometry column but found 2: 'a', 'b'"
+    ):
+        df.to_pyogrio(path, geometry_name=geometry_name)
+    assert not path.exists()
+
+    # Ensure an existing file isn't touched
+    path.write_bytes(b"existing")
+    with pytest.raises(ValueError, match="single geometry column"):
+        df.to_pyogrio(path, geometry_name=geometry_name)
+    assert path.read_bytes() == b"existing"
+
+    buf = io.BytesIO()
+    with pytest.raises(ValueError, match="single geometry column"):
+        df.to_pyogrio(buf, driver="FlatGeoBuf", geometry_name=geometry_name)
+    assert buf.getvalue() == b""
+
+
+@pytest.mark.filterwarnings("ignore:'crs' was not provided")
+def test_write_ogr_multiple_geometry_columns_resolved(con, tmp_path):
+    con.sql("SELECT 1 AS id, ST_Point(0, 1) AS a, ST_Point(2, 3) AS b").to_view(
+        "pyogrio_two_geometries", overwrite=True
+    )
+
+    # Dropping the other column writes the one that is left
+    path = tmp_path / "dropped.gpkg"
+    con.view("pyogrio_two_geometries").drop("b").to_pyogrio(path)
+    result = geopandas.read_file(path)
+    assert list(result.columns) == ["id", "geometry"]
+    assert result.geometry.to_wkt().tolist() == ["POINT (0 1)"]
+
+    # ...and so does converting it, which also keeps its values
+    path = tmp_path / "converted.gpkg"
+    con.sql(
+        "SELECT a, ST_AsText(b) AS b_wkt, ST_AsBinary(b) AS b_wkb "
+        "FROM pyogrio_two_geometries"
+    ).to_pyogrio(path)
+    result = geopandas.read_file(path)
+    assert result.geometry.to_wkt().tolist() == ["POINT (0 1)"]
+    assert result["b_wkt"].tolist() == ["POINT (2 3)"]
+    assert shapely.from_wkb(result["b_wkb"][0]) == shapely.Point(2, 3)
+
+
+@pytest.mark.filterwarnings("ignore:'crs' was not provided")
+def test_write_ogr_binary_geometry_name(con, tmp_path):
+    # A plain binary column can be written as the geometry...
+    path = tmp_path / "foofy.gpkg"
+    con.sql("SELECT ST_AsBinary(ST_Point(0, 1)) AS wkb").to_pyogrio(
+        path, geometry_name="wkb"
+    )
+    assert geopandas.read_file(path).geometry.to_wkt().tolist() == ["POINT (0 1)"]
+
+    # ...but not next to a geometry column, which would be lost
+    df = con.sql("SELECT ST_AsBinary(ST_Point(0, 1)) AS wkb, ST_Point(2, 3) AS geom")
+    with pytest.raises(ValueError, match="single geometry column"):
+        df.to_pyogrio(tmp_path / "both.gpkg", geometry_name="wkb")
+    assert not (tmp_path / "both.gpkg").exists()
+
+
 def test_write_ogr_many_batches(con):
     # Check with a non-trivial number of batches
     con.funcs.table.sd_random_geometry("MultiLineString", 50000, seed=4837).to_view(
