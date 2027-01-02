@@ -17,7 +17,7 @@
 
 use std::{collections::HashMap, fmt::Debug, sync::Arc};
 
-use arrow_array::{RecordBatch, RecordBatchReader};
+use arrow_array::{RecordBatch, RecordBatchOptions, RecordBatchReader};
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::execution::context::TaskContext;
@@ -274,10 +274,17 @@ impl ExecutionPlan for RecordBatchReaderExec {
         };
 
         // Normalize each batch to use the stripped schema to ensure consistency.
+        // The row count is set explicitly because there may be no columns to infer it
+        // from (e.g., the projection for count(*) is empty).
         let output_schema = self.schema.clone();
         let normalize_batch = move |batch: RecordBatch| -> Result<RecordBatch> {
-            RecordBatch::try_new(output_schema.clone(), batch.columns().to_vec())
-                .map_err(DataFusionError::from)
+            let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+            RecordBatch::try_new_with_options(
+                output_schema.clone(),
+                batch.columns().to_vec(),
+                &options,
+            )
+            .map_err(DataFusionError::from)
         };
 
         match self.limit {
@@ -341,7 +348,8 @@ mod test {
 
     use arrow_array::{RecordBatch, RecordBatchIterator};
     use arrow_schema::{DataType, Field, Schema};
-    use datafusion::prelude::{col, DataFrame, SessionContext};
+    use datafusion::physical_plan::collect;
+    use datafusion::prelude::{col, lit, DataFrame, SessionContext};
     use rstest::rstest;
     use sedona_schema::datatypes::WKB_GEOMETRY;
     use sedona_testing::create::create_array_storage;
@@ -495,6 +503,47 @@ mod test {
             .downcast_ref::<arrow_array::Int32Array>()
             .unwrap();
         assert_eq!(values.values(), &[10, 20, 30]);
+    }
+
+    #[rstest]
+    #[case(vec![3], None, 3)] // One batch
+    #[case(vec![10, 20, 30], None, 60)] // Several batches
+    #[case(vec![10, 20, 30], Some(15), 15)] // Limit within second batch
+    #[case(vec![10, 20, 30], Some(30), 30)] // Limit at second batch boundary
+    #[case(vec![10, 20, 30], Some(100), 60)] // Limit exceeds total rows
+    #[case(vec![0, 5, 0, 3], None, 8)] // Empty batches mixed in
+    #[case(vec![0], None, 0)] // No rows
+    #[tokio::test]
+    async fn empty_projection_keeps_row_count(
+        #[case] batch_sizes: Vec<usize>,
+        #[case] limit: Option<usize>,
+        #[case] expected_rows: usize,
+    ) {
+        let ctx = SessionContext::new();
+
+        // count() doesn't need any columns from the scan
+        let df = read_test_table_with_limit(&ctx, batch_sizes.clone(), limit).unwrap();
+        assert_eq!(df.count().await.unwrap(), expected_rows);
+
+        // ...and neither does selecting a constant
+        let df = read_test_table_with_limit(&ctx, batch_sizes.clone(), limit)
+            .unwrap()
+            .select(vec![lit(1)])
+            .unwrap();
+        let results = df.collect().await.unwrap();
+        let total_rows: usize = results.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(total_rows, expected_rows);
+
+        // Scan with the limit pushed down into the reader and check the batches directly
+        let provider = RecordBatchReaderProvider::new(create_test_reader(batch_sizes));
+        let exec = provider
+            .scan(&ctx.state(), Some(&vec![]), &[], limit)
+            .await
+            .unwrap();
+        let results = collect(exec, ctx.task_ctx()).await.unwrap();
+        assert!(results.iter().all(|batch| batch.num_columns() == 0));
+        let total_rows: usize = results.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(total_rows, expected_rows);
     }
 
     fn read_test_table_with_limit(
