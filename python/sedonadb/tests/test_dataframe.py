@@ -735,6 +735,31 @@ def test_record_batch_reader_projection(con):
         con.drop_view("temp_rbr_proj")
 
 
+@pytest.mark.parametrize("as_reader", [False, True])
+def test_record_batch_input_without_columns(con, as_reader):
+    # These queries don't need any columns from the input, but still need its rows
+    def create_df():
+        batch = pa.record_batch({"a": [1, 2, 3]})
+        if not as_reader:
+            return con.create_data_frame(batch)
+        batches = [batch, batch.slice(0, 2)]
+        return con.create_data_frame(
+            pa.RecordBatchReader.from_batches(batch.schema, batches)
+        )
+
+    n = 5 if as_reader else 3
+    assert create_df().count() == n
+    assert create_df().limit(2).count() == 2
+    constants = create_df().select(one=con.lit(1)).to_arrow_table()
+    assert constants.to_pydict() == {"one": [1] * n}
+
+    create_df().to_view("record_batch_input", overwrite=True)
+    try:
+        assert con.sql("SELECT count(*) FROM record_batch_input").item() == n
+    finally:
+        con.drop_view("record_batch_input")
+
+
 def test_show(con, capsys):
     con.sql("SELECT 1 as one").show()
     expected = """
