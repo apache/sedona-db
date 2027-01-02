@@ -730,7 +730,7 @@ fn geoparquet_crs_from_logical_type(
         // and is interpreted as an EPSG code. There is no guarantee that other implementations
         // will do this but it probably better than erroring for an unknown CRS.
         if let Some(srid_string) = crs_str.strip_prefix("srid:") {
-            return Some(Value::String(srid_string.to_string()));
+            return Some(geoparquet_crs_from_srid(srid_string));
         }
 
         // Try to parse the output as JSON such that the resulting column metadata is closer
@@ -742,7 +742,7 @@ fn geoparquet_crs_from_logical_type(
             if let Value::String(value_str) = &value
                 && let Some(srid_string) = value_str.strip_prefix("srid:")
             {
-                return Some(Value::String(srid_string.to_string()));
+                return Some(geoparquet_crs_from_srid(srid_string));
             }
             Some(value)
         } else {
@@ -750,6 +750,18 @@ fn geoparquet_crs_from_logical_type(
         }
     } else {
         None
+    }
+}
+
+/// Convert the value of an srid:xxx CRS to a GeoParquet CRS
+///
+/// An SRID of 0 is an unknown CRS, which GeoParquet writes as an explicit null (a missing
+/// CRS would be lon/lat).
+fn geoparquet_crs_from_srid(srid: &str) -> Value {
+    if srid == "0" {
+        Value::Null
+    } else {
+        Value::String(srid.to_string())
     }
 }
 
@@ -1012,11 +1024,22 @@ mod test {
         );
         assert_eq!(
             geoparquet_crs_from_logical_type(
-                Some(&r#""srid:0""#.to_string()),
+                Some(&r#""srid:1234""#.to_string()),
                 kv_metadata.as_ref()
             ),
-            Some(Value::String("0".to_string()))
+            Some(Value::String("1234".to_string()))
         );
+
+        // srid:0 is an unknown CRS (null), which is not the same as the default CRS (None)
+        for srid_zero in ["srid:0", r#""srid:0""#] {
+            assert_eq!(
+                geoparquet_crs_from_logical_type(
+                    Some(&srid_zero.to_string()),
+                    kv_metadata.as_ref()
+                ),
+                Some(Value::Null)
+            );
+        }
 
         // strings should get passed through verbatim
         assert_eq!(
@@ -1032,6 +1055,44 @@ mod test {
             ),
             Some(Value::String("EPSG:1234".to_string()))
         );
+    }
+
+    #[test]
+    fn test_srid_zero_logical_type_to_geoarrow_metadata() {
+        let geometry = |crs: Option<&str>| {
+            LogicalType::Geometry(GeometryType {
+                crs: crs.map(|crs| crs.to_string()),
+            })
+        };
+        let geography = |crs: Option<&str>| {
+            LogicalType::Geography(GeographyType {
+                crs: crs.map(|crs| crs.to_string()),
+                algorithm: None,
+            })
+        };
+
+        for (logical_type, expected) in [
+            (geometry(Some("srid:0")), r#"{"crs": null}"#),
+            (geometry(Some("srid:4326")), r#"{"crs": "4326"}"#),
+            (geometry(None), r#"{"crs": "OGC:CRS84"}"#),
+            (
+                geography(Some("srid:0")),
+                r#"{"crs": null, "edges": "spherical"}"#,
+            ),
+            (
+                geography(Some("srid:4326")),
+                r#"{"crs": "4326", "edges": "spherical"}"#,
+            ),
+            (
+                geography(None),
+                r#"{"crs": "OGC:CRS84", "edges": "spherical"}"#,
+            ),
+        ] {
+            let metadata = column_from_logical_type(Some(&logical_type), None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(metadata.to_geoarrow_metadata().unwrap(), expected);
+        }
     }
 
     #[test]
