@@ -16,7 +16,7 @@
 // under the License.
 use std::{collections::HashMap, sync::Arc};
 
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::{
     config::TableOptions,
@@ -28,6 +28,10 @@ use datafusion::{
     prelude::{ParquetReadOptions, SessionConfig, SessionContext},
 };
 use datafusion_common::{Result, exec_err, plan_err};
+use futures::{
+    TryStreamExt,
+    future::{ready, try_join_all},
+};
 
 use crate::{
     format::GeoParquetFormat, metadata::GeoParquetColumnMetadata, options::TableGeoParquetOptions,
@@ -90,14 +94,69 @@ pub async fn geoparquet_listing_table(
         listing_options
     };
 
-    let resolved_schema = options
-        .get_resolved_schema(&session_config, context.state(), table_paths[0].clone())
-        .await?;
+    let resolved_schema =
+        infer_schema_from_paths(&context.state(), &listing_options, &table_paths).await?;
     let config = ListingTableConfig::new_with_multi_paths(table_paths)
         .with_listing_options(listing_options)
         .with_schema(resolved_schema);
 
     ListingTable::try_new(config)
+}
+
+/// Infer one schema from the files of all table paths
+///
+/// DataFusion only looks at the first path ([ListingTableConfig::infer_schema]). This passes
+/// the files of every path to the format at once, so that they are checked and merged
+/// like files in the same directory. The columns of the first path come first and keep
+/// their order.
+pub async fn infer_schema_from_paths(
+    state: &SessionState,
+    listing_options: &ListingOptions,
+    table_paths: &[ListingTableUrl],
+) -> Result<SchemaRef> {
+    let Some(first_path) = table_paths.first() else {
+        return exec_err!("No table paths were provided");
+    };
+    let first_schema = listing_options.infer_schema(state, first_path).await?;
+    if table_paths.len() == 1 {
+        return Ok(first_schema);
+    }
+
+    // A ListingTable scans all of its paths with the object store of the first one
+    let store = state.runtime_env().object_store(first_path)?;
+    let files = try_join_all(table_paths.iter().map(|path| async {
+        path.list_all_files(state, store.as_ref(), &listing_options.file_extension)
+            .await?
+            // Empty files have no schema (ListingOptions::infer_schema() skips them, too)
+            .try_filter(|object| ready(object.size > 0))
+            .try_collect::<Vec<_>>()
+            .await
+    }))
+    .await?
+    .concat();
+
+    let merged = listing_options
+        .format
+        .infer_schema(state, &store, &files)
+        .await?;
+
+    // ParquetFormat merges files in the order of their names, not in the order of the paths
+    let mut fields = first_schema
+        .fields()
+        .iter()
+        .map(|field| merged.field_with_name(field.name()).cloned())
+        .collect::<Result<Vec<_>, _>>()?;
+    for field in merged.fields() {
+        if first_schema.index_of(field.name()).is_err() {
+            // This column is null for the files of the first path, even if it is required
+            // in the files that have it
+            fields.push(field.as_ref().clone().with_nullable(true));
+        }
+    }
+    Ok(Arc::new(Schema::new_with_metadata(
+        fields,
+        merged.metadata().clone(),
+    )))
 }
 
 /// GeoParquet read options
@@ -349,10 +408,13 @@ impl ReadOptions<'_> for GeoParquetReadOptions<'_> {
 #[cfg(test)]
 mod test {
 
+    use std::path::Path;
+
     use arrow_schema::DataType;
+    use datafusion::assert_batches_eq;
     use datafusion::datasource::file_format::format_as_file_type;
     use datafusion::execution::SessionStateBuilder;
-    use datafusion::prelude::{col, lit};
+    use datafusion::prelude::{DataFrame, col, lit};
     use datafusion_expr::LogicalPlanBuilder;
     use sedona_geometry::types::Edges;
     use sedona_schema::datatypes::SedonaType;
@@ -478,6 +540,95 @@ mod test {
             "Unexpected error: {}",
             err.message()
         );
+    }
+
+    async fn write_parquet(ctx: &SessionContext, dir: &Path, name: &str, sql: &str) -> String {
+        let path = dir.join(name).to_string_lossy().to_string();
+        let df = ctx.sql(sql).await.unwrap();
+        df.write_parquet(&path, Default::default(), None)
+            .await
+            .unwrap();
+        path
+    }
+
+    async fn read_paths(ctx: &SessionContext, paths: &[&str]) -> Result<DataFrame> {
+        let urls = paths
+            .iter()
+            .map(ListingTableUrl::parse)
+            .collect::<Result<Vec<_>>>()?;
+        let tab = geoparquet_listing_table(ctx, urls, GeoParquetReadOptions::default()).await?;
+        ctx.read_table(Arc::new(tab))
+    }
+
+    #[tokio::test]
+    async fn listing_table_multiple_paths() {
+        let ctx = SessionContext::new();
+        let tmpdir = tempdir().unwrap();
+        let dir = tmpdir.path();
+        let first = write_parquet(&ctx, dir, "z.parquet", "SELECT 1 AS id, 'x' AS a").await;
+        let second =
+            write_parquet(&ctx, dir, "a.parquet", "SELECT 2.5 AS b, 'y' AS a, 2 AS id").await;
+
+        // The columns of the first path come first, even if its name sorts last
+        let df = read_paths(&ctx, &[&first, &second]).await.unwrap();
+        assert_eq!(
+            df.schema().field_names(),
+            ["?table?.id", "?table?.a", "?table?.b"]
+        );
+        let batches = df
+            .sort_by(vec![col("id")])
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_batches_eq!(
+            [
+                "+----+---+-----+",
+                "| id | a | b   |",
+                "+----+---+-----+",
+                "| 1  | x |     |",
+                "| 2  | y | 2.5 |",
+                "+----+---+-----+",
+            ],
+            &batches
+        );
+
+        let df = read_paths(&ctx, &[&second, &first]).await.unwrap();
+        assert_eq!(
+            df.schema().field_names(),
+            ["?table?.b", "?table?.a", "?table?.id"]
+        );
+        assert_eq!(df.count().await.unwrap(), 2);
+
+        // A later path without files and a file that is also in another path are still fine
+        let empty = dir.join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let glob = format!("{}/*.parquet", dir.display());
+        let df = read_paths(&ctx, &[&first, &glob, &empty.to_string_lossy()])
+            .await
+            .unwrap();
+        assert_eq!(df.count().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn listing_table_multiple_paths_different_crs() {
+        let ctx = SessionContext::new();
+        let data_dir = geoarrow_data_dir().unwrap();
+        let crs84 = format!("{data_dir}/example-crs/files/example-crs_vermont-crs84_geo.parquet");
+        let utm = format!("{data_dir}/example-crs/files/example-crs_vermont-utm_geo.parquet");
+
+        for paths in [[&crs84, &utm], [&utm, &crs84]] {
+            let err = read_paths(&ctx, &paths.map(|p| p.as_str()))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.message(),
+                "Different GeoParquet CRS for column geometry"
+            );
+        }
+
+        let df = read_paths(&ctx, &[&utm, &utm]).await.unwrap();
+        assert_eq!(df.count().await.unwrap(), 1);
     }
 
     fn setup_context() -> SessionContext {

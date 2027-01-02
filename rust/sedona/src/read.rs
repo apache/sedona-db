@@ -35,6 +35,7 @@ use crate::object_storage::{
     ensure_object_store_registered_with_options, register_table_options_extension_from_scheme,
 };
 use sedona_datasource::{format::ExternalFileFormat, provider::external_table};
+use sedona_geoparquet::{format::GeoParquetFormat, provider::infer_schema_from_paths};
 
 /// A file format factory plus the path-derived details needed for listing.
 pub(crate) struct ResolvedReadFormat {
@@ -119,10 +120,17 @@ pub(crate) async fn read_provider(
         }
     }
 
+    let schema = if listing_options.format.is::<GeoParquetFormat>() {
+        // Files with different CRSs or columns can be in different paths
+        infer_schema_from_paths(&state, &listing_options, &table_paths).await?
+    } else {
+        listing_options
+            .infer_schema(&state, &table_paths[0])
+            .await?
+    };
     let config = ListingTableConfig::new_with_multi_paths(table_paths)
         .with_listing_options(listing_options)
-        .infer_schema(&state)
-        .await?;
+        .with_schema(schema);
     Ok(Arc::new(ListingTable::try_new(config)?))
 }
 

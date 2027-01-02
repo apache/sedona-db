@@ -625,6 +625,73 @@ def test_write_geoparquet_geography_no_metadata(con, geoarrow_data):
                 assert geo_stats.xmax == 180
 
 
+def write_points(path, crs, **columns):
+    gdf = geopandas.GeoDataFrame(columns, geometry=[shapely.Point(1, 2)], crs=crs)
+    gdf.to_parquet(path)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("EPSG:4326", "EPSG:3857"),
+        ("EPSG:3857", "EPSG:4326"),
+        ("EPSG:4326", None),
+        (None, "EPSG:4326"),
+    ],
+)
+def test_read_parquet_paths_different_crs(con, tmp_path, first, second):
+    a = write_points(tmp_path / "a.parquet", first)
+    b = write_points(tmp_path / "b.parquet", second)
+
+    # A list of paths and their directory should give the same error
+    for paths in ([a, b], tmp_path):
+        with pytest.raises(
+            SedonaError, match="Different GeoParquet CRS for column geometry"
+        ):
+            con.read_parquet(paths)
+
+
+@pytest.mark.parametrize("crs", ["EPSG:3857", None])
+def test_read_parquet_paths_same_crs(con, tmp_path, crs):
+    a = write_points(tmp_path / "a.parquet", crs, id=[1])
+    b = write_points(tmp_path / "b.parquet", crs, id=[2])
+
+    result = con.read_parquet([b, a]).sort("id").to_pandas()
+    expected = geopandas.GeoDataFrame(
+        {"id": [1, 2]}, geometry=[shapely.Point(1, 2)] * 2, crs=crs
+    )
+    geopandas.testing.assert_geodataframe_equal(result, expected)
+
+
+def test_read_parquet_paths_different_columns(con, tmp_path):
+    # The name of the first path sorts last, its columns should still come first
+    a = write_points(tmp_path / "b.parquet", "EPSG:3857", id=[1])
+    b = write_points(tmp_path / "a.parquet", "EPSG:3857", extra=["x"], id=[2])
+
+    tab = con.read_parquet([a, b]).sort("id").to_arrow_table()
+    assert tab.column_names == ["id", "geometry", "extra"]
+    assert tab["extra"].to_pylist() == [None, "x"]
+
+    tab = con.read_parquet([b, a]).sort("id").to_arrow_table()
+    assert tab.column_names == ["extra", "id", "geometry"]
+    assert tab["extra"].to_pylist() == [None, "x"]
+
+
+@pytest.mark.parametrize("geometry_first", [True, False])
+def test_read_parquet_paths_some_without_geometry(con, tmp_path, geometry_first):
+    points = write_points(tmp_path / "points.parquet", "EPSG:3857", id=[1])
+    plain = tmp_path / "plain.parquet"
+    pq.write_table(pa.table({"id": [2]}), plain)
+
+    paths = [points, plain] if geometry_first else [plain, points]
+    result = con.read_parquet(paths).sort("id").to_pandas()
+    assert result["id"].tolist() == [1, 2]
+    assert result["geometry"].crs == "EPSG:3857"
+    assert result["geometry"].iloc[0] == shapely.Point(1, 2)
+    assert result["geometry"].iloc[1] is None
+
+
 def test_read_parquet_validate_wkb_single_valid_row(con, tmp_path):
     valid_wkb = bytes.fromhex("0101000000000000000000F03F0000000000000040")
 
