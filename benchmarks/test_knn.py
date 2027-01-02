@@ -15,74 +15,69 @@
 # specific language governing permissions and limitations
 # under the License.
 import json
+from functools import lru_cache
+
 import pytest
-from test_bench_base import TestBenchBase
 from sedonadb.testing import SedonaDB, PostGIS, DuckDB
 
 
-class TestBenchKNN(TestBenchBase):
-    def setup_class(self):
-        """Setup test data for KNN benchmarks"""
-        self.sedonadb = SedonaDB.create_or_skip()
-        self.postgis = PostGIS.create_or_skip()
-        self.duckdb = DuckDB.create_or_skip()
+@lru_cache(maxsize=1)
+def knn_input():
+    # Create building-like polygons (index side - fewer, larger geometries)
+    building_options = {
+        "geom_type": "Polygon",
+        "num_rows": 2_000,
+        "num_vertices": [4, 8],
+        "size": [0.001, 0.01],
+        "seed": 42,
+    }
 
-        # Create building-like polygons (index side - fewer, larger geometries)
-        building_options = {
-            "geom_type": "Polygon",
-            "num_rows": 2_000,
-            "num_vertices": [4, 8],
-            "size": [0.001, 0.01],
-            "seed": 42,
-        }
+    building_query = f"""
+        SELECT
+            geometry as geom,
+            round(random() * 1000) as building_id,
+            'Building_' || cast(round(random() * 1000) as varchar) as name
+        FROM sd_random_geometry('{json.dumps(building_options)}')
+    """
 
-        building_query = f"""
-            SELECT
-                geometry as geom,
-                round(random() * 1000) as building_id,
-                'Building_' || cast(round(random() * 1000) as varchar) as name
-            FROM sd_random_geometry('{json.dumps(building_options)}')
-        """
-        building_tab = self.sedonadb.execute_and_collect(building_query)
-        self.sedonadb.create_table_arrow("knn_buildings", building_tab)
-        self.postgis.create_table_arrow("knn_buildings", building_tab)
-        self.duckdb.create_table_arrow("knn_buildings", building_tab)
+    # Create trip pickup points (probe side)
+    trip_options = {
+        "geom_type": "Point",
+        "num_rows": 10_000,
+        "seed": 43,
+    }
 
-        # Create trip pickup points (probe side)
-        trip_options = {
-            "geom_type": "Point",
-            "num_rows": 10_000,
-            "seed": 43,
-        }
+    trip_query = f"""
+        SELECT
+            geometry as geom,
+            round(random() * 100000) as trip_id
+        FROM sd_random_geometry('{json.dumps(trip_options)}')
+    """
 
-        trip_query = f"""
-            SELECT
-                geometry as geom,
-                round(random() * 100000) as trip_id
-            FROM sd_random_geometry('{json.dumps(trip_options)}')
-        """
-        trip_tab = self.sedonadb.execute_and_collect(trip_query)
-        self.sedonadb.create_table_arrow("knn_trips", trip_tab)
-        self.postgis.create_table_arrow("knn_trips", trip_tab)
-        self.duckdb.create_table_arrow("knn_trips", trip_tab)
+    with SedonaDB() as generator:
+        buildings = generator.execute_and_collect(building_query)
+        trips = generator.execute_and_collect(trip_query)
+        # Apply the original LIMIT after importing the generated Arrow batches.
+        trips = generator.con.create_data_frame(trips).limit(5000).to_arrow_table()
+    return buildings, trips
 
-        # Create a smaller test dataset for quick tests
-        small_building_query = """
-            SELECT * FROM knn_buildings LIMIT 1000
-        """
-        small_building_tab = self.sedonadb.execute_and_collect(small_building_query)
-        self.sedonadb.create_table_arrow("knn_buildings_small", small_building_tab)
-        self.postgis.create_table_arrow("knn_buildings_small", small_building_tab)
-        self.duckdb.create_table_arrow("knn_buildings_small", small_building_tab)
 
-        small_trip_query = """
-            SELECT * FROM knn_trips LIMIT 5000
-        """
-        small_trip_tab = self.sedonadb.execute_and_collect(small_trip_query)
-        self.sedonadb.create_table_arrow("knn_trips_small", small_trip_tab)
-        self.postgis.create_table_arrow("knn_trips_small", small_trip_tab)
-        self.duckdb.create_table_arrow("knn_trips_small", small_trip_tab)
+@lru_cache(maxsize=1)
+def small_buildings():
+    buildings, _ = knn_input()
+    with SedonaDB() as generator:
+        return generator.con.create_data_frame(buildings).limit(1000).to_arrow_table()
 
+
+def load_knn_tables(eng, building_table):
+    buildings, trips = knn_input()
+    if building_table == "knn_buildings_small":
+        buildings = small_buildings()
+    eng.create_table_arrow(building_table, buildings)
+    eng.create_table_arrow("knn_trips_small", trips)
+
+
+class TestBenchKNN:
     @pytest.mark.parametrize("k", [1, 5, 10])
     @pytest.mark.parametrize("engine", [SedonaDB, PostGIS, DuckDB])
     @pytest.mark.parametrize("dataset_size", ["small", "large"])
@@ -97,9 +92,6 @@ class TestBenchKNN(TestBenchBase):
             trip_table = "knn_trips_small"
             building_table = "knn_buildings"
             trip_limit = 1000
-
-        # Get the appropriate engine instance
-        eng = self._get_eng(engine)
 
         def run_knn_query():
             if engine == SedonaDB:
@@ -186,16 +178,14 @@ class TestBenchKNN(TestBenchBase):
             result = eng.execute_and_collect(query)
             return len(result)
 
-        # Run the benchmark
-        benchmark(run_knn_query)
+        with engine.create_or_skip() as eng:
+            load_knn_tables(eng, building_table)
+            benchmark(run_knn_query)
 
     @pytest.mark.parametrize("k", [1, 5, 10, 20])
     @pytest.mark.parametrize("engine", [SedonaDB, PostGIS, DuckDB])
     def test_knn_scalability_by_k(self, benchmark, k, engine):
         """Test how KNN performance scales with increasing k values - SedonaDB vs PostGIS"""
-
-        # Get the appropriate engine instance
-        eng = self._get_eng(engine)
 
         def run_knn_query():
             if engine == SedonaDB:
@@ -253,5 +243,6 @@ class TestBenchKNN(TestBenchBase):
             result = eng.execute_and_collect(query)
             return result.to_pandas().iloc[0]["result_count"]
 
-        # Run the benchmark
-        benchmark(run_knn_query)
+        with engine.create_or_skip() as eng:
+            load_knn_tables(eng, "knn_buildings_small")
+            benchmark(run_knn_query)

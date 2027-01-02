@@ -42,9 +42,11 @@ The below commands assume your working directory is in `benchmarks`.
 cd benchmarks/
 ```
 
-Scalar benchmarks prepare only the selected engine and table. The aggregate and KNN
-benchmarks also require DuckDB Spatial and a running PostGIS service. Start the
-repository's PostGIS service with `docker compose up -d --wait postgis`.
+Each benchmark loads only the tables it uses on the selected engine. For
+example, run the SedonaDB aggregate benchmarks with `pytest test_aggregates.py -k SedonaDB`.
+
+Only DuckDB cases need DuckDB Spatial. Only PostGIS cases need a running
+PostGIS service. Start it with `docker compose up -d --wait postgis`.
 
 To time GeoPolars on its supported scalar workloads:
 
