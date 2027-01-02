@@ -1563,6 +1563,15 @@ class DataFrame:
             0  POINT (0 1)
 
         """
+        # GeoPandas looks up geometry columns by name, so it can't handle these
+        names = self.columns
+        for name in self._impl.geometry_columns():
+            if names.count(name) > 1:
+                raise ValueError(
+                    f"Can't convert to a GeoDataFrame: geometry column {name!r} has "
+                    "the same name as another column. Rename one of them first."
+                )
+
         table = self.to_arrow_table()
 
         if geometry is None:
